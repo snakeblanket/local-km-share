@@ -85,7 +85,7 @@ pub fn seq_newer(seq: u32, last: u32) -> bool {
     (seq.wrapping_sub(last) as i32) > 0
 }
 
-fn invalid<E: ToString>(e: E) -> io::Error {
+pub(crate) fn invalid<E: ToString>(e: E) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
 
@@ -98,6 +98,22 @@ fn trim(buf: &mut Vec<u8>) {
         buf.clear();
         buf.shrink_to(KEEP_CAPACITY);
     }
+}
+
+/// Serializes `msg` (no framing) into `out`, replacing its contents.
+pub fn encode_msg(msg: &Msg, out: &mut Vec<u8>) -> io::Result<()> {
+    let buf = std::mem::take(out);
+    let mut buf = postcard::to_extend(msg, { let mut b = buf; b.clear(); b }).map_err(invalid)?;
+    if buf.len() > MAX_FRAME {
+        return Err(invalid(format!("message too large ({} bytes)", buf.len())));
+    }
+    std::mem::swap(out, &mut buf);
+    Ok(())
+}
+
+/// Decodes one unframed message.
+pub fn decode_msg(buf: &[u8]) -> io::Result<Msg> {
+    postcard::from_bytes(buf).map_err(invalid)
 }
 
 /// One-off write (handshake, tests). Long-lived writers use `write_msg_buf`.

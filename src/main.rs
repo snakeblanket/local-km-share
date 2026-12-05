@@ -9,7 +9,9 @@ mod pairing;
 mod peer;
 mod platform;
 mod protocol;
+mod secure;
 mod status;
+mod udpcrypt;
 
 use anyhow::Result;
 use clap::Parser;
