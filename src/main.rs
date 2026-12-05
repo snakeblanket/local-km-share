@@ -1,5 +1,6 @@
 mod clipboard;
 mod config;
+mod discovery;
 mod gui;
 mod identity;
 mod input;
