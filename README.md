@@ -4,13 +4,26 @@
 
 `role`(`master`/`client`)은 **누가 접속을 기다리고 누가 접속하는지**만 정합니다. 연결된 뒤에는 양쪽이 똑같이 동작합니다.
 
+## 설치
+
+### macOS
+1. `LocalKVM-<버전>.dmg`를 열고 **LocalKVM**을 **응용 프로그램** 폴더로 끌어다 놓습니다.
+2. 응용 프로그램 폴더에서 LocalKVM을 실행합니다.
+3. 시스템 설정 > 개인정보 보호 및 보안에서 **손쉬운 사용**과 **입력 모니터링**에 LocalKVM을 켜고, 앱을 다시 실행합니다.
+4. "들어오는 네트워크 연결 허용" 창이 뜨면 허용합니다.
+
+### Windows
+1. `local-kvm.exe`를 원하는 폴더에 두고 더블클릭합니다.
+2. 코드 서명이 없어서 처음 실행할 때 "Windows의 PC 보호" 창이 뜹니다. **추가 정보** > **실행**을 누릅니다.
+3. 방화벽 허용 창이 뜨면 **개인 네트워크**를 허용합니다. 창이 뜨지 않으면 아래 [방화벽과 권한](#방화벽과-권한)을 참고합니다.
+
 ## GUI로 실행 (권장)
 
 인자 없이 실행하면 설정 창과 트레이 아이콘이 뜹니다. 연결 방식, 주소, 방향, 키 매핑을 입력하고 **Start**를 누르면 됩니다. 설정은 자동 저장됩니다(macOS `~/Library/Application Support/local-kvm/config.toml`, Windows `%APPDATA%\local-kvm\config.toml`). 창을 닫으면 트레이로 숨고, 트레이 메뉴에서 Show/Start/Stop/Quit을 쓸 수 있습니다.
 
 - **Connection**: 한쪽은 `Wait for the other machine`(= `role = "master"`), 다른 쪽은 `Connect to the other machine`(= `role = "client"`)을 고르고 기다리는 쪽 주소를 넣습니다.
 - **Other machine is on my**: 내 화면 기준 상대 컴퓨터가 있는 쪽입니다. **양쪽 다** 설정하고, 서로 반대여야 합니다(Mac에서 `right`면 Windows에서 `left`). 창에 상대 쪽에 넣을 값이 표시됩니다.
-- **macOS:** `./scripts/bundle-macos.sh`로 `dist/LocalKVM.app`을 만들어 응용 프로그램 폴더에 복사해 실행합니다. 손쉬운 사용/입력 모니터링 권한은 이 앱에 부여합니다. 앱을 다시 빌드하면 ad-hoc 서명이 바뀌어 권한을 다시 켜야 할 수 있습니다.
+- **macOS:** 응용 프로그램 폴더의 LocalKVM을 실행합니다. 손쉬운 사용/입력 모니터링 권한은 이 앱에 부여합니다. 직접 빌드한 ad-hoc 서명 앱은 다시 빌드할 때마다 서명이 바뀌어 권한을 다시 켜야 할 수 있습니다(Developer ID로 서명한 배포본은 그대로 유지됩니다).
 - **Windows:** `local-kvm.exe`를 더블클릭합니다. CLI 플래그를 주면 GUI 없이 동작합니다.
 - GUI는 같은 실행 파일을 엔진 프로세스로 띄웁니다. Stop을 누르거나 GUI가 종료되면 엔진은 눌린 키/버튼을 해제하고 커서 잠금을 풀고 종료합니다. CLI로 실행했을 때 Ctrl+C나 SIGTERM으로 끝내도 같은 정리를 합니다.
 - GUI 없는 빌드: `cargo build --release --no-default-features`
@@ -89,6 +102,30 @@ brew install mingw-w64
 rustup target add x86_64-pc-windows-gnu
 ./scripts/build-windows.sh
 ```
+
+## macOS 배포본 만들기
+
+`./scripts/bundle-macos.sh`는 유니버설(Apple Silicon + Intel) `dist/LocalKVM.app`과 `dist/LocalKVM-<버전>.dmg`를 만듭니다. 버전은 `Cargo.toml`의 `version`입니다. Intel용 Rust 대상이 처음 한 번 필요합니다.
+
+```
+rustup target add x86_64-apple-darwin
+```
+
+환경 변수 없이 실행하면 ad-hoc 서명으로 내 Mac에서만 쓸 수 있는 빌드가 됩니다. 다른 사람에게 배포하려면 처음 한 번 준비합니다.
+
+1. Xcode > Settings > Accounts > Manage Certificates에서 **Developer ID Application** 인증서를 만듭니다(팀의 Account Holder만 가능).
+2. 공증용 자격 증명을 키체인에 저장합니다(Apple ID의 앱 암호 또는 App Store Connect API 키):
+   ```
+   xcrun notarytool store-credentials lkvm-notary
+   ```
+
+배포본 빌드:
+
+```
+SIGN_IDENTITY="Developer ID Application: 이름 (TEAMID)" NOTARY_PROFILE=lkvm-notary ./scripts/bundle-macos.sh
+```
+
+앱과 DMG를 Developer ID로 서명(hardened runtime)하고, 공증을 받아 staple합니다. 마지막 줄이 `notarized: ready to distribute`이면 그 DMG를 배포하면 됩니다. 번들 ID(`BUNDLE_ID`, 기본 `kr.bainble.lkvm`)는 첫 배포 이후 바꾸지 마세요. 바뀌면 사용자들의 손쉬운 사용/입력 모니터링 권한이 초기화됩니다.
 
 ## 방화벽과 권한
 
