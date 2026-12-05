@@ -14,7 +14,7 @@
 
 - Targets: `aarch64-apple-darwin` + `x86_64-apple-darwin`, merged with `lipo`.
 - `LSMinimumSystemVersion` stays `11.0`; `CFBundleExecutable` stays `local-kvm`; app name `LocalKVM.app`, display name `Local KVM`.
-- Env vars: `BUNDLE_ID` (default `dev.local.kvm`), `SIGN_IDENTITY` (e.g. `Developer ID Application: Name (TEAMID)`), `NOTARY_PROFILE` (notarytool keychain profile name).
+- Env vars: `BUNDLE_ID` (default `kr.bainble.lkvm`), `SIGN_IDENTITY` (e.g. `Developer ID Application: Name (TEAMID)`), `NOTARY_PROFILE` (notarytool keychain profile name).
 - Developer ID signing uses `--options runtime --timestamp`; no entitlements file.
 - Version = `version` in `Cargo.toml` → `CFBundleShortVersionString` and the DMG file name.
 - No new crate or Homebrew dependencies.
