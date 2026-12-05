@@ -64,7 +64,7 @@ xcrun stapler validate dist/LocalKVM-0.1.0.dmg
 
 ### 2. 서명 인증서
 
-Developer ID 인증서의 개인 키는 처음 발급한 Mac의 로그인 키체인에만 있습니다. 다른 Mac에서 배포하려면 그 Mac에서 옮겨 옵니다.
+발급받은 인증서 파일은 [`certs/developerID_application.cer`](../certs/developerID_application.cer)에 있습니다. 이 파일에는 공개 정보만 들어 있고 **개인 키는 없어서, 이것만으로는 서명할 수 없습니다.** 개인 키는 처음 발급한 Mac의 로그인 키체인에만 있으므로, 다른 Mac에서 배포하려면 그 Mac에서 인증서와 개인 키를 `.p12`로 함께 옮겨 옵니다.
 
 1. 인증서가 있는 Mac에서 **키체인 접근** 앱을 열고 `Developer ID Application: CodeLounge Co.,Ltd.` 항목을 찾습니다(펼쳤을 때 아래에 개인 키가 보여야 합니다).
 2. 오른쪽 클릭 > **보내기** > `.p12`로 저장하고 암호를 정합니다.
