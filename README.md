@@ -103,29 +103,9 @@ rustup target add x86_64-pc-windows-gnu
 ./scripts/build-windows.sh
 ```
 
-## macOS 배포본 만들기
+## 배포본 만들기
 
-`./scripts/bundle-macos.sh`는 유니버설(Apple Silicon + Intel) `dist/LocalKVM.app`과 `dist/LocalKVM-<버전>.dmg`를 만듭니다. 버전은 `Cargo.toml`의 `version`입니다. Intel용 Rust 대상이 처음 한 번 필요합니다.
-
-```
-rustup target add x86_64-apple-darwin
-```
-
-환경 변수 없이 실행하면 ad-hoc 서명으로 내 Mac에서만 쓸 수 있는 빌드가 됩니다. 다른 사람에게 배포하려면 처음 한 번 준비합니다.
-
-1. Xcode > Settings > Accounts > Manage Certificates에서 **Developer ID Application** 인증서를 만듭니다(팀의 Account Holder만 가능).
-2. 공증용 자격 증명을 키체인에 저장합니다(Apple ID의 앱 암호 또는 App Store Connect API 키):
-   ```
-   xcrun notarytool store-credentials lkvm-notary
-   ```
-
-배포본 빌드:
-
-```
-SIGN_IDENTITY="Developer ID Application: 이름 (TEAMID)" NOTARY_PROFILE=lkvm-notary ./scripts/bundle-macos.sh
-```
-
-앱과 DMG를 Developer ID로 서명(hardened runtime)하고, 공증을 받아 staple합니다. 마지막 줄이 `notarized: ready to distribute`이면 그 DMG를 배포하면 됩니다. 번들 ID(`BUNDLE_ID`, 기본 `kr.bainble.lkvm`)는 첫 배포 이후 바꾸지 마세요. 바뀌면 사용자들의 손쉬운 사용/입력 모니터링 권한이 초기화됩니다.
+서명·공증된 macOS DMG와 Windows exe를 만드는 방법은 [docs/RELEASE.md](docs/RELEASE.md)에 있습니다. 환경 변수 없이 `./scripts/bundle-macos.sh`만 실행하면 내 Mac에서만 쓸 수 있는 ad-hoc 빌드가 됩니다.
 
 ## 방화벽과 권한
 
