@@ -1,26 +1,111 @@
 #!/bin/sh
-# Builds dist/LocalKVM.app (ad-hoc signed). Run on macOS.
+# Builds dist/LocalKVM.app as a universal (arm64 + x86_64) binary. Run on macOS.
+#
+# Environment:
+#   BUNDLE_ID       bundle identifier (default kr.bainble.lkvm). Never change it after a
+#                   release: macOS ties the Accessibility/Input Monitoring grants to it.
+#   SIGN_IDENTITY   e.g. "Developer ID Application: Name (TEAMID)". Unset: ad-hoc signing,
+#                   for local use only.
+#   NOTARY_PROFILE  notarytool keychain profile (xcrun notarytool store-credentials). With
+#                   SIGN_IDENTITY: the app and the DMG are notarized and stapled.
+# Output: dist/LocalKVM.app and dist/LocalKVM-<version>.dmg
 set -e
 cd "$(dirname "$0")/.."
-cargo build --release
+
+BUNDLE_ID=${BUNDLE_ID:-kr.bainble.lkvm}
+SIGN_IDENTITY=${SIGN_IDENTITY:-}
+NOTARY_PROFILE=${NOTARY_PROFILE:-}
+TARGETS="aarch64-apple-darwin x86_64-apple-darwin"
 APP=dist/LocalKVM.app
-rm -rf "$APP"
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+[ -n "$VERSION" ] || { echo "cannot read version from Cargo.toml" >&2; exit 1; }
+
+installed=$(rustup target list --installed)
+for t in $TARGETS; do
+    case "$installed" in
+        *"$t"*) ;;
+        *) echo "missing Rust target $t; run: rustup target add $t" >&2; exit 1 ;;
+    esac
+done
+
+bins=""
+for t in $TARGETS; do
+    cargo build --release --target "$t"
+    bins="$bins target/$t/release/local-kvm"
+done
+
+DMG=dist/LocalKVM-$VERSION.dmg
+# A failed run must not leave an older or unnotarized DMG under the release name.
+rm -rf "$APP" "$DMG"
 mkdir -p "$APP/Contents/MacOS"
-cp target/release/local-kvm "$APP/Contents/MacOS/local-kvm"
+# shellcheck disable=SC2086 # $bins is a space-separated list of paths without spaces
+lipo -create $bins -output "$APP/Contents/MacOS/local-kvm"
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"\>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleName</key><string>LocalKVM</string>
   <key>CFBundleDisplayName</key><string>Local KVM</string>
-  <key>CFBundleIdentifier</key><string>dev.local.kvm</string>
+  <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleExecutable</key><string>local-kvm</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force --deep --sign - "$APP"
-echo "Built $APP"
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+# Submits $1 for notarization and waits; on rejection prints Apple's log and stops.
+notarize() {
+    out=$(xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json) || true
+    id=$(printf '%s' "$out" | plutil -extract id raw -o - - 2>/dev/null || true)
+    status=$(printf '%s' "$out" | plutil -extract status raw -o - - 2>/dev/null || true)
+    if [ "$status" != "Accepted" ]; then
+        echo "notarization of $1 failed (status: ${status:-none})" >&2
+        printf '%s\n' "$out" >&2
+        [ -n "$id" ] && xcrun notarytool log "$id" --keychain-profile "$NOTARY_PROFILE" >&2
+        exit 1
+    fi
+}
+
+if [ -n "$SIGN_IDENTITY" ]; then
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+else
+    codesign --force --sign - "$APP"
+fi
+if [ -n "$SIGN_IDENTITY" ] && [ -n "$NOTARY_PROFILE" ]; then
+    ditto -c -k --keepParent "$APP" "$TMP/app.zip"
+    notarize "$TMP/app.zip"
+    xcrun stapler staple "$APP"
+fi
+
+# Disk image: the app plus a link to /Applications to drag it onto.
+mkdir "$TMP/dmg"
+ditto "$APP" "$TMP/dmg/LocalKVM.app"
+ln -s /Applications "$TMP/dmg/Applications"
+# Built, signed and notarized in the temp dir; moved to $DMG only once every step passed.
+img="$TMP/LocalKVM.dmg"
+hdiutil create -quiet -volname "Local KVM" -srcfolder "$TMP/dmg" -ov -format UDZO "$img"
+if [ -n "$SIGN_IDENTITY" ]; then
+    codesign --force --timestamp --sign "$SIGN_IDENTITY" "$img"
+fi
+if [ -n "$SIGN_IDENTITY" ] && [ -n "$NOTARY_PROFILE" ]; then
+    notarize "$img"
+    xcrun stapler staple "$img"
+fi
+mv "$img" "$DMG"
+
+echo "Built $APP and $DMG ($VERSION, $BUNDLE_ID)"
+if [ -n "$SIGN_IDENTITY" ] && [ -n "$NOTARY_PROFILE" ]; then
+    echo "notarized: ready to distribute"
+elif [ -n "$SIGN_IDENTITY" ]; then
+    echo "WARNING: signed, NOT notarized: not ready to distribute (set NOTARY_PROFILE)"
+else
+    [ -n "$NOTARY_PROFILE" ] && echo "NOTARY_PROFILE ignored: notarization needs SIGN_IDENTITY"
+    echo "ad-hoc: local use only"
+fi

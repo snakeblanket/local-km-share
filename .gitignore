@@ -2,3 +2,6 @@
 config.toml
 dist
 .DS_Store
+# Signing keys (private key exports): never commit
+*.p12
+*.key
