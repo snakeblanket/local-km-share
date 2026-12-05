@@ -5,3 +5,4 @@ dist
 # Signing keys (private key exports): never commit
 *.p12
 *.key
+.superpowers/
