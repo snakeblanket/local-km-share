@@ -5,6 +5,7 @@ mod identity;
 mod input;
 mod keymap;
 mod net;
+mod pairing;
 mod peer;
 mod platform;
 mod protocol;

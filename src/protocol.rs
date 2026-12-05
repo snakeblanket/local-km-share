@@ -67,6 +67,17 @@ pub enum Msg {
     UdpStatus { ok: bool },
     /// Mouse movement/scroll over TCP: the fallback when UDP is blocked.
     Motion { dx: i32, dy: i32, scroll_x: i32, scroll_y: i32 },
+    /// Dialer -> listener: "I want to pair." Answered by `PairSpake`, or `PairRejected`
+    /// when the listener is not in pairing mode.
+    PairRequest,
+    /// Listener -> dialer: pairing is not being accepted right now.
+    PairRejected,
+    /// A SPAKE2 key-exchange message (both sides send one, then both read one).
+    PairSpake { msg: Vec<u8> },
+    /// The sender's `Introduce`, sealed under the SPAKE2-derived key.
+    PairSealed { nonce: [u8; 12], ct: Vec<u8> },
+    /// The sealed message did not decrypt: the codes differ.
+    PairFailed,
 }
 
 /// True if `seq` is newer than `last` (wrapping comparison).
@@ -168,6 +179,11 @@ mod tests {
             Msg::ReleaseAll,
             Msg::UdpStatus { ok: false },
             Msg::Motion { dx: -3, dy: 4, scroll_x: 0, scroll_y: -120 },
+            Msg::PairRequest,
+            Msg::PairRejected,
+            Msg::PairSpake { msg: vec![1, 2, 3] },
+            Msg::PairSealed { nonce: [9; 12], ct: vec![4, 5] },
+            Msg::PairFailed,
             Msg::Clipboard { text: "한글 ✓\n".repeat(20_000) }, // > 64 KiB: needs the u32 length
         ];
         let mut buf = Vec::new();

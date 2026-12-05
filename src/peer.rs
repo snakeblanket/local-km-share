@@ -316,6 +316,8 @@ impl Peer {
                     }
                 }
                 Msg::Heartbeat | Msg::Hello { .. } => {}
+                // Pairing messages belong to a pairing exchange, never an established session.
+                Msg::PairRequest | Msg::PairRejected | Msg::PairSpake { .. } | Msg::PairSealed { .. } | Msg::PairFailed => {}
             }
         }
     }
