@@ -35,6 +35,7 @@ use crate::platform::{self, Injector};
 use crate::protocol::{
     decode_motion, encode_motion_into, read_msg, read_msg_buf, seq_newer, write_msg, MotionPacket, Msg, Os, KEEPALIVE, VERSION,
 };
+use crate::ipc::{self, Event, State};
 use crate::status;
 use anyhow::{bail, Context, Result};
 use log::{info, warn};
@@ -161,7 +162,7 @@ pub fn run(cfg: Settings) -> Result<()> {
 
     let p = peer.clone();
     status::on_exit(move || p.disconnect());
-    status::emit("waiting");
+    ipc::emit(&Event::Status { state: State::Searching });
 
     let p = peer.clone();
     thread::Builder::new().name("peer-jobs".into()).spawn(move || {
@@ -290,7 +291,7 @@ impl Peer {
         thread::Builder::new().name("peer-udp-watch".into()).spawn(move || me.watch_udp(session, tcp))?;
 
         self.hook.lock().unwrap().link = Some(Link { tcp: tx, motion: mtx });
-        status::emit("connected");
+        ipc::emit(&Event::Status { state: State::Connected });
         info!("connected to {peer} ({peer_os:?}); move the cursor to the {:?} edge to cross over", self.edge);
 
         let mut buf = Vec::with_capacity(256);
@@ -368,7 +369,7 @@ impl Peer {
             CONTROLLED => self.release_injected(),
             _ => {}
         }
-        status::emit("waiting");
+        ipc::emit(&Event::Status { state: State::Searching });
     }
 }
 
@@ -385,7 +386,7 @@ impl Peer {
         let (x, y) = self.desk.lock().unwrap().place(self.edge, ratio, self.cfg.edge_inset);
         platform::unlock_cursor();
         platform::set_cursor_pos(x, y);
-        status::emit("connected");
+        ipc::emit(&Event::Status { state: State::Connected });
         info!("control is back on this machine");
     }
 
@@ -394,7 +395,7 @@ impl Peer {
         if self.mode.compare_exchange(FORWARDING, LOCAL, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             platform::unlock_cursor();
             send_tcp(h, Msg::ReleaseAll);
-            status::emit("connected");
+            ipc::emit(&Event::Status { state: State::Connected });
             warn!("failsafe (Ctrl+Alt+Shift+Q): local control restored");
         }
     }
@@ -413,7 +414,7 @@ impl Peer {
                     }
                     self.mode.store(FORWARDING, Ordering::SeqCst);
                     platform::lock_cursor();
-                    status::emit("remote");
+                    ipc::emit(&Event::Status { state: State::Forwarding });
                     info!("controlling the other machine");
                     return true;
                 }
@@ -477,7 +478,7 @@ impl Peer {
         let ratio = self.desk.lock().unwrap().ratio(self.edge, px, py);
         send_tcp(h, Msg::LeaveScreen { ratio });
         let _ = self.jobs.send(Job::ReleaseInjected);
-        status::emit("connected");
+        ipc::emit(&Event::Status { state: State::Connected });
         info!("local input detected: this machine took control back");
     }
 }
@@ -533,7 +534,7 @@ impl Peer {
             self.inj.move_to(x, y, 0, 0);
             self.mode.store(CONTROLLED, Ordering::SeqCst);
         }
-        status::emit("controlled");
+        ipc::emit(&Event::Status { state: State::Controlled });
         info!("the other machine is controlling this one");
     }
 
@@ -550,7 +551,7 @@ impl Peer {
                 self.clip.push(&l.tcp);
             }
         }
-        status::emit("connected");
+        ipc::emit(&Event::Status { state: State::Connected });
         info!("control returned to the other machine");
     }
 
@@ -558,7 +559,7 @@ impl Peer {
     fn released(&self) {
         if self.mode.compare_exchange(CONTROLLED, LOCAL, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             self.release_injected();
-            status::emit("connected");
+            ipc::emit(&Event::Status { state: State::Connected });
             info!("the other machine released control");
         }
     }

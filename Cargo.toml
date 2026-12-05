@@ -22,6 +22,7 @@ sha2 = "0.10"
 snow = { version = "0.10.3", features = ["risky-raw-split"] }
 spake2 = "0.4"
 toml = "0.8"
+serde_json = "1"
 tray-icon = "0.28.0"
 
 [target.'cfg(windows)'.dependencies]

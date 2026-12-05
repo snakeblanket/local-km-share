@@ -3,6 +3,7 @@ mod config;
 mod gui;
 mod identity;
 mod input;
+mod ipc;
 mod keymap;
 mod net;
 mod pairing;
@@ -27,9 +28,8 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let supervised = cli.supervised;
     let cfg = Settings::load(&cli.config)?;
-    if supervised {
-        status::watch_stdin_for_shutdown();
-    }
+    // Task 7 consumes the commands; for now the receiver just stays alive (EOF still shuts down).
+    let _commands = supervised.then(ipc::commands);
     status::handle_termination_signals();
 
     if !platform::check_permissions() {

@@ -1,0 +1,238 @@
+//! JSON-line IPC between the GUI and the supervised engine.
+//!
+//! Events go engine -> GUI on stdout, commands go GUI -> engine on stdin, one JSON object
+//! per line. Logs stay on stderr.
+#![allow(dead_code)]
+
+use crate::input::Edge;
+use crate::protocol::Os;
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, Read, Write};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Searching,
+    Connecting,
+    Connected,
+    Forwarding,
+    Controlled,
+    Paused,
+    NeedsRepair,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PeerSummary {
+    pub id: String,
+    pub name: String,
+    pub os: Os,
+    pub edge: Edge,
+}
+
+/// Engine -> GUI.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "type")]
+pub enum Event {
+    Status { state: State },
+    Found { id: String, name: String, os: Os, addr: String },
+    Lost { id: String },
+    PairCode { code: String },
+    PairNeedsCode { peer_name: String },
+    PairResult { ok: bool, error: Option<String> },
+    Paired { peer: PeerSummary },
+    TrustBroken { peer_id: String },
+    LayoutChanged { edge: Edge },
+    Unpaired,
+    Log { line: String },
+}
+
+/// GUI -> engine.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "type")]
+pub enum Command {
+    PairingMode { on: bool },
+    Pair { id: Option<String>, addr: Option<String> },
+    EnterCode { code: String },
+    SetEdge { edge: Edge },
+    Unpair,
+    SetSharing { on: bool },
+    ReloadSettings,
+}
+
+/// Writes one event line to stdout.
+pub fn emit(ev: &Event) {
+    let Ok(line) = serde_json::to_string(ev) else { return };
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+/// Longest accepted command line; longer lines are discarded.
+const MAX_LINE: usize = 64 * 1024;
+
+/// Reads commands until EOF or an I/O error, skipping blank, over-long, non-UTF-8 and
+/// unparsable lines. Send errors (receiver dropped) are ignored. Returns the number of
+/// commands parsed.
+fn read_commands(mut r: impl BufRead, tx: &Sender<Command>) -> usize {
+    let mut parsed = 0;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.by_ref().take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if buf.last() != Some(&b'\n') && buf.len() > MAX_LINE {
+            // Over-long: drop everything up to the next newline.
+            loop {
+                buf.clear();
+                match r.by_ref().take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => return parsed,
+                    Ok(_) if buf.last() == Some(&b'\n') => break,
+                    Ok(_) => {}
+                }
+            }
+            log::debug!("ignoring over-long command line");
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            log::debug!("ignoring non-UTF-8 command line");
+            continue;
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Command>(line) {
+            Ok(c) => {
+                parsed += 1;
+                let _ = tx.send(c);
+            }
+            Err(e) => log::debug!("ignoring unparsable command ({e}): {line}"),
+        }
+    }
+    parsed
+}
+
+/// Spawns the stdin reader. EOF (GUI stopped or died) runs the shutdown path and exits.
+pub fn commands() -> Receiver<Command> {
+    let (tx, rx) = mpsc::channel();
+    let _ = thread::Builder::new().name("ipc-commands".into()).spawn(move || {
+        read_commands(std::io::stdin().lock(), &tx);
+        crate::status::shutdown(0);
+    });
+    rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_json_shape() {
+        let s = serde_json::to_string(&Event::Status { state: State::Connected }).unwrap();
+        assert_eq!(s, r#"{"type":"Status","state":"Connected"}"#);
+        let s = serde_json::to_string(&Event::Unpaired).unwrap();
+        assert_eq!(s, r#"{"type":"Unpaired"}"#);
+        let ev = Event::Paired { peer: PeerSummary { id: "a".into(), name: "n".into(), os: Os::MacOS, edge: Edge::Left } };
+        let back: Event = serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
+        assert_eq!(back, ev);
+    }
+
+    #[test]
+    fn command_roundtrip() {
+        let all = vec![
+            Command::PairingMode { on: true },
+            Command::Pair { id: Some("x".into()), addr: None },
+            Command::Pair { id: None, addr: Some("1.2.3.4:24800".into()) },
+            Command::EnterCode { code: "123456".into() },
+            Command::SetEdge { edge: Edge::Top },
+            Command::Unpair,
+            Command::SetSharing { on: false },
+            Command::ReloadSettings,
+        ];
+        for c in all {
+            let s = serde_json::to_string(&c).unwrap();
+            assert_eq!(serde_json::from_str::<Command>(&s).unwrap(), c);
+        }
+    }
+
+    #[test]
+    fn unknown_command_ignored() {
+        let input = "garbage\n{\"type\":\"Nope\"}\n{\"type\":\"Unpair\"}\n";
+        let (tx, rx) = mpsc::channel();
+        read_commands(input.as_bytes(), &tx);
+        drop(tx);
+        assert_eq!(rx.iter().collect::<Vec<_>>(), vec![Command::Unpair]);
+    }
+
+    fn run(bytes: &[u8]) -> (usize, Vec<Command>) {
+        let (tx, rx) = mpsc::channel();
+        let n = read_commands(std::io::Cursor::new(bytes.to_vec()), &tx);
+        drop(tx);
+        (n, rx.iter().collect())
+    }
+
+    #[test]
+    fn dropped_receiver_keeps_reading() {
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        let input = b"{\"type\":\"Unpair\"}\n{\"type\":\"Unpair\"}\n{\"type\":\"Unpair\"}\n";
+        assert_eq!(read_commands(std::io::Cursor::new(&input[..]), &tx), 3);
+    }
+
+    #[test]
+    fn non_utf8_line_skipped() {
+        let mut input = vec![0xff, 0xfe, b'\n'];
+        input.extend_from_slice(b"{\"type\":\"Unpair\"}\n");
+        assert_eq!(run(&input).1, vec![Command::Unpair]);
+    }
+
+    /// A valid EnterCode command line whose content (excluding the newline) is exactly `len` bytes.
+    fn code_line(len: usize) -> (Vec<u8>, Command) {
+        let (pre, post) = (r#"{"type":"EnterCode","code":""#, r#""}"#);
+        let code = "7".repeat(len - pre.len() - post.len());
+        (format!("{pre}{code}{post}").into_bytes(), Command::EnterCode { code })
+    }
+
+    #[test]
+    fn overlong_line_skipped() {
+        // Spaces then a valid command on ONE over-long line: without discard-to-newline the
+        // leftover tail would parse and Unpair would be delivered. Only the next line may be.
+        let mut input = vec![b' '; MAX_LINE + 5000];
+        input.extend_from_slice(b"{\"type\":\"Unpair\"}\n{\"type\":\"EnterCode\",\"code\":\"1\"}\n");
+        assert_eq!(run(&input).1, vec![Command::EnterCode { code: "1".into() }]);
+
+        // Over-long but otherwise valid: must be discarded, only the next line is delivered.
+        let (mut input, _) = code_line(MAX_LINE * 3 + 5);
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"type\":\"Unpair\"}\n");
+        assert_eq!(run(&input).1, vec![Command::Unpair]);
+
+        // Boundary: content of exactly MAX_LINE bytes (plus newline) is accepted.
+        let (mut input, cmd) = code_line(MAX_LINE);
+        input.extend_from_slice(b"\n{\"type\":\"Unpair\"}\n");
+        assert_eq!(run(&input).1, vec![cmd, Command::Unpair]);
+
+        // MAX_LINE + 1 bytes of content is discarded.
+        let (mut input, _) = code_line(MAX_LINE + 1);
+        input.extend_from_slice(b"\n{\"type\":\"Unpair\"}\n");
+        assert_eq!(run(&input).1, vec![Command::Unpair]);
+
+        // An over-long final line without a newline is discarded and reading ends cleanly.
+        let (mut input, _) = code_line(MAX_LINE + 10);
+        input.insert(0, b'\n');
+        assert_eq!(run(&input).1, vec![]);
+    }
+
+    #[test]
+    fn final_line_without_newline_delivered() {
+        assert_eq!(run(b"{\"type\":\"Unpair\"}").1, vec![Command::Unpair]);
+    }
+
+    #[test]
+    fn blank_line_skipped() {
+        assert_eq!(run(b"\n\n  \n{\"type\":\"Unpair\"}\n").1, vec![Command::Unpair]);
+    }
+}

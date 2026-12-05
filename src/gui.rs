@@ -2,6 +2,7 @@
 //! launched with `--config <file> --supervised`), so Start/Stop is a clean process lifecycle.
 
 use crate::config::{self, Settings};
+use crate::ipc;
 use crate::keymap::{LangKey, MacMod, ModMap};
 use anyhow::{anyhow, Context as _, Result};
 use eframe::egui;
@@ -89,9 +90,19 @@ struct Engine {
 fn pump(reader: impl std::io::Read + Send + 'static, shared: Arc<Shared>, ctx: egui::Context) {
     thread::spawn(move || {
         for line in BufReader::new(reader).lines().map_while(|l| l.ok()) {
-            match line.strip_prefix("@status:") {
-                Some(state) => *shared.state.lock().unwrap() = state.trim().to_string(),
-                None => shared.push_log(line),
+            match serde_json::from_str::<ipc::Event>(&line) {
+                Ok(ipc::Event::Status { state }) => {
+                    *shared.state.lock().unwrap() = match state {
+                        ipc::State::Connected => "connected",
+                        ipc::State::Forwarding => "remote",
+                        ipc::State::Controlled => "controlled",
+                        _ => "waiting",
+                    }
+                    .to_string()
+                }
+                Ok(ipc::Event::Log { line }) => shared.push_log(line),
+                Ok(_) => {}
+                Err(_) => shared.push_log(line),
             }
             ctx.request_repaint();
         }
