@@ -1,17 +1,7 @@
-# 복사해서 config.toml 로 사용하세요. CLI 플래그가 이 파일보다 우선합니다.
-# 양쪽 컴퓨터가 서로 마우스/키보드를 공유합니다. role은 누가 접속을 기다리는지만 정합니다.
+# 이 파일은 GUI가 관리하는 config.toml(자동 생성)의 예시입니다. 엔진은 `local-kvm --supervised --config <경로>`로만 실행됩니다.
+# 역할(master/client), 주소, 방향 플래그는 없습니다. 상대 컴퓨터는 페어링으로 등록되며 [peer] 항목은 엔진/GUI가 기록합니다.
 
-role = "master"                 # "master" = 접속을 기다림, "client" = peer로 접속
-
-# master: TCP+UDP 수신 주소 (기본 0.0.0.0:24800)
-# client: UDP 수신 주소      (기본 0.0.0.0:24801)
-bind = "0.0.0.0:24800"
-
-# client: 접속할 상대(master) 주소 (필수)
-# master: 지정하면 해당 IP만 허용 (선택)
-# peer = "192.168.0.10:24800"
-
-edge = "right"                  # 내 화면 기준 상대 컴퓨터가 있는 쪽: left|right|top|bottom (상대는 반대쪽으로 설정)
+device_name = "My Computer"     # 상대에게 보이는 이 컴퓨터 이름
 edge_inset = 16                 # 전환 후 커서를 가장자리에서 안쪽으로 둘 픽셀 수 (핑퐁 방지)
 
 # 스크롤 방향이 반대로 느껴지면 켜세요 (입력을 받는 쪽에서 적용)
@@ -38,3 +28,12 @@ rwin  = "command"
 #   none       : 무시
 # 한자 키(VK_HANJA)는 Option+Return(Mac 한자 변환)으로 입력됩니다.
 hangul = "ctrl_space"
+
+# 페어링된 상대 (하나만 저장됨, 자동 기록). public_key는 64자 소문자 hex.
+# [peer]
+# id = "0123456789abcdef"
+# name = "Laptop"
+# os = "MacOS"
+# public_key = "<64 hex>"
+# edge = "right"                # 내 화면 기준 상대 컴퓨터가 있는 쪽: left|right|top|bottom
+# last_addr = "192.168.0.10:24800"

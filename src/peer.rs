@@ -27,7 +27,7 @@
 //! macOS backend marks them), so only real local input can take control back.
 
 use crate::clipboard::ClipSync;
-use crate::config::{Config, Role};
+use crate::config::Settings;
 use crate::input::{is_failsafe, update_mods, Button, Desktop, Edge, HookHandler, RawEvent};
 use crate::keymap::{remap_mac_to_win, remap_win_to_mac, win_ime_key_to_mac};
 use crate::net::{writer_loop, PEER_TIMEOUT};
@@ -91,7 +91,13 @@ enum Job {
 }
 
 pub struct Peer {
-    cfg: Config,
+    cfg: Settings,
+    /// Edge of this screen the other machine is on.
+    edge: Edge,
+    /// Local address (TCP+UDP when listening, UDP only when dialing).
+    bind: SocketAddr,
+    /// Address to dial; `None` = listen.
+    dial: Option<SocketAddr>,
     /// This machine's displays; refreshed at every connection.
     desk: Mutex<Desktop>,
     inj: Injector,
@@ -116,14 +122,18 @@ pub struct Peer {
     jobs: Sender<Job>,
 }
 
-pub fn run(cfg: Config) -> Result<()> {
-    let udp = Arc::new(UdpSocket::bind(cfg.bind).with_context(|| format!("binding UDP {}", cfg.bind))?);
+pub fn run(cfg: Settings) -> Result<()> {
+    // Temporary until pairing/connection manager (task 7): dial the last known address, else listen.
+    let dial = cfg.peer.as_ref().and_then(|p| p.last_addr);
+    let edge = cfg.peer.as_ref().map(|p| p.edge).unwrap_or(Edge::Right);
+    let bind: SocketAddr = if dial.is_some() { "0.0.0.0:24801" } else { "0.0.0.0:24800" }.parse().expect("valid address");
+    let udp = Arc::new(UdpSocket::bind(bind).with_context(|| format!("binding UDP {}", bind))?);
     let desk = Desktop::new(platform::screens());
     info!(
         "displays {:?}, the other machine is on the {:?} edge (set it to {:?} there)",
         desk.screens,
-        cfg.edge,
-        cfg.edge.opposite()
+        edge,
+        edge.opposite()
     );
 
     let (jobs, job_rx) = mpsc::channel();
@@ -131,6 +141,9 @@ pub fn run(cfg: Config) -> Result<()> {
         inj: Injector::new(),
         clip: ClipSync::new(cfg.clipboard),
         cfg,
+        edge,
+        bind,
+        dial,
         desk: Mutex::new(desk),
         mode: AtomicU8::new(LOCAL),
         hook: Mutex::new(HookState::default()),
@@ -173,32 +186,29 @@ pub fn run(cfg: Config) -> Result<()> {
 
 impl Peer {
     fn network(self: &Arc<Self>, udp: Arc<UdpSocket>) {
-        match self.cfg.role {
-            Role::Master => {
+        match self.dial {
+            None => {
                 if let Err(e) = self.listen(&udp) {
                     log::error!("network failed: {e:#}");
                     process::exit(1);
                 }
             }
-            Role::Client => {
-                let addr = self.cfg.peer.expect("config requires peer for role client");
-                loop {
-                    let r = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-                        .with_context(|| format!("connecting to {addr}"))
-                        .and_then(|s| self.session(s, &udp, true));
-                    if let Err(e) = r {
-                        warn!("disconnected: {e:#}");
-                    }
-                    self.disconnect();
-                    thread::sleep(Duration::from_secs(2));
+            Some(addr) => loop {
+                let r = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+                    .with_context(|| format!("connecting to {addr}"))
+                    .and_then(|s| self.session(s, &udp, true));
+                if let Err(e) = r {
+                    warn!("disconnected: {e:#}");
                 }
-            }
+                self.disconnect();
+                thread::sleep(Duration::from_secs(2));
+            },
         }
     }
 
     fn listen(self: &Arc<Self>, udp: &Arc<UdpSocket>) -> Result<()> {
-        let listener = TcpListener::bind(self.cfg.bind).with_context(|| format!("binding TCP {}", self.cfg.bind))?;
-        info!("listening on {} (TCP+UDP), waiting for the other machine", self.cfg.bind);
+        let listener = TcpListener::bind(self.bind).with_context(|| format!("binding TCP {}", self.bind))?;
+        info!("listening on {} (TCP+UDP), waiting for the other machine", self.bind);
         for stream in listener.incoming() {
             let stream = match stream {
                 Ok(s) => s,
@@ -217,11 +227,6 @@ impl Peer {
 
     fn session(self: &Arc<Self>, stream: TcpStream, udp: &Arc<UdpSocket>, dialed: bool) -> Result<()> {
         let peer = stream.peer_addr()?;
-        if let (false, Some(allowed)) = (dialed, self.cfg.peer) {
-            if allowed.ip() != peer.ip() {
-                bail!("rejected connection from {peer} (allowed: {})", allowed.ip());
-            }
-        }
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(PEER_TIMEOUT))?;
         let mut rd = stream.try_clone()?;
@@ -286,7 +291,7 @@ impl Peer {
 
         self.hook.lock().unwrap().link = Some(Link { tcp: tx, motion: mtx });
         status::emit("connected");
-        info!("connected to {peer} ({peer_os:?}); move the cursor to the {:?} edge to cross over", self.cfg.edge);
+        info!("connected to {peer} ({peer_os:?}); move the cursor to the {:?} edge to cross over", self.edge);
 
         let mut buf = Vec::with_capacity(256);
         loop {
@@ -334,7 +339,7 @@ impl Peer {
                 return;
             }
             if blocked {
-                let port = self.cfg.bind.port();
+                let port = self.bind.port();
                 warn!(
                     "no UDP from the other machine for {}s: this machine's firewall is probably blocking UDP port {port}. \
                      Mouse movement falls back to TCP; allow UDP {port} for the lowest latency.",
@@ -375,7 +380,7 @@ impl Peer {
         if self.mode.compare_exchange(FORWARDING, LOCAL, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return;
         }
-        let (x, y) = self.desk.lock().unwrap().place(self.cfg.edge, ratio, self.cfg.edge_inset);
+        let (x, y) = self.desk.lock().unwrap().place(self.edge, ratio, self.cfg.edge_inset);
         platform::unlock_cursor();
         platform::set_cursor_pos(x, y);
         status::emit("connected");
@@ -397,8 +402,8 @@ impl Peer {
         match *ev {
             RawEvent::Move { x, y, .. } => {
                 let desk = self.desk.lock().unwrap();
-                if desk.at(self.cfg.edge, x, y) {
-                    let ratio = desk.ratio(self.cfg.edge, x, y);
+                if desk.at(self.edge, x, y) {
+                    let ratio = desk.ratio(self.edge, x, y);
                     drop(desk);
                     send_tcp(h, Msg::EnterScreen { ratio });
                     if let Some(l) = &h.link {
@@ -467,7 +472,7 @@ impl Peer {
             return;
         }
         let (px, py) = *self.pos.lock().unwrap();
-        let ratio = self.desk.lock().unwrap().ratio(self.cfg.edge, px, py);
+        let ratio = self.desk.lock().unwrap().ratio(self.edge, px, py);
         send_tcp(h, Msg::LeaveScreen { ratio });
         let _ = self.jobs.send(Job::ReleaseInjected);
         status::emit("connected");
@@ -514,7 +519,7 @@ impl Peer {
     /// The other machine's cursor crossed onto our screen.
     fn enter(&self, ratio: f32) {
         self.release_injected();
-        let (x, y) = self.desk.lock().unwrap().place(self.cfg.edge, ratio, self.cfg.edge_inset);
+        let (x, y) = self.desk.lock().unwrap().place(self.edge, ratio, self.cfg.edge_inset);
         {
             let _h = self.hook.lock().unwrap();
             if self.mode.load(Ordering::SeqCst) == FORWARDING {
@@ -681,7 +686,7 @@ impl Peer {
         if dx == 0 && dy == 0 {
             return;
         }
-        let edge = self.cfg.edge;
+        let edge = self.edge;
         let mut pos = self.pos.lock().unwrap();
         let desk = self.desk.lock().unwrap();
         let (nx, ny) = desk.step(*pos, dx, dy);

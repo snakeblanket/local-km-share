@@ -1,14 +1,12 @@
 //! Settings window + tray icon. The engine runs as a child process (this same binary,
 //! launched with `--config <file> --supervised`), so Start/Stop is a clean process lifecycle.
 
-use crate::config::{self, Role, DEFAULT_CLIENT_BIND, DEFAULT_MASTER_BIND};
-use crate::input::Edge;
+use crate::config::{self, Settings};
 use crate::keymap::{LangKey, MacMod, ModMap};
 use anyhow::{anyhow, Context as _, Result};
 use eframe::egui;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -59,119 +57,10 @@ fn install_korean_font(ctx: &egui::Context) {
 }
 
 // ---------------------------------------------------------------- settings
-
-struct Settings {
-    role: Role,
-    bind: String,
-    peer: String,
-    edge: Edge,
-    edge_inset: i32,
-    invert_x: bool,
-    invert_y: bool,
-    clipboard: bool,
-    keymap: ModMap,
-}
-
-impl Settings {
-    fn default_bind(role: Role) -> &'static str {
-        match role {
-            Role::Master => DEFAULT_MASTER_BIND,
-            Role::Client => DEFAULT_CLIENT_BIND,
-        }
-    }
-
-    fn defaults() -> Self {
-        let role = Role::Master;
-        Settings {
-            role,
-            bind: Self::default_bind(role).into(),
-            peer: String::new(),
-            edge: Edge::Right,
-            edge_inset: 16,
-            invert_x: false,
-            invert_y: false,
-            clipboard: true,
-            keymap: ModMap::default(),
-        }
-    }
-
-    fn load(path: &PathBuf) -> Self {
-        let mut s = Self::defaults();
-        if let Ok(f) = config::read_file(path) {
-            s.role = f.role.unwrap_or(s.role);
-            s.bind = f.bind.map(|b| b.to_string()).unwrap_or_else(|| Self::default_bind(s.role).into());
-            s.peer = f.peer.map(|p| p.to_string()).unwrap_or_default();
-            s.edge = f.edge.unwrap_or(s.edge);
-            s.edge_inset = f.edge_inset.unwrap_or(s.edge_inset);
-            s.invert_x = f.invert_scroll_x;
-            s.invert_y = f.invert_scroll_y;
-            s.clipboard = f.clipboard.unwrap_or(true);
-            s.keymap = f.keymap;
-        }
-        s
-    }
-
-    fn validate(&self) -> Result<()> {
-        self.bind.trim().parse::<SocketAddr>().map_err(|_| anyhow!("Bind must look like 0.0.0.0:24800"))?;
-        match (self.peer.trim().is_empty(), self.role) {
-            (true, Role::Client) => Err(anyhow!("Enter the other machine's address, e.g. 192.168.0.10:24800")),
-            (false, _) => self
-                .peer
-                .trim()
-                .parse::<SocketAddr>()
-                .map(|_| ())
-                .map_err(|_| anyhow!("Peer must look like 192.168.0.10:24800")),
-            _ => Ok(()),
-        }
-    }
-
-    fn to_toml(&self) -> String {
-        let k = &self.keymap;
-        let mut s = format!(
-            "role = \"{}\"\nbind = \"{}\"\nedge = \"{}\"\nedge_inset = {}\ninvert_scroll_x = {}\ninvert_scroll_y = {}\nclipboard = {}\n",
-            if self.role == Role::Master { "master" } else { "client" },
-            self.bind.trim(),
-            edge_name(self.edge),
-            self.edge_inset,
-            self.invert_x,
-            self.invert_y,
-            self.clipboard,
-        );
-        if !self.peer.trim().is_empty() {
-            s.push_str(&format!("peer = \"{}\"\n", self.peer.trim()));
-        }
-        s.push_str(&format!(
-            "\n[keymap]\nlctrl = \"{}\"\nrctrl = \"{}\"\nlalt = \"{}\"\nralt = \"{}\"\nlwin = \"{}\"\nrwin = \"{}\"\nhangul = \"{}\"\n",
-            k.lctrl.name(),
-            k.rctrl.name(),
-            k.lalt.name(),
-            k.ralt.name(),
-            k.lwin.name(),
-            k.rwin.name(),
-            k.hangul.name(),
-        ));
-        s
-    }
-}
-
-fn edge_name(e: Edge) -> &'static str {
-    match e {
-        Edge::Left => "left",
-        Edge::Right => "right",
-        Edge::Top => "top",
-        Edge::Bottom => "bottom",
-    }
-}
+// Placeholder form until the GUI rewrite: pairing and the peer record live in the engine.
 
 fn config_path() -> PathBuf {
-    let base = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
-    } else {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
-    };
-    base.unwrap_or_else(|| PathBuf::from(".")).join("local-kvm").join("config.toml")
+    config::config_dir().join("config.toml")
 }
 
 // ---------------------------------------------------------------- engine process
@@ -310,6 +199,8 @@ struct App {
     shared: Arc<Shared>,
     engine: Option<Engine>,
     error: Option<String>,
+    /// Set when config.toml exists but could not be read; saving would overwrite it, so Start is refused.
+    load_error: Option<String>,
     tray: Option<Tray>,
     last_title: String,
     quitting: bool,
@@ -318,13 +209,21 @@ struct App {
 impl App {
     fn new(ctx: &egui::Context) -> Self {
         let path = config_path();
+        let (settings, load_error) = match Settings::load(&path) {
+            Ok(s) => (s, None),
+            Err(e) => {
+                log::error!("{e:#}");
+                (Settings::default(), Some(format!("{e:#}")))
+            }
+        };
         App {
-            settings: Settings::load(&path),
+            settings,
+            error: load_error.clone(),
+            load_error,
             tray: make_tray(ctx),
             path,
             shared: Arc::new(Shared::default()),
             engine: None,
-            error: None,
             last_title: String::new(),
             quitting: false,
         }
@@ -335,18 +234,12 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context) {
-        self.error = None;
-        if let Err(e) = self.settings.validate() {
-            self.error = Some(e.to_string());
+        if let Some(e) = &self.load_error {
+            self.error = Some(format!("config.toml was not loaded, so it will not be overwritten: {e}"));
             return;
         }
-        let write = || -> Result<()> {
-            if let Some(dir) = self.path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::write(&self.path, self.settings.to_toml())?;
-            Ok(())
-        };
+        self.error = None;
+        let write = || self.settings.save(&self.path);
         if let Err(e) = write() {
             self.error = Some(format!("Cannot save config: {e}"));
             return;
@@ -499,46 +392,14 @@ impl App {
     fn settings_form(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.settings;
         egui::Grid::new("settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            // Both machines share their mouse/keyboard; this only decides who dials whom.
-            ui.label("Connection");
-            // Stacked: side by side the two labels run past the window edge.
-            ui.vertical(|ui| {
-                let before = s.role;
-                ui.radio_value(&mut s.role, Role::Master, "Wait for the other machine");
-                ui.radio_value(&mut s.role, Role::Client, "Connect to the other machine");
-                if s.role != before && s.bind == Settings::default_bind(before) {
-                    s.bind = Settings::default_bind(s.role).into();
-                }
-            });
-            ui.end_row();
-
-            ui.label(if s.role == Role::Master { "Listen address" } else { "Local UDP address" });
-            ui.text_edit_singleline(&mut s.bind);
-            ui.end_row();
-
-            ui.label(if s.role == Role::Master { "Allowed IP (optional)" } else { "Other machine's address" });
-            ui.text_edit_singleline(&mut s.peer);
-            ui.end_row();
-
-            ui.label("Other machine is on my");
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("edge").selected_text(edge_name(s.edge)).show_ui(ui, |ui| {
-                    for e in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-                        ui.selectable_value(&mut s.edge, e, edge_name(e));
-                    }
-                });
-                ui.weak(format!("(set it to {} there)", edge_name(s.edge.opposite())));
-            });
-            ui.end_row();
-
             ui.label("Edge inset (px)");
             ui.add(egui::DragValue::new(&mut s.edge_inset).range(2..=200));
             ui.end_row();
 
             ui.label("Invert scroll");
             ui.horizontal(|ui| {
-                ui.checkbox(&mut s.invert_x, "horizontal");
-                ui.checkbox(&mut s.invert_y, "vertical");
+                ui.checkbox(&mut s.invert_scroll_x, "horizontal");
+                ui.checkbox(&mut s.invert_scroll_y, "vertical");
             });
             ui.end_row();
 

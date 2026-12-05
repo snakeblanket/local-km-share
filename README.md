@@ -26,7 +26,6 @@
 - **macOS:** 응용 프로그램 폴더의 LocalKVM을 실행합니다. 손쉬운 사용/입력 모니터링 권한은 이 앱에 부여합니다. 직접 빌드한 ad-hoc 서명 앱은 다시 빌드할 때마다 서명이 바뀌어 권한을 다시 켜야 할 수 있습니다(Developer ID로 서명한 배포본은 그대로 유지됩니다).
 - **Windows:** `local-kvm.exe`를 더블클릭합니다. CLI 플래그를 주면 GUI 없이 동작합니다.
 - GUI는 같은 실행 파일을 엔진 프로세스로 띄웁니다. Stop을 누르거나 GUI가 종료되면 엔진은 눌린 키/버튼을 해제하고 커서 잠금을 풀고 종료합니다. CLI로 실행했을 때 Ctrl+C나 SIGTERM으로 끝내도 같은 정리를 합니다.
-- GUI 없는 빌드: `cargo build --release --no-default-features`
 
 ## 동작
 

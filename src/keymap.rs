@@ -7,10 +7,10 @@
 //! positional inverse (Command -> Win, Option -> Alt, Control -> Ctrl) used when a macOS
 //! machine reports its own keys.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// A macOS modifier that a Windows modifier key is swapped with.
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MacMod {
     #[serde(rename = "command")]
     Command,
@@ -52,7 +52,7 @@ impl MacMod {
 
 /// What the Korean 한/영 key (Windows `VK_HANGUL`) does on a Mac, and which Mac key
 /// becomes 한/영 on Windows.
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum LangKey {
     /// Control+Space: macOS's default "select previous input source" shortcut.
     #[default]
@@ -89,7 +89,7 @@ const VK_CAPITAL: u16 = 0x14;
 
 /// Modifier swap table between a Windows keyboard and a Mac keyboard.
 /// Each entry says which macOS modifier a Windows modifier key becomes (and vice versa).
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct ModMap {
     pub lctrl: MacMod,
