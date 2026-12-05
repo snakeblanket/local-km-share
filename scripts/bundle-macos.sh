@@ -34,7 +34,9 @@ for t in $TARGETS; do
     bins="$bins target/$t/release/local-kvm"
 done
 
-rm -rf "$APP"
+DMG=dist/LocalKVM-$VERSION.dmg
+# A failed run must not leave an older or unnotarized DMG under the release name.
+rm -rf "$APP" "$DMG"
 mkdir -p "$APP/Contents/MacOS"
 # shellcheck disable=SC2086 # $bins is a space-separated list of paths without spaces
 lipo -create $bins -output "$APP/Contents/MacOS/local-kvm"
@@ -55,7 +57,6 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-DMG=dist/LocalKVM-$VERSION.dmg
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -87,15 +88,17 @@ fi
 mkdir "$TMP/dmg"
 ditto "$APP" "$TMP/dmg/LocalKVM.app"
 ln -s /Applications "$TMP/dmg/Applications"
-rm -f "$DMG"
-hdiutil create -quiet -volname "Local KVM" -srcfolder "$TMP/dmg" -ov -format UDZO "$DMG"
+# Built, signed and notarized in the temp dir; moved to $DMG only once every step passed.
+img="$TMP/LocalKVM.dmg"
+hdiutil create -quiet -volname "Local KVM" -srcfolder "$TMP/dmg" -ov -format UDZO "$img"
 if [ -n "$SIGN_IDENTITY" ]; then
-    codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
+    codesign --force --timestamp --sign "$SIGN_IDENTITY" "$img"
 fi
 if [ -n "$SIGN_IDENTITY" ] && [ -n "$NOTARY_PROFILE" ]; then
-    notarize "$DMG"
-    xcrun stapler staple "$DMG"
+    notarize "$img"
+    xcrun stapler staple "$img"
 fi
+mv "$img" "$DMG"
 
 echo "Built $APP and $DMG ($VERSION, $BUNDLE_ID)"
 if [ -n "$SIGN_IDENTITY" ] && [ -n "$NOTARY_PROFILE" ]; then
