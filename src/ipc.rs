@@ -38,6 +38,10 @@ pub enum Event {
     Lost { id: String },
     PairCode { code: String },
     PairNeedsCode { peer_name: String },
+    /// `error` when `ok` is false: "wrong_code" (try again), "too_many_attempts" (the third
+    /// wrong code: this request is over), "failed" (aborted after the key exchange, or a
+    /// protocol/IO error), "rejected" (the other side is not in pairing mode), "unreachable",
+    /// "timeout" (no code entered in time), "cancelled", "version" (incompatible version).
     PairResult { ok: bool, error: Option<String> },
     Paired { peer: PeerSummary },
     TrustBroken { peer_id: String },
@@ -47,6 +51,7 @@ pub enum Event {
     PairingModeOff { reason: String },
     LayoutChanged { edge: Edge },
     Unpaired,
+    /// A message for the user's log view (e.g. a corrupt identity.key at startup).
     Log { line: String },
 }
 

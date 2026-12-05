@@ -203,6 +203,8 @@ struct Core {
     responding: AtomicBool,
     /// Wrong codes in the current pairing-mode session.
     pair_failures: AtomicUsize,
+    /// The inbound pairing's stream, so `PairingMode{on:false}` can cancel it.
+    responder_stream: Mutex<Option<TcpStream>>,
     live: Mutex<Option<Live>>,
     /// Connections being set up (hello/pairing/handshake); no auto-dial meanwhile.
     pending: AtomicUsize,
@@ -259,6 +261,7 @@ pub fn run(
         sharing: AtomicBool::new(true),
         responding: AtomicBool::new(false),
         pair_failures: AtomicUsize::new(0),
+        responder_stream: Mutex::new(None),
         live: Mutex::new(None),
         pending: AtomicUsize::new(0),
         trust_broken: Mutex::new(None),
@@ -374,7 +377,7 @@ impl Core {
         Msg::Hello {
             version: VERSION,
             device_id: self.id.device_id.clone(),
-            name: self.settings.lock().unwrap().device_name.clone(),
+            name: clamp_name(&self.settings.lock().unwrap().device_name),
             os: Os::current(),
             udp_port: self.port,
             intent,
@@ -384,7 +387,7 @@ impl Core {
     fn me_intro(&self) -> Introduce {
         Introduce {
             device_id: self.id.device_id.clone(),
-            name: self.settings.lock().unwrap().device_name.clone(),
+            name: clamp_name(&self.settings.lock().unwrap().device_name),
             os: Os::current(),
             public_key: self.id.public_key,
         }
@@ -399,6 +402,12 @@ impl Core {
                     self.pair_failures.store(0, Ordering::SeqCst);
                 }
                 self.pairing_mode.store(on, Ordering::SeqCst);
+                if !on {
+                    // Cancel a pairing in progress (it may be waiting up to CODE_WAIT).
+                    if let Some(s) = self.responder_stream.lock().unwrap().take() {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
+                }
             }
             Command::Pair { id, addr } => self.start_pairing(id, addr),
             Command::EnterCode { code } => {
@@ -410,6 +419,8 @@ impl Core {
                 let had = match self.settings.lock().unwrap().peer.as_mut() {
                     Some(p) => {
                         p.edge = edge;
+                        // Until the peer acknowledges it; resent when a session goes live.
+                        p.layout_dirty = true;
                         true
                     }
                     None => false,
@@ -527,7 +538,10 @@ impl Core {
 
     /// Stores a freshly paired device, replacing any previous one, and announces it.
     /// `None` if its device id is not derived from its key (the dial rule relies on that).
-    fn store_peer(&self, them: Introduce, addr: SocketAddr, default_edge: Edge) -> Option<PeerRecord> {
+    /// The initiator's edge is the one both sides end up with: it is marked `layout_dirty`
+    /// and sent as `SetLayout` when the session goes live; the responder adopts the opposite.
+    fn store_peer(&self, them: Introduce, addr: SocketAddr, initiator: bool) -> Option<PeerRecord> {
+        let default_edge = if initiator { Edge::Right } else { Edge::Left };
         if !id_matches_key(&them.device_id, &them.public_key) {
             warn!("pairing: the other device's id does not match its key; refusing it");
             return None;
@@ -545,6 +559,7 @@ impl Core {
                 public_key: them.public_key,
                 edge,
                 last_addr: Some(addr),
+                layout_dirty: initiator,
             };
             s.peer = Some(rec.clone());
             rec
@@ -600,15 +615,40 @@ impl Core {
     }
 
     /// The peer moved its layout edge: ours is the opposite one.
-    fn peer_layout(&self, edge: Edge) {
+    /// Acknowledges it over `tcp`. When both sides changed the layout without the other
+    /// confirming it (both dirty), the smaller device_id's edge wins: that side ignores the
+    /// peer's `SetLayout`, and the peer adopts the winner's when it arrives.
+    fn peer_layout(&self, edge: Edge, tcp: &Sender<Msg>) {
         let mine = edge.opposite();
-        match self.settings.lock().unwrap().peer.as_mut() {
-            Some(p) => p.edge = mine,
-            None => return,
+        {
+            let mut s = self.settings.lock().unwrap();
+            let Some(p) = s.peer.as_mut() else { return };
+            if p.layout_dirty && self.id.device_id < p.id {
+                debug!("layout conflict: keeping this side's edge {:?}", p.edge);
+                return;
+            }
+            p.edge = mine;
+            p.layout_dirty = false;
         }
         self.save();
         self.engine.set_edge(mine);
+        let _ = tcp.send(Msg::LayoutAck { edge });
         self.emit(Event::LayoutChanged { edge: mine });
+    }
+
+    /// The peer applied our `SetLayout { edge }`: no need to resend it, unless the edge has
+    /// changed again since.
+    fn layout_acked(&self, edge: Edge) {
+        let changed = match self.settings.lock().unwrap().peer.as_mut() {
+            Some(p) if p.layout_dirty && p.edge == edge => {
+                p.layout_dirty = false;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.save();
+        }
     }
 
     // ------------------------------------------------------------ connections
@@ -677,12 +717,13 @@ impl Core {
             };
             match pairing::initiate(&mut s, &me, code.trim()) {
                 Ok(them) => {
-                    let rec = self.store_peer(them, addr, Edge::Right).ok_or("failed")?;
+                    let rec = self.store_peer(them, addr, true).ok_or("failed")?;
                     return Ok(Some((s, rec, dest)));
                 }
                 Err(PairError::WrongCode) => {
                     info!("pairing: wrong code (attempt {attempt} of {MAX_PAIR_ATTEMPTS})");
-                    self.emit(Event::PairResult { ok: false, error: Some("wrong_code".into()) });
+                    let error = if attempt == MAX_PAIR_ATTEMPTS { "too_many_attempts" } else { "wrong_code" };
+                    self.emit(Event::PairResult { ok: false, error: Some(error.into()) });
                 }
                 Err(e) => {
                     warn!("pairing with {addr} failed: {e}");
@@ -737,10 +778,19 @@ impl Core {
             debug!("pairing request from {} rejected (not in pairing mode)", h.device_id);
             return Ok(());
         }
-        let r = self.respond_attempts(&mut s);
+        *self.responder_stream.lock().unwrap() = s.try_clone().ok();
+        // Pairing mode may have been turned off between the check and registering the stream.
+        let r = if self.pairing_mode.load(Ordering::SeqCst) { self.respond_attempts(&mut s) } else { Ok(None) };
+        *self.responder_stream.lock().unwrap() = None;
         self.responding.store(false, Ordering::SeqCst);
+        let cancelled = !self.pairing_mode.load(Ordering::SeqCst);
         match r {
-            Ok(Some(them)) => match self.store_peer(them, dest, Edge::Left) {
+            Ok(Some(_)) | Err(_) if cancelled => {
+                info!("pairing cancelled (pairing mode turned off)");
+                self.emit(Event::PairResult { ok: false, error: Some("cancelled".into()) });
+                Ok(())
+            }
+            Ok(Some(them)) => match self.store_peer(them, dest, false) {
                 Some(rec) => self.secure(s, rec, dest, false, guard),
                 None => {
                     self.emit(Event::PairResult { ok: false, error: Some("failed".into()) });
@@ -772,13 +822,17 @@ impl Core {
                 Ok(them) => return Ok(Some(them)),
                 Err(PairError::WrongCode) => {
                     info!("pairing: wrong code entered on the other device (attempt {attempt} of {MAX_PAIR_ATTEMPTS})");
-                    if self.failed_attempt("wrong_code") {
+                    let error = if attempt == MAX_PAIR_ATTEMPTS { "too_many_attempts" } else { "wrong_code" };
+                    if self.failed_attempt(error) {
                         return Ok(None);
                     }
                 }
                 // Our sealed message may already be out, enough for the requester to test
                 // its guess offline: hanging up (or any other failure) costs an attempt too.
                 Err(PairError::AfterSpake(e)) => {
+                    if !self.pairing_mode.load(Ordering::SeqCst) {
+                        bail!("cancelled"); // our own PairingMode{on:false} cut the stream
+                    }
                     info!("pairing: the other device broke off after the key exchange ({e})");
                     self.failed_attempt("failed");
                     return Ok(None);
@@ -798,7 +852,7 @@ impl Core {
         if self.pair_failures.fetch_add(1, Ordering::SeqCst) + 1 < MAX_PAIR_FAILURES {
             return false;
         }
-        warn!("{MAX_PAIR_FAILURES} failed pairing attempts: pairing mode turned off");
+        warn!("{MAX_PAIR_FAILURES} failed pairing attempts (wrong codes or hang-ups after the key exchange): pairing mode turned off");
         self.pairing_mode.store(false, Ordering::SeqCst);
         self.emit(Event::PairingModeOff { reason: "too_many_attempts".into() });
         true
@@ -877,6 +931,12 @@ impl Core {
             *live = Some(Live { gen, tcp: tcp.clone(), stream: s.try_clone()? });
         }
         drop(guard);
+        // A layout change the peer has not confirmed (made offline, or this side started
+        // the pairing) goes out first, before anything from the peer is handled.
+        let pending_layout = self.settings.lock().unwrap().peer.as_ref().filter(|p| p.layout_dirty).map(|p| p.edge);
+        if let Some(edge) = pending_layout {
+            let _ = tcp.send(Msg::SetLayout { edge });
+        }
         drop(tcp);
         self.update_last_addr(&rec.id, dest);
         self.status();
@@ -906,9 +966,15 @@ impl Core {
         loop {
             match m {
                 Msg::SetLayout { edge } => {
+                    let tcp = self.live.lock().unwrap().as_ref().filter(|l| l.gen == gen).map(|l| l.tcp.clone());
+                    if let Some(tcp) = tcp {
+                        self.peer_layout(edge, &tcp);
+                    }
+                }
+                Msg::LayoutAck { edge } => {
                     let is_live = self.live.lock().unwrap().as_ref().map(|l| l.gen) == Some(gen);
                     if is_live {
-                        self.peer_layout(edge);
+                        self.layout_acked(edge);
                     }
                 }
                 Msg::Unpair => {
@@ -1075,7 +1141,7 @@ mod tests {
     }
 
     fn record(of: &Identity, addr: Option<SocketAddr>, edge: Edge) -> PeerRecord {
-        PeerRecord { id: of.device_id.clone(), name: format!("dev-{}", &of.device_id[..4]), os: Os::current(), public_key: of.public_key, edge, last_addr: addr }
+        PeerRecord { id: of.device_id.clone(), name: format!("dev-{}", &of.device_id[..4]), os: Os::current(), public_key: of.public_key, edge, last_addr: addr, layout_dirty: false }
     }
 
     fn connected(e: &Event) -> bool {
@@ -1131,10 +1197,14 @@ mod tests {
         assert!(a.wait(10, |e| matches!(e, Event::PairNeedsCode { .. })).is_some());
         let code = pair_code(&b);
         let wrong = format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000);
-        for _ in 0..3 {
+        for i in 0..3 {
             a.cmd(Command::EnterCode { code: wrong.clone() });
             let r = a.wait(10, |e| matches!(e, Event::PairResult { .. }));
-            assert_eq!(r, Some(Event::PairResult { ok: false, error: Some("wrong_code".into()) }));
+            // The last attempt says the request is over.
+            let expect = if i < 2 { "wrong_code" } else { "too_many_attempts" };
+            assert_eq!(r, Some(Event::PairResult { ok: false, error: Some(expect.into()) }));
+            let rb = b.wait(10, |e| matches!(e, Event::PairResult { .. }));
+            assert_eq!(rb, Some(Event::PairResult { ok: false, error: Some(expect.into()) }));
         }
         // The request is over: the right code no longer does anything.
         a.cmd(Command::EnterCode { code });
@@ -1290,14 +1360,15 @@ mod tests {
             assert!(a.wait(10, |e| matches!(e, Event::PairNeedsCode { .. })).is_some(), "after {failures} failures");
             let code = pair_code(&b);
             let wrong = format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000);
-            for _ in 0..3 {
+            for i in 0..3 {
                 if failures == 10 {
                     break;
                 }
                 let started = Instant::now();
                 a.cmd(Command::EnterCode { code: wrong.clone() });
                 let r = a.wait(15, |e| matches!(e, Event::PairResult { .. }));
-                assert_eq!(r, Some(Event::PairResult { ok: false, error: Some("wrong_code".into()) }));
+                let expect = if i < 2 { "wrong_code" } else { "too_many_attempts" };
+                assert_eq!(r, Some(Event::PairResult { ok: false, error: Some(expect.into()) }));
                 // The responder holds each wrong code for a second before it goes on.
                 assert!(b.wait(5, |e| matches!(e, Event::PairResult { .. })).is_some());
                 assert!(started.elapsed() >= Duration::from_millis(900), "no delay after a wrong code");
@@ -1436,6 +1507,113 @@ mod tests {
         }
         assert!(b.wait(5, |e| matches!(e, Event::PairingModeOff { .. })).is_some());
         assert_eq!(b.peer(), None);
+    }
+
+    /// Important 1: an edge changed while not connected reaches the peer when the next
+    /// session goes live (here on the listener side, which never dials).
+    #[test]
+    fn layout_change_while_offline_syncs_on_connect() {
+        let (small, large) = ordered();
+        let b = start(large.clone(), Some(record(&small, None, Edge::Left)));
+        b.cmd(Command::SetEdge { edge: Edge::Top });
+        thread::sleep(Duration::from_millis(300));
+        assert!(b.peer().unwrap().layout_dirty);
+        assert!(b.saved_peer().unwrap().layout_dirty, "the pending sync must survive a restart");
+        let a = start(small.clone(), Some(record(&large, Some(b.addr()), Edge::Right)));
+        assert_eq!(a.wait(10, |e| matches!(e, Event::LayoutChanged { .. })), Some(Event::LayoutChanged { edge: Edge::Bottom }));
+        assert_eq!(a.peer().unwrap().edge, Edge::Bottom);
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(b.peer().unwrap().edge, Edge::Top);
+        assert!(!b.peer().unwrap().layout_dirty, "the peer's LayoutAck clears the flag");
+        assert!(!b.saved_peer().unwrap().layout_dirty);
+        assert!(!a.peer().unwrap().layout_dirty);
+
+        // Both sides changed it offline: one deterministic winner (the smaller id), no swap.
+        a.settings.lock().unwrap().peer.as_mut().unwrap().last_addr = Some("127.0.0.1:9".parse().unwrap());
+        b.cmd(Command::Unpair); // ends the session; re-seed both records as dirty
+        thread::sleep(Duration::from_millis(800));
+        let (a2, b2) = (record(&b.id, Some(b.addr()), Edge::Left), record(&a.id, None, Edge::Bottom));
+        let a2 = PeerRecord { layout_dirty: true, ..a2 };
+        let b2 = PeerRecord { layout_dirty: true, ..b2 };
+        drop((a, b));
+        let b = start(large, Some(b2));
+        let a = start(small, Some(PeerRecord { last_addr: Some(b.addr()), ..a2 }));
+        assert!(a.wait(10, connected).is_some());
+        thread::sleep(Duration::from_millis(800));
+        let (ea, eb) = (a.peer().unwrap(), b.peer().unwrap());
+        assert_eq!(ea.edge, Edge::Left, "the smaller id keeps its edge");
+        assert_eq!(eb.edge, Edge::Right);
+        assert!(!ea.layout_dirty && !eb.layout_dirty);
+    }
+
+    /// Important 1: re-pairing with a device one side still remembers leaves both edges
+    /// mirrored (the initiator's edge wins).
+    #[test]
+    fn repair_keeps_layouts_consistent() {
+        for initiator_remembers in [true, false] {
+            let (ia, ib) = (ident(), ident());
+            let (ra, rb) = if initiator_remembers {
+                (Some(record(&ib, None, Edge::Top)), None)
+            } else {
+                (None, Some(record(&ia, None, Edge::Top)))
+            };
+            let (a, b) = (start(ia, ra), start(ib, rb));
+            b.cmd(Command::PairingMode { on: true });
+            a.cmd(Command::Pair { id: None, addr: Some(b.addr().to_string()) });
+            assert!(a.wait(10, |e| matches!(e, Event::PairNeedsCode { .. })).is_some());
+            let code = pair_code(&b);
+            a.cmd(Command::EnterCode { code });
+            assert!(a.wait(10, connected).is_some());
+            assert!(b.wait(10, connected).is_some());
+            thread::sleep(Duration::from_millis(500));
+            let (pa, pb) = (a.peer().unwrap(), b.peer().unwrap());
+            assert_eq!(pa.edge, pb.edge.opposite(), "initiator_remembers={initiator_remembers}: {pa:?} vs {pb:?}");
+            assert_eq!(a.saved_peer().unwrap().edge, b.saved_peer().unwrap().edge.opposite());
+            assert!(!pa.layout_dirty && !pb.layout_dirty);
+        }
+    }
+
+    /// M5: turning pairing mode off cancels a pairing that is waiting for the code, and
+    /// frees the slot for the next one.
+    #[test]
+    fn pairing_mode_off_cancels_responder() {
+        let (a, b) = (start(ident(), None), start(ident(), None));
+        b.cmd(Command::PairingMode { on: true });
+        a.cmd(Command::Pair { id: None, addr: Some(b.addr().to_string()) });
+        assert!(a.wait(10, |e| matches!(e, Event::PairNeedsCode { .. })).is_some());
+        let code = pair_code(&b);
+        b.cmd(Command::PairingMode { on: false });
+        thread::sleep(Duration::from_millis(300));
+        a.cmd(Command::EnterCode { code });
+        let evs = a.collect(3);
+        assert!(!evs.iter().any(|e| matches!(e, Event::Paired { .. })), "{evs:?}");
+        assert_eq!(b.peer(), None);
+        b.cmd(Command::PairingMode { on: true });
+        thread::sleep(Duration::from_millis(300));
+        a.cmd(Command::Pair { id: None, addr: Some(b.addr().to_string()) });
+        assert!(a.wait(10, |e| matches!(e, Event::PairNeedsCode { .. })).is_some());
+        let code = pair_code(&b);
+        a.cmd(Command::EnterCode { code });
+        assert!(a.wait(10, |e| matches!(e, Event::Paired { .. })).is_some());
+    }
+
+    /// M1: an over-long device name is clamped before it goes on the wire (a Hello over
+    /// MAX_HELLO would be refused).
+    #[test]
+    fn long_device_name_still_pairs() {
+        let a = start(ident(), None);
+        let id = ident();
+        let b = start_with(id, None, "가".repeat(2000));
+        b.cmd(Command::PairingMode { on: true });
+        a.cmd(Command::Pair { id: None, addr: Some(b.addr().to_string()) });
+        match a.wait(10, |e| matches!(e, Event::PairNeedsCode { .. } | Event::PairResult { .. })) {
+            Some(Event::PairNeedsCode { peer_name }) => assert_eq!(peer_name.chars().count(), 64),
+            other => panic!("{other:?}"),
+        }
+        let code = pair_code(&b);
+        a.cmd(Command::EnterCode { code });
+        assert!(a.wait(10, |e| matches!(e, Event::Paired { .. })).is_some());
+        assert_eq!(a.peer().unwrap().name.chars().count(), 64);
     }
 
     #[test]

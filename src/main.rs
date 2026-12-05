@@ -34,7 +34,18 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let settings = Settings::load(&cli.config)?;
     let dir = cli.config.parent().map(|d| d.to_path_buf()).unwrap_or_else(config::config_dir);
-    let id = identity::Identity::load_or_create(&dir)?;
+    let id = match identity::Identity::load_or_create(&dir) {
+        Ok(id) => id,
+        Err(e) => {
+            // Tell the GUI, not only stderr: a corrupt key file needs the user's decision.
+            ipc::emit(&ipc::Event::Log {
+                line: format!(
+                    "error: the device key (identity.key) cannot be used: {e:#}. Remove it to create a new one; this computer must then be paired again."
+                ),
+            });
+            return Err(e);
+        }
+    };
     // EOF on stdin (GUI stopped or died) runs the shutdown path.
     let commands = ipc::commands();
     status::handle_termination_signals();

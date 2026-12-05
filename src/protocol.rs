@@ -91,6 +91,9 @@ pub enum Msg {
     PairFailed,
     /// Encrypted session: the sender's layout edge changed; the receiver stores `edge.opposite()`.
     SetLayout { edge: Edge },
+    /// Encrypted session: the `SetLayout { edge }` was applied (the sender of `SetLayout`
+    /// stops resending it).
+    LayoutAck { edge: Edge },
     /// Encrypted session: the sender forgot this device; the receiver forgets the sender too.
     Unpair,
 }
@@ -199,6 +202,7 @@ mod tests {
             Msg::Hello { version: VERSION, device_id: "0123456789abcdef".into(), name: "맥".into(), os: Os::MacOS, udp_port: 24800, intent: Intent::Pair },
             Msg::Accepted,
             Msg::SetLayout { edge: Edge::Top },
+            Msg::LayoutAck { edge: Edge::Left },
             Msg::Unpair,
             Msg::Heartbeat,
             Msg::EnterScreen { ratio: 0.25 },

@@ -1,6 +1,5 @@
 //! Platform-neutral input types shared by the platform layer and the state machines.
 
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -36,9 +35,8 @@ pub trait HookHandler: Send + Sync {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-#[value(rename_all = "lower")]
 pub enum Edge {
     Left,
     Right,

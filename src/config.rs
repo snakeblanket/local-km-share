@@ -31,6 +31,10 @@ pub struct PeerRecord {
     /// Edge of this screen the peer is on (crossing it moves control there).
     pub edge: Edge,
     pub last_addr: Option<SocketAddr>,
+    /// `edge` changed here (or this side started a pairing) and the peer has not confirmed it
+    /// yet (`LayoutAck`): send `SetLayout` when the next session goes live.
+    #[serde(default)]
+    pub layout_dirty: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -81,21 +85,30 @@ impl Settings {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let text = toml::to_string_pretty(self).context("serializing settings")?;
-        write_atomic(path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))
+        write_atomic(path, text.as_bytes(), false).with_context(|| format!("writing {}", path.display()))
     }
 }
 
 /// Writes `path.tmp` in the same directory, fsyncs it, then renames it over `path`, so a
-/// crash leaves either the old or the new file, never a truncated one. An existing file's
-/// permissions (e.g. 0600) carry over.
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// crash leaves either the old or the new file, never a truncated one. With `private` the
+/// file is created 0600 on unix; otherwise an existing file's permissions carry over.
+pub(crate) fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        if let Ok(meta) = std::fs::metadata(path) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if private {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        if private {
+            #[cfg(unix)]
+            f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        } else if let Ok(meta) = std::fs::metadata(path) {
             f.set_permissions(meta.permissions())?;
         }
         f.write_all(data)?;
@@ -192,6 +205,7 @@ mod tests {
                 public_key: [0xab; 32],
                 edge: Edge::Left,
                 last_addr: Some("192.168.0.10:24800".parse().unwrap()),
+                layout_dirty: true,
             }),
             ..Settings::default()
         };

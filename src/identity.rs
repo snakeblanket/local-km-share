@@ -31,7 +31,7 @@ impl Identity {
             public_key: kp.public.try_into().map_err(|_| anyhow::anyhow!("bad public key length"))?,
         };
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        write_private(&path, &id.serialize()).with_context(|| format!("writing {}", path.display()))?;
+        crate::config::write_atomic(&path, id.serialize().as_bytes(), true).with_context(|| format!("writing {}", path.display()))?;
         Ok(id)
     }
 
@@ -60,15 +60,6 @@ impl Identity {
         }
         Ok(Identity { device_id, private_key: key("private_key")?, public_key: key("public_key")? })
     }
-}
-
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    opts.open(path)?.write_all(text.as_bytes())
 }
 
 #[cfg(test)]

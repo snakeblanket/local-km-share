@@ -79,7 +79,8 @@ pub struct Keys {
     pub tx: SecureWriter,
     pub rx: SecureReader,
     pub udp: UdpKeys,
-    /// Public transcript hash (exposed for tests; never use as key material).
+    /// Public transcript hash: `conn` derives the UDP session id from it (both sides agree,
+    /// new per handshake). Never use it as key material.
     pub handshake_hash: [u8; 32],
 }
 
