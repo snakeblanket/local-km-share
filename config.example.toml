@@ -1,0 +1,40 @@
+# 복사해서 config.toml 로 사용하세요. CLI 플래그가 이 파일보다 우선합니다.
+# 양쪽 컴퓨터가 서로 마우스/키보드를 공유합니다. role은 누가 접속을 기다리는지만 정합니다.
+
+role = "master"                 # "master" = 접속을 기다림, "client" = peer로 접속
+
+# master: TCP+UDP 수신 주소 (기본 0.0.0.0:24800)
+# client: UDP 수신 주소      (기본 0.0.0.0:24801)
+bind = "0.0.0.0:24800"
+
+# client: 접속할 상대(master) 주소 (필수)
+# master: 지정하면 해당 IP만 허용 (선택)
+# peer = "192.168.0.10:24800"
+
+edge = "right"                  # 내 화면 기준 상대 컴퓨터가 있는 쪽: left|right|top|bottom (상대는 반대쪽으로 설정)
+edge_inset = 16                 # 전환 후 커서를 가장자리에서 안쪽으로 둘 픽셀 수 (핑퐁 방지)
+
+# 스크롤 방향이 반대로 느껴지면 켜세요 (입력을 받는 쪽에서 적용)
+invert_scroll_x = false
+invert_scroll_y = false
+
+# 클립보드(텍스트) 공유: 커서가 넘어갈 때 떠나는 쪽의 클립보드를 상대에게 보냅니다.
+# 한쪽만 꺼도 그쪽은 보내지도 받지도 않습니다. 최대 1 MiB, 이미지/파일은 공유하지 않습니다.
+clipboard = true
+
+# Windows 수식키 <-> macOS 수식키 (입력을 받는 쪽에서 적용). 값: command | option | control | shift
+[keymap]
+lctrl = "control"   # Left Ctrl  <-> Control
+rctrl = "control"
+lalt  = "option"    # Left Alt   <-> Option
+ralt  = "option"
+lwin  = "command"   # Left Win   <-> Command
+rwin  = "command"
+
+# 한국어 키보드의 한/영 키(VK_HANGUL)를 Mac에서 무엇으로 입력할지 (받는 쪽 설정)
+#   ctrl_space : Control+Space (macOS 기본 '이전 입력 소스 선택' 단축키)
+#   capslock   : Caps Lock (Mac이 Master이면 Mac의 Caps Lock이 Windows의 한/영이 됨)
+#   f18        : F18 (시스템 설정 > 키보드 단축키에서 입력 소스 전환에 지정해 사용)
+#   none       : 무시
+# 한자 키(VK_HANJA)는 Option+Return(Mac 한자 변환)으로 입력됩니다.
+hangul = "ctrl_space"
