@@ -15,7 +15,7 @@ pub struct Cli {
     /// Settings file (config.toml).
     #[arg(long, required = true)]
     pub config: PathBuf,
-    /// Run as the engine of a GUI: print `@status:` lines and exit when stdin closes.
+    /// Run as the engine of a GUI: JSON-line events on stdout, commands on stdin, exit when stdin closes.
     #[arg(long, required = true)]
     pub supervised: bool,
 }
@@ -81,8 +81,40 @@ impl Settings {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let text = toml::to_string_pretty(self).context("serializing settings")?;
-        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+        write_atomic(path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))
     }
+}
+
+/// Writes `path.tmp` in the same directory, fsyncs it, then renames it over `path`, so a
+/// crash leaves either the old or the new file, never a truncated one. An existing file's
+/// permissions (e.g. 0600) carry over.
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let result = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            f.set_permissions(meta.permissions())?;
+        }
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        // Make the rename itself durable.
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            if let Ok(d) = std::fs::File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 pub fn config_dir() -> PathBuf {
@@ -193,6 +225,35 @@ mod tests {
         )
         .unwrap();
         assert!(Settings::load(&path).is_err());
+    }
+
+    /// The new file replaces the old one by rename (a crash mid-write leaves the old file
+    /// whole): a hard link to the old file keeps the old content, and no temp file remains.
+    #[test]
+    fn save_replaces_atomically() {
+        let path = temp_path("atomic");
+        let old = Settings { device_name: "Old".into(), ..Settings::default() };
+        old.save(&path).unwrap();
+        let link = path.with_file_name("link.toml");
+        let _ = std::fs::remove_file(&link);
+        std::fs::hard_link(&path, &link).unwrap();
+        let new = Settings { device_name: "New".into(), ..Settings::default() };
+        new.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), new);
+        assert_eq!(Settings::load(&link).unwrap(), old);
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(!names.iter().any(|n| n.to_string_lossy().ends_with(".tmp")), "{names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_private_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("mode");
+        Settings::default().save(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        Settings::default().save(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

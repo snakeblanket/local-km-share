@@ -1,4 +1,3 @@
-#![allow(dead_code)] // consumed by the connection task that follows
 
 //! LAN discovery over mDNS/DNS-SD (`_lkvm._tcp.local.`). All TXT data from the network is untrusted.
 
@@ -60,7 +59,7 @@ fn is_invisible_format(c: char) -> bool {
 
 /// Strips control and invisible format characters, then keeps at most `MAX_NAME_CHARS` characters
 /// (always on a char boundary).
-fn clamp_name(name: &str) -> String {
+pub fn clamp_name(name: &str) -> String {
     name.chars().filter(|c| !c.is_control() && !is_invisible_format(*c)).take(MAX_NAME_CHARS).collect()
 }
 

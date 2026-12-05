@@ -1,8 +1,8 @@
 # local-kvm
 
-같은 LAN의 Windows와 macOS가 마우스/키보드를 **서로** 공유하는 소프트웨어 KVM입니다(Mouse Without Borders 방식). 어느 쪽 마우스든 화면 끝으로 밀면 상대 화면으로 넘어가고, 그쪽 키보드로 상대를 조작합니다. 같은 OS끼리도 됩니다. 단일 바이너리이고, 암호화와 인증은 없으니 신뢰하는 LAN에서만 쓰세요.
+같은 LAN의 Windows와 macOS가 마우스/키보드를 **서로** 공유하는 소프트웨어 KVM입니다(Mouse Without Borders 방식). 어느 쪽 마우스든 화면 끝으로 밀면 상대 화면으로 넘어가고, 그쪽 키보드로 상대를 조작합니다. 같은 OS끼리도 됩니다. 단일 바이너리입니다.
 
-`role`(`master`/`client`)은 **누가 접속을 기다리고 누가 접속하는지**만 정합니다. 연결된 뒤에는 양쪽이 똑같이 동작합니다.
+두 컴퓨터는 처음 한 번 **6자리 코드로 페어링**하고, 이후 모든 통신(키 입력, 클립보드, 마우스 이동)은 암호화됩니다. 역할(서버/클라이언트) 구분은 없습니다. 같은 LAN에서 서로를 자동으로 찾고(mDNS), 페어링된 상대와는 켜질 때마다 자동으로 다시 연결합니다.
 
 ## 설치
 
@@ -17,15 +17,21 @@
 2. 코드 서명이 없어서 처음 실행할 때 "Windows의 PC 보호" 창이 뜹니다. **추가 정보** > **실행**을 누릅니다.
 3. 방화벽 허용 창이 뜨면 **개인 네트워크**를 허용합니다. 창이 뜨지 않으면 아래 [방화벽과 권한](#방화벽과-권한)을 참고합니다.
 
-## GUI로 실행 (권장)
+## 실행과 페어링
 
-인자 없이 실행하면 설정 창과 트레이 아이콘이 뜹니다. 연결 방식, 주소, 방향, 키 매핑을 입력하고 **Start**를 누르면 됩니다. 설정은 자동 저장됩니다(macOS `~/Library/Application Support/local-kvm/config.toml`, Windows `%APPDATA%\local-kvm\config.toml`). 창을 닫으면 트레이로 숨고, 트레이 메뉴에서 Show/Start/Stop/Quit을 쓸 수 있습니다.
+인자 없이 실행하면 설정 창과 트레이 아이콘이 뜹니다. **Start**를 누르면 엔진이 시작됩니다. 설정은 자동 저장됩니다(macOS `~/Library/Application Support/local-kvm/`, Windows `%APPDATA%\local-kvm\`에 `config.toml`과 기기 키 `identity.key`). 창을 닫으면 트레이로 숨고, 트레이 메뉴에서 Show/Start/Stop/Quit을 쓸 수 있습니다.
 
-- **Connection**: 한쪽은 `Wait for the other machine`(= `role = "master"`), 다른 쪽은 `Connect to the other machine`(= `role = "client"`)을 고르고 기다리는 쪽 주소를 넣습니다.
-- **Other machine is on my**: 내 화면 기준 상대 컴퓨터가 있는 쪽입니다. **양쪽 다** 설정하고, 서로 반대여야 합니다(Mac에서 `right`면 Windows에서 `left`). 창에 상대 쪽에 넣을 값이 표시됩니다.
-- **macOS:** 응용 프로그램 폴더의 LocalKVM을 실행합니다. 손쉬운 사용/입력 모니터링 권한은 이 앱에 부여합니다. 직접 빌드한 ad-hoc 서명 앱은 다시 빌드할 때마다 서명이 바뀌어 권한을 다시 켜야 할 수 있습니다(Developer ID로 서명한 배포본은 그대로 유지됩니다).
-- **Windows:** `local-kvm.exe`를 더블클릭합니다. CLI 플래그를 주면 GUI 없이 동작합니다.
-- GUI는 같은 실행 파일을 엔진 프로세스로 띄웁니다. Stop을 누르거나 GUI가 종료되면 엔진은 눌린 키/버튼을 해제하고 커서 잠금을 풀고 종료합니다. CLI로 실행했을 때 Ctrl+C나 SIGTERM으로 끝내도 같은 정리를 합니다.
+- **페어링:** 한쪽에서 "새 기기 연결"을 열어 둡니다(이 동안에만 연결 요청을 받습니다). 다른 쪽에서 목록에 나온 그 컴퓨터(또는 직접 입력한 주소)를 고르면, 기다리던 쪽 화면에 6자리 코드가 뜹니다. 그 코드를 요청한 쪽에 입력하면 페어링이 끝나고 바로 연결됩니다. 코드를 세 번 틀리면 요청이 끝나고 처음부터 다시 해야 합니다. "새 기기 연결"을 열지 않은 컴퓨터에 온 요청은 아무것도 띄우지 않고 거절합니다.
+- **신뢰하는 상대는 한 대**입니다. 다른 컴퓨터와 페어링하면 기존 상대를 대신합니다.
+- **배치:** 상대 화면이 내 화면의 어느 쪽(왼쪽/오른쪽/위/아래)에 있는지 바꾸면 상대에는 반대쪽이 자동으로 저장됩니다.
+- **연결 해제:** 서로의 키를 지웁니다. 연결돼 있으면 상대도 이 컴퓨터를 잊습니다. 다시 쓰려면 페어링부터 합니다.
+- **다시 연결 필요:** 페어링된 상대가 더 이상 이 컴퓨터를 신뢰하지 않거나, 같은 이름의 컴퓨터가 새 기기 키로 응답하면(재설치 등) 자동 재연결을 멈춥니다. 다시 페어링하거나 연결을 해제할 때까지 재시도하지 않습니다. 이 상태는 저장되지 않으므로 엔진을 다시 시작해도 풀립니다(그 뒤 같은 상황이면 다시 표시됨). 재설치된 쪽의 기기 ID가 더 작으면 남은 쪽은 이를 알아채지 못하고 '연결 중'으로 남으니, 이때는 다시 페어링합니다.
+- **코드 추측 방지:** 틀린 코드마다 1초씩 기다리고, "새 기기 연결"을 연 동안 틀린 코드가 모두 10번이면 연결 요청 받기를 스스로 닫습니다.
+- **일시 중지:** 공유를 끄면 연결은 유지하되 입력은 모두 이 컴퓨터에 그대로 전달되고 가장자리를 넘어가지 않습니다.
+- **macOS:** 응용 프로그램 폴더의 LocalKVM을 실행합니다. 손쉬운 사용/입력 모니터링 권한은 이 앱에 부여합니다. 처음 상대를 찾을 때 "로컬 네트워크" 접근을 묻는 창이 뜨면 허용합니다. 직접 빌드한 ad-hoc 서명 앱은 다시 빌드할 때마다 서명이 바뀌어 권한을 다시 켜야 할 수 있습니다(Developer ID로 서명한 배포본은 그대로 유지됩니다).
+- **Windows:** `local-kvm.exe`를 더블클릭합니다.
+- GUI는 같은 실행 파일을 엔진 프로세스(`local-kvm --supervised --config <경로>`)로 띄웁니다. 엔진은 이 형태로만 실행되며 CLI 모드는 없습니다. Stop을 누르거나 GUI가 종료되면 엔진은 눌린 키/버튼을 해제하고 커서 잠금을 풀고 종료합니다.
+- **v6는 v5와 통신하지 않습니다.** 양쪽 모두 같은 버전으로 업데이트하세요. 한쪽이 옛 버전이면 연결 시 로그에 "peer runs an older version"이 남고 연결되지 않습니다. v5의 `role`/`peer` 설정은 무시되므로 업데이트 후 한 번 페어링해야 합니다.
 
 ## 동작
 
@@ -42,45 +48,53 @@
 - **Controlled 상태에서 그 컴퓨터의 마우스/키보드를 직접 쓰면** 즉시 제어권을 되찾습니다(마우스 3px 이상 이동, 클릭, 키 누름, 스크롤). 상대는 Local로 돌아갑니다.
 - 직접 주입한 입력은 로컬 입력으로 오인하지 않습니다. Windows는 OS의 injected 플래그로, macOS는 주입 이벤트에 붙인 표식(`kCGEventSourceUserData`)으로 구분합니다. 그래서 Windows의 커서 주입도 `SetCursorPos` 대신 `SendInput`(절대 좌표)을 씁니다.
 - 전환 전에 로컬에서 눌린 키나 버튼의 UP은 막지 않고 통과시킵니다(키가 눌린 채로 남는 것을 방지).
-- 클립보드: 커서가 다른 컴퓨터로 넘어갈 때 떠나는 쪽의 클립보드 텍스트를 상대 클립보드에 넣습니다. 텍스트만(최대 1 MiB) 공유하고, 줄바꿈은 OS에 맞게(CRLF/LF) 바꿉니다. 끄려면 `clipboard = false` 또는 GUI의 Clipboard 체크를 해제합니다. 암호화가 없으므로 복사해 둔 비밀번호도 평문으로 전송된다는 점에 주의하세요.
+- 클립보드: 커서가 다른 컴퓨터로 넘어갈 때 떠나는 쪽의 클립보드 텍스트를 상대 클립보드에 넣습니다. 텍스트만(최대 1 MiB) 공유하고, 줄바꿈은 OS에 맞게(CRLF/LF) 바꿉니다. 끄려면 `clipboard = false` 또는 GUI의 Clipboard 체크를 해제합니다. 클립보드도 암호화된 채널로만 전송됩니다.
 - 긴급 탈출은 Forwarding 중인 컴퓨터의 키보드에서 `Ctrl+Alt+Shift+Q`(Mac은 Control+Option+Shift+Q)입니다. 제어권이 즉시 돌아오고 상대는 눌린 키/버튼을 모두 해제합니다.
-- 5초 동안 TCP로 아무것도 오지 않거나 연결이 끊기면 양쪽 모두 Local로 돌아가고 주입한 키/버튼을 해제합니다. 접속하는 쪽은 2초마다 재접속합니다.
+- 5초 동안 TCP로 아무것도 오지 않거나 연결이 끊기면 양쪽 모두 Local로 돌아가고 주입한 키/버튼을 해제합니다. 페어링된 두 컴퓨터 중 `device_id`가 작은 쪽이 2초마다 재접속합니다.
 
 ## 구조
 
 ```
 src/
-  main.rs            CLI, 권한 확인, 엔진 시작
-  config.rs          config.toml + CLI 병합
-  peer.rs            대칭 엔진: Local/Forwarding/Controlled 상태 머신 + 네트워크
-  protocol.rs        Msg(TCP) / MotionPacket(UDP), postcard 직렬화, TCP 프레이밍(u32 길이, 최대 4 MiB)
+  main.rs            엔진 시작: 설정/기기 키 로드, 권한 확인, conn + peer 연결
+  config.rs          config.toml (설정 + 페어링된 상대 한 대)
+  identity.rs        기기 ID와 X25519 고정 키 (identity.key)
+  conn.rs            역할 없는 연결 관리자: 탐색, 페어링, 재연결, 배치 동기화, 연결 해제
+  pairing.rs         6자리 코드 SPAKE2 페어링
+  secure.rs          Noise KK 암호화 TCP 채널 + UDP 키 유도
+  udpcrypt.rs        UDP 마우스 패킷 AEAD (할당 없음)
+  discovery.rs       mDNS 광고/탐색 (_lkvm._tcp)
+  ipc.rs             GUI <-> 엔진 JSON-line 이벤트/명령
+  peer.rs            대칭 엔진: Local/Forwarding/Controlled 상태 머신, 입력 주입, UDP
+  protocol.rs        Msg(TCP) / MotionPacket(UDP), postcard 직렬화
   input.rs           Edge, RawEvent, HookHandler, 긴급 탈출 단축키 판정
   keymap.rs          Windows VK <-> macOS keycode 표, 수식키 리맵, 한/영·한자 키
-  net.rs             TCP writer(하트비트 포함)
+  net.rs             암호화 TCP writer(하트비트 포함)
   clipboard.rs       클립보드(텍스트) 공유 워커
   gui.rs             설정 창(egui) + 트레이, 엔진을 자식 프로세스로 실행
-  status.rs          GUI용 상태 출력, 종료 시 정리
+  status.rs          종료 시 정리
   platform/windows.rs  SetWindowsHookExW(WH_MOUSE_LL/WH_KEYBOARD_LL), SendInput
   platform/macos.rs    CGEventTapCreate, CGEventCreate*Event + CGEventPost, Accessibility 확인
 ```
 
-### 프로토콜 (v5)
+### 프로토콜 (v6)
 
-| 채널 | 메시지 | 내용 |
+양쪽 모두 TCP와 UDP 24800에서 기다립니다. 연결은 평문 `Hello` 교환으로 시작하고, 그 뒤의 모든 메시지는 암호화됩니다.
+
+| 단계 | 메시지 | 내용 |
 |---|---|---|
-| UDP (양방향) | `MotionPacket` | `session`, `seq: u32`, `dx`, `dy`, `scroll_x`, `scroll_y` |
-| TCP | `Hello` | 버전, 세션 ID, 자기 UDP 수신 포트, OS (핸드셰이크) |
-| TCP | `Heartbeat` | 1초 idle마다 양방향 |
-| TCP | `EnterScreen{ratio}` | 보낸 쪽 커서가 가장자리를 넘음: 받는 쪽이 Controlled |
-| TCP | `LeaveScreen{ratio}` | Controlled 쪽이 제어권을 돌려줌 (가장자리 통과 또는 로컬 입력) |
-| TCP | `MouseButton{button,down}`, `Key{vk,down}` | 버튼/키 (VK는 Windows 코드, 맥 키는 위치 기준 VK) |
-| TCP | `ReleaseAll` | 긴급 해제 |
-| TCP | `Clipboard{text}` | 제어권이 떠나는 쪽의 클립보드 텍스트 |
-| TCP | `UdpStatus{ok}` | 상대의 UDP가 3초 넘게 안 들어오면 `ok=false`: 상대는 마우스 이동을 TCP로 보냄 |
-| TCP | `Motion{dx,dy,scroll_x,scroll_y}` | UDP가 막혔을 때 쓰는 이동 메시지 |
-| UDP | `0xFF` 1바이트 | 1초마다 보내는 keepalive. 방화벽/NAT 상태를 열어 두고 UDP 수신 여부 확인에 씀 |
+| 평문 | `Hello` | 버전, 기기 ID, 이름, OS, 포트, 목적(`Pair`/`Resume`). 버전이 다르면 여기서 끊음 |
+| 평문 | `Accepted` / `PairRejected` | 받는 쪽의 답. 페어링 모드가 아니거나 신뢰하지 않는 기기면 `PairRejected` |
+| 페어링 | `PairSpake`, `PairSealed`, `PairFailed` | 6자리 코드로 SPAKE2, 서로의 기기 정보를 코드에서 나온 키로 봉인해 교환 (최대 3회) |
+| 핸드셰이크 | Noise `KK_25519_ChaChaPoly_BLAKE2s` | 페어링 때 저장한 서로의 고정 키로 인증. 거는 쪽이 initiator |
+| 암호화 TCP | `Heartbeat`, `EnterScreen`, `LeaveScreen`, `MouseButton`, `Key`, `ReleaseAll`, `Clipboard`, `UdpStatus`, `Motion` | v5와 같은 의미. 64 KiB 단위 레코드로 나눠 보냄(최대 4 MiB) |
+| 암호화 TCP | `SetLayout{edge}` | 보낸 쪽 기준 상대 위치. 받는 쪽은 반대쪽을 저장 |
+| 암호화 TCP | `Unpair` | 보낸 쪽이 이 기기를 잊음. 받는 쪽도 잊음 |
+| UDP | `session | seq | ChaCha20-Poly1305` | 마우스 이동/스크롤. 키는 핸드셰이크에서 유도, 세션마다 새 키 |
+| UDP | 이동량 0인 암호화 패킷 | 1초마다 보내는 keepalive (방화벽 상태 유지와 UDP 수신 확인용). 인증된 패킷만 UDP 수신으로 인정 |
 
-- 받는 쪽은 `seq`가 이전보다 오래된 UDP 패킷과 다른 `session`/다른 IP의 패킷을 버립니다.
+- 받는 쪽은 인증에 실패하거나, `seq`가 이전보다 오래되었거나, 다른 `session`/다른 IP에서 온 UDP 패킷을 버립니다.
+- 첫 암호화 메시지를 받은 뒤에야 연결된 것으로 봅니다(가로챈 핸드셰이크를 재전송해도 연결되지 않음).
 - 스크롤 단위는 1/120 notch(Windows 기준)입니다.
 
 ## 빌드
@@ -108,28 +122,15 @@ rustup target add x86_64-pc-windows-gnu
 
 ## 방화벽과 권한
 
-- **기다리는 쪽(`master`)**: TCP와 UDP 24800 수신을 허용합니다.
-- **접속하는 쪽(`client`)**: UDP 24801 수신을 허용합니다. 막혀 있어도 마우스 이동이 TCP로 대신 전달되지만(로그에 경고가 나옴) UDP가 더 부드럽습니다.
-- Windows 관리자 PowerShell 예시(기다리는 쪽이면 24800 TCP/UDP, 접속하는 쪽이면 24801 UDP):
+- 양쪽 모두 **TCP와 UDP 24800** 수신, 그리고 기기 찾기용 **mDNS(UDP 5353)** 를 허용합니다. UDP 24800이 막혀 있어도 마우스 이동이 암호화된 TCP로 대신 전달되지만(로그에 경고가 나옴) UDP가 더 부드럽습니다. mDNS가 막혀 있으면 상대 주소를 직접 입력해 페어링할 수 있습니다.
+- Windows는 엔진이 처음 연결을 열 때 뜨는 "액세스 허용" 창에서 **개인 네트워크**를 허용하면 됩니다(프로그램 단위 규칙이라 위 포트를 모두 덮습니다). 직접 추가하려면 관리자 PowerShell에서:
   ```
-  New-NetFirewallRule -DisplayName "local-kvm UDP" -Direction Inbound -Protocol UDP -LocalPort 24801 -Action Allow -Profile Private
+  New-NetFirewallRule -DisplayName "local-kvm" -Direction Inbound -Program "C:\경로\local-kvm.exe" -Action Allow -Profile Private
   ```
-- macOS는 시스템 설정 > 개인정보 보호 및 보안 > **손쉬운 사용**과 **입력 모니터링**에 LocalKVM을 켭니다. 권한이 없으면 실행 시 안내 메시지를 출력하고 종료합니다. "들어오는 연결 허용" 팝업이 뜨면 허용합니다.
+- macOS는 시스템 설정 > 개인정보 보호 및 보안 > **손쉬운 사용**과 **입력 모니터링**에 LocalKVM을 켭니다. 권한이 없으면 실행 시 안내 메시지를 출력하고 종료합니다. "들어오는 연결 허용"과 "로컬 네트워크" 팝업이 뜨면 허용합니다.
 - Windows에서 관리자 권한으로 실행된 창(작업 관리자, UAC 창 등)에는 입력이 전달되지 않을 수 있습니다. 필요하면 local-kvm도 관리자로 실행하세요.
 
-## 실행 예시 (CLI)
-
-Mac(IP 192.168.0.10)이 기다리고, Windows가 Mac 화면 오른쪽에 있을 때:
-
-```
-./local-kvm --role master --edge right
-```
-
-```
-local-kvm.exe --role client --peer 192.168.0.10:24800 --edge left
-```
-
-설정 파일을 쓰려면 `config.example.toml`을 `config.toml`로 복사합니다(현재 디렉터리의 `config.toml`을 자동으로 읽고, `--config <path>`로 지정할 수도 있습니다). 로그 수준은 `RUST_LOG=debug`로 바꿉니다.
+로그 수준은 환경 변수 `RUST_LOG=debug`로 바꿉니다(엔진 로그는 GUI 로그 창에 표시됩니다).
 
 ## 키 매핑
 

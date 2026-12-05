@@ -3,11 +3,11 @@
 //! * UDP: one `MotionPacket` per datagram (relative move + scroll, sequence numbered).
 //! * TCP: length-prefixed (u32, big endian) `Msg` frames, at most `MAX_FRAME` bytes.
 
-use crate::input::Button;
+use crate::input::{Button, Edge};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 
 /// Largest TCP frame accepted; bounds the allocation a peer can cause.
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
@@ -33,7 +33,7 @@ impl Os {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct MotionPacket {
-    /// Session id announced by the master in its TCP `Hello`; other packets are dropped.
+    /// Session id derived from the Noise handshake hash; packets of other sessions are dropped.
     pub session: u32,
     /// Increases by one per packet (wrapping). Older/duplicate packets are discarded.
     pub seq: u32,
@@ -43,11 +43,24 @@ pub struct MotionPacket {
     pub scroll_y: i32,
 }
 
+/// Why the dialer opened the connection.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intent {
+    /// "I want to pair" (the pairing request): answered by `Accepted` (then SPAKE2), or
+    /// `PairRejected` when the listener is not in pairing mode.
+    Pair,
+    /// Reconnect to the stored peer: answered by `Accepted` (then Noise KK) or `PairRejected`.
+    Resume,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Msg {
-    /// Listener -> dialer picks `session`; the dialer echoes it. Both send the UDP port
-    /// they receive motion on.
-    Hello { version: u8, session: u32, udp_port: u16, os: Os },
+    /// Plaintext, first message from both sides. Must stay variant 0 with `version` first:
+    /// the version byte is checked before the rest is decoded (an older peer fails cleanly).
+    /// `udp_port` is also the sender's TCP listening port. Only the dialer's `intent` counts.
+    Hello { version: u8, device_id: String, name: String, os: Os, udp_port: u16, intent: Intent },
+    /// Listener -> dialer: the `Hello` was accepted; pairing or the Noise handshake follows.
+    Accepted,
     Heartbeat,
     /// The sender's cursor crossed its edge: the receiver is controlled from now on.
     /// `ratio` is the position along the edge.
@@ -67,10 +80,8 @@ pub enum Msg {
     UdpStatus { ok: bool },
     /// Mouse movement/scroll over TCP: the fallback when UDP is blocked.
     Motion { dx: i32, dy: i32, scroll_x: i32, scroll_y: i32 },
-    /// Dialer -> listener: "I want to pair." Answered by `PairSpake`, or `PairRejected`
-    /// when the listener is not in pairing mode.
-    PairRequest,
-    /// Listener -> dialer: pairing is not being accepted right now.
+    /// Listener -> dialer: the request is refused (not in pairing mode, or a `Resume` from a
+    /// device it does not trust). The connection is closed after it.
     PairRejected,
     /// A SPAKE2 key-exchange message (both sides send one, then both read one).
     PairSpake { msg: Vec<u8> },
@@ -78,6 +89,10 @@ pub enum Msg {
     PairSealed { nonce: [u8; 12], ct: Vec<u8> },
     /// The sealed message did not decrypt: the codes differ.
     PairFailed,
+    /// Encrypted session: the sender's layout edge changed; the receiver stores `edge.opposite()`.
+    SetLayout { edge: Edge },
+    /// Encrypted session: the sender forgot this device; the receiver forgets the sender too.
+    Unpair,
 }
 
 /// True if `seq` is newer than `last` (wrapping comparison).
@@ -165,15 +180,10 @@ pub fn encode_motion_into(p: &MotionPacket, buf: &mut [u8]) -> Option<usize> {
     postcard::to_slice(p, buf).ok().map(|s| s.len())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn encode_motion(p: &MotionPacket) -> Vec<u8> {
     postcard::to_stdvec(p).expect("motion packet encodes")
 }
-
-/// UDP keepalive sent every second by both sides. Opens the return path through
-/// stateful firewalls (Windows lets in UDP replies to traffic it sent) and lets the
-/// receiver notice when UDP is blocked. Never decodes as a `MotionPacket`.
-pub const KEEPALIVE: &[u8] = &[0xFF];
 
 pub fn decode_motion(buf: &[u8]) -> Option<MotionPacket> {
     postcard::from_bytes(buf).ok()
@@ -186,7 +196,10 @@ mod tests {
     #[test]
     fn msg_roundtrip() {
         let msgs = [
-            Msg::Hello { version: VERSION, session: 7, udp_port: 24801, os: Os::MacOS },
+            Msg::Hello { version: VERSION, device_id: "0123456789abcdef".into(), name: "맥".into(), os: Os::MacOS, udp_port: 24800, intent: Intent::Pair },
+            Msg::Accepted,
+            Msg::SetLayout { edge: Edge::Top },
+            Msg::Unpair,
             Msg::Heartbeat,
             Msg::EnterScreen { ratio: 0.25 },
             Msg::LeaveScreen { ratio: 1.0 },
@@ -195,7 +208,6 @@ mod tests {
             Msg::ReleaseAll,
             Msg::UdpStatus { ok: false },
             Msg::Motion { dx: -3, dy: 4, scroll_x: 0, scroll_y: -120 },
-            Msg::PairRequest,
             Msg::PairRejected,
             Msg::PairSpake { msg: vec![1, 2, 3] },
             Msg::PairSealed { nonce: [9; 12], ct: vec![4, 5] },
@@ -229,11 +241,6 @@ mod tests {
             assert_eq!(&read_msg_buf(&mut cur, &mut rbuf).unwrap(), m);
             assert!(rbuf.capacity() <= KEEP_CAPACITY);
         }
-    }
-
-    #[test]
-    fn keepalive_is_not_motion() {
-        assert_eq!(decode_motion(KEEPALIVE), None);
     }
 
     #[test]

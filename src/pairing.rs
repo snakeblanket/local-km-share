@@ -1,6 +1,5 @@
 //! Pairing: a one-time SPAKE2 exchange over a 6-digit code that lets two devices swap
 //! their identities (`Introduce`) authenticated by the shared code.
-#![allow(dead_code)] // wired into connections by a later task
 
 use crate::protocol::{read_msg, write_msg, Msg, Os};
 use chacha20poly1305::aead::{Aead, KeyInit};
@@ -25,6 +24,10 @@ pub struct Introduce {
 #[derive(Debug)]
 pub enum PairError {
     WrongCode,
+    /// Failed (I/O, EOF, timeout, bad message) after the peer's `PairSpake` arrived. From
+    /// then on our sealed message lets the peer test one guess offline, so callers count
+    /// this like a wrong code.
+    AfterSpake(String),
     Io(io::Error),
     Protocol(String),
 }
@@ -32,6 +35,17 @@ pub enum PairError {
 /// A fresh pairing code: 6 decimal digits, uniform over 000000..=999999.
 pub fn new_code() -> String {
     format!("{:06}", OsRng.gen_range(0..1_000_000u32))
+}
+
+impl std::fmt::Display for PairError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PairError::WrongCode => f.write_str("wrong code"),
+            PairError::AfterSpake(s) => write!(f, "pairing aborted after the key exchange: {s}"),
+            PairError::Io(e) => write!(f, "{e}"),
+            PairError::Protocol(s) => f.write_str(s),
+        }
+    }
 }
 
 impl From<io::Error> for PairError {
@@ -69,7 +83,16 @@ fn exchange<S: Read + Write>(s: &mut S, me: &Introduce, code: &str, initiator: b
         Msg::PairSpake { msg } => msg,
         _ => return Err(PairError::Protocol("expected PairSpake".into())),
     };
-    let shared = spake.finish(&theirs).map_err(|_| PairError::Protocol("invalid SPAKE2 message".into()))?;
+    finish(s, me, spake, &theirs, initiator).map_err(|e| match e {
+        PairError::WrongCode => PairError::WrongCode,
+        PairError::AfterSpake(m) => PairError::AfterSpake(m),
+        other => PairError::AfterSpake(other.to_string()),
+    })
+}
+
+/// Everything after the peer's `PairSpake` was received.
+fn finish<S: Read + Write>(s: &mut S, me: &Introduce, spake: Spake2<Ed25519Group>, theirs: &[u8], initiator: bool) -> Result<Introduce, PairError> {
+    let shared = spake.finish(theirs).map_err(|_| PairError::Protocol("invalid SPAKE2 message".into()))?;
     // One key per direction, so a reflected message (our own sealed Introduce echoed back)
     // does not decrypt.
     let hk = Hkdf::<Sha256>::new(None, &shared);
@@ -189,8 +212,9 @@ mod tests {
         let (mut a, mut b) = pair();
         let ta = thread::spawn(move || initiate(&mut a, &intro(1), "123456"));
         let tb = thread::spawn(move || respond(&mut b, &intro(1), "123456"));
-        assert!(matches!(ta.join().unwrap(), Err(PairError::Protocol(_))));
-        assert!(matches!(tb.join().unwrap(), Err(PairError::Protocol(_))));
+        // Detected after the key exchange, so it counts like a wrong code.
+        assert!(matches!(ta.join().unwrap(), Err(PairError::AfterSpake(_))));
+        assert!(matches!(tb.join().unwrap(), Err(PairError::AfterSpake(_))));
     }
 
     #[test]
@@ -225,9 +249,11 @@ mod tests {
     #[test]
     fn unexpected_or_malformed_messages_are_protocol_errors() {
         for first in [Msg::Heartbeat, Msg::PairSpake { msg: vec![1, 2, 3] }, Msg::PairSpake { msg: vec![] }] {
+            // Before the peer's PairSpake: Protocol; a bad PairSpake itself: AfterSpake.
+            let first_is_spake = matches!(first, Msg::PairSpake { .. });
             let mut s = scripted(&[first]);
             let r = respond(&mut s, &intro(1), "123456");
-            assert!(matches!(r, Err(PairError::Protocol(_))), "{r:?}");
+            assert!(if first_is_spake { matches!(r, Err(PairError::AfterSpake(_))) } else { matches!(r, Err(PairError::Protocol(_))) }, "{r:?}");
         }
         // Garbage that is not even a frame.
         let mut s = Echo(vec![0xff; 16].into());

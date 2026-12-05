@@ -19,34 +19,30 @@
 //! any        --(connection lost)---------------------> LOCAL
 //! ```
 //!
-//! The connection itself is asymmetric only in who dials: `role = master` listens
-//! (TCP+UDP on `bind`), `role = client` connects to `peer`. After the handshake both
-//! sides run the same code.
+//! Connections (discovery, pairing, the encrypted channel) live in `conn`, which hands each
+//! authenticated session to this engine through `EngineLink`. Motion goes over UDP sealed
+//! with `udpcrypt`; everything else over the Noise channel.
 //!
 //! Our own injected events never reach `on_event` (Windows flags them as injected, the
 //! macOS backend marks them), so only real local input can take control back.
 
 use crate::clipboard::ClipSync;
 use crate::config::Settings;
+use crate::conn::{Closer, EngineLink, SessionInfo};
 use crate::input::{is_failsafe, update_mods, Button, Desktop, Edge, HookHandler, RawEvent};
+use crate::ipc::{Event, State};
 use crate::keymap::{remap_mac_to_win, remap_win_to_mac, win_ime_key_to_mac};
-use crate::net::{writer_loop, PEER_TIMEOUT};
 use crate::platform::{self, Injector};
-use crate::protocol::{
-    decode_motion, encode_motion_into, read_msg, read_msg_buf, seq_newer, write_msg, MotionPacket, Msg, Os, KEEPALIVE, VERSION,
-};
-use crate::ipc::{self, Event, State};
-use crate::status;
-use anyhow::{bail, Context, Result};
+use crate::protocol::{seq_newer, MotionPacket, Msg, Os};
+use crate::udpcrypt;
 use log::{info, warn};
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::process;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const LOCAL: u8 = 0;
 const FORWARDING: u8 = 1;
@@ -91,14 +87,22 @@ enum Job {
     ReleaseInjected,
 }
 
+/// What the UDP receiver needs to accept a datagram of the current session.
+#[derive(Clone, Copy)]
+struct UdpRx {
+    ip: IpAddr,
+    session: u32,
+    key: [u8; 32],
+}
+
 pub struct Peer {
-    cfg: Settings,
-    /// Edge of this screen the other machine is on.
-    edge: Edge,
-    /// Local address (TCP+UDP when listening, UDP only when dialing).
-    bind: SocketAddr,
-    /// Address to dial; `None` = listen.
-    dial: Option<SocketAddr>,
+    /// Shared with `conn` (keymap, scroll inversion, inset; the peer record is conn's).
+    settings: Arc<Mutex<Settings>>,
+    events: Sender<Event>,
+    /// Edge of this screen the other machine is on (`edge_code`); read on every local move.
+    edge: AtomicU8,
+    /// SetSharing{on:false}: the hook passes everything through and edges do not cross.
+    sharing: AtomicBool,
     /// This machine's displays; refreshed at every connection.
     desk: Mutex<Desktop>,
     inj: Injector,
@@ -107,8 +111,12 @@ pub struct Peer {
     held: Mutex<Held>,
     /// Virtual cursor position while controlled; avoids querying the OS for every packet.
     pos: Mutex<(i32, i32)>,
-    session: AtomicU32,
-    peer_ip: Mutex<Option<IpAddr>>,
+    /// Bumped per session so per-session threads notice they are stale.
+    gen: AtomicU64,
+    /// Current session's UDP receive state; `None` while disconnected.
+    udp_rx: Mutex<Option<UdpRx>>,
+    udp_started: Once,
+    udp_port: AtomicU64,
     /// The other machine's OS (`os_code`); modifier keys are remapped only if it differs
     /// from ours. Read on every injected key, so an atomic rather than a lock.
     peer_os: AtomicU8,
@@ -123,147 +131,107 @@ pub struct Peer {
     jobs: Sender<Job>,
 }
 
-pub fn run(cfg: Settings) -> Result<()> {
-    // Temporary until pairing/connection manager (task 7): dial the last known address, else listen.
-    let dial = cfg.peer.as_ref().and_then(|p| p.last_addr);
-    let edge = cfg.peer.as_ref().map(|p| p.edge).unwrap_or(Edge::Right);
-    let bind: SocketAddr = if dial.is_some() { "0.0.0.0:24801" } else { "0.0.0.0:24800" }.parse().expect("valid address");
-    let udp = Arc::new(UdpSocket::bind(bind).with_context(|| format!("binding UDP {}", bind))?);
-    let desk = Desktop::new(platform::screens());
-    info!(
-        "displays {:?}, the other machine is on the {:?} edge (set it to {:?} there)",
-        desk.screens,
-        edge,
-        edge.opposite()
-    );
-
-    let (jobs, job_rx) = mpsc::channel();
-    let peer = Arc::new(Peer {
-        inj: Injector::new(),
-        clip: ClipSync::new(cfg.clipboard),
-        cfg,
-        edge,
-        bind,
-        dial,
-        desk: Mutex::new(desk),
-        mode: AtomicU8::new(LOCAL),
-        hook: Mutex::new(HookState::default()),
-        held: Mutex::new(Held::default()),
-        pos: Mutex::new((0, 0)),
-        session: AtomicU32::new(0),
-        peer_ip: Mutex::new(None),
-        peer_os: AtomicU8::new(os_code(Os::current())),
-        last_seq: AtomicU64::new(0),
-        udp_seen: AtomicU64::new(0),
-        epoch: Instant::now(),
-        motion_over_tcp: Arc::new(AtomicBool::new(false)),
-        jobs,
-    });
-
-    let p = peer.clone();
-    status::on_exit(move || p.disconnect());
-    ipc::emit(&Event::Status { state: State::Searching });
-
-    let p = peer.clone();
-    thread::Builder::new().name("peer-jobs".into()).spawn(move || {
-        for job in job_rx {
-            match job {
-                Job::ReleaseInjected => p.release_injected(),
+impl Peer {
+    /// Creates the engine and its job thread. The caller runs `platform::run_hook` with it
+    /// and hands it to `conn::run` as the `EngineLink`.
+    pub fn new(settings: Arc<Mutex<Settings>>, events: Sender<Event>) -> std::io::Result<Arc<Peer>> {
+        let desk = Desktop::new(platform::screens());
+        let (edge, clipboard) = {
+            let s = settings.lock().unwrap();
+            (s.peer.as_ref().map(|p| p.edge).unwrap_or(Edge::Right), s.clipboard)
+        };
+        info!("displays {:?}", desk.screens);
+        let (jobs, job_rx) = mpsc::channel();
+        let peer = Arc::new(Peer {
+            inj: Injector::new(),
+            clip: ClipSync::new(clipboard),
+            settings,
+            events,
+            edge: AtomicU8::new(edge_code(edge)),
+            sharing: AtomicBool::new(true),
+            desk: Mutex::new(desk),
+            mode: AtomicU8::new(LOCAL),
+            hook: Mutex::new(HookState::default()),
+            held: Mutex::new(Held::default()),
+            pos: Mutex::new((0, 0)),
+            gen: AtomicU64::new(0),
+            udp_rx: Mutex::new(None),
+            udp_started: Once::new(),
+            udp_port: AtomicU64::new(0),
+            peer_os: AtomicU8::new(os_code(Os::current())),
+            last_seq: AtomicU64::new(0),
+            udp_seen: AtomicU64::new(0),
+            epoch: Instant::now(),
+            motion_over_tcp: Arc::new(AtomicBool::new(false)),
+            jobs,
+        });
+        let p = peer.clone();
+        thread::Builder::new().name("peer-jobs".into()).spawn(move || {
+            for job in job_rx {
+                match job {
+                    Job::ReleaseInjected => p.release_injected(),
+                }
             }
+        })?;
+        Ok(peer)
+    }
+
+    fn edge(&self) -> Edge {
+        edge_from_code(self.edge.load(Ordering::Relaxed))
+    }
+
+    fn inset(&self) -> i32 {
+        self.settings.lock().unwrap().edge_inset
+    }
+
+    fn status(&self, state: State) {
+        let _ = self.events.send(Event::Status { state });
+    }
+
+    /// The state to show when neither side is controlling.
+    fn idle_state(&self) -> State {
+        if self.sharing.load(Ordering::SeqCst) {
+            State::Connected
+        } else {
+            State::Paused
         }
-    })?;
-
-    let (p, u) = (peer.clone(), udp.clone());
-    thread::Builder::new().name("peer-udp".into()).spawn(move || p.udp_loop(&u))?;
-
-    let p = peer.clone();
-    thread::Builder::new().name("peer-net".into()).spawn(move || p.network(udp))?;
-
-    // Blocks: the hook (and its event loop) must live on this thread.
-    platform::run_hook(peer)
+    }
 }
 
-// ---------------------------------------------------------------- connection
+/// `conn`'s view of the engine. A wrapper so the per-session threads can hold the `Arc<Peer>`.
+pub struct PeerLink(pub Arc<Peer>);
+
+impl EngineLink for PeerLink {
+    fn on_connected(&self, s: SessionInfo) {
+        self.0.connected(s)
+    }
+
+    fn on_msg(&self, m: Msg) {
+        self.0.on_msg(m)
+    }
+
+    fn on_disconnected(&self) {
+        self.0.disconnect();
+    }
+
+    fn set_edge(&self, edge: Edge) {
+        self.0.edge.store(edge_code(edge), Ordering::SeqCst);
+    }
+
+    fn set_sharing(&self, on: bool) {
+        self.0.set_sharing(on)
+    }
+}
 
 impl Peer {
-    fn network(self: &Arc<Self>, udp: Arc<UdpSocket>) {
-        match self.dial {
-            None => {
-                if let Err(e) = self.listen(&udp) {
-                    log::error!("network failed: {e:#}");
-                    process::exit(1);
-                }
-            }
-            Some(addr) => loop {
-                let r = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-                    .with_context(|| format!("connecting to {addr}"))
-                    .and_then(|s| self.session(s, &udp, true));
-                if let Err(e) = r {
-                    warn!("disconnected: {e:#}");
-                }
-                self.disconnect();
-                thread::sleep(Duration::from_secs(2));
-            },
-        }
-    }
-
-    fn listen(self: &Arc<Self>, udp: &Arc<UdpSocket>) -> Result<()> {
-        let listener = TcpListener::bind(self.bind).with_context(|| format!("binding TCP {}", self.bind))?;
-        info!("listening on {} (TCP+UDP), waiting for the other machine", self.bind);
-        for stream in listener.incoming() {
-            let stream = match stream {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("accept failed: {e}");
-                    continue;
-                }
-            };
-            if let Err(e) = self.session(stream, udp, false) {
-                warn!("session ended: {e:#}");
-            }
-            self.disconnect();
-        }
-        Ok(())
-    }
-
-    fn session(self: &Arc<Self>, stream: TcpStream, udp: &Arc<UdpSocket>, dialed: bool) -> Result<()> {
-        let peer = stream.peer_addr()?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(PEER_TIMEOUT))?;
-        let mut rd = stream.try_clone()?;
-        let my_port = udp.local_addr()?.port();
-        let hello = |session| Msg::Hello { version: VERSION, session, udp_port: my_port, os: Os::current() };
-
-        // The listener picks the session id; the dialer echoes it.
-        let (session, peer_udp, peer_os) = if dialed {
-            match read_msg(&mut rd)? {
-                Msg::Hello { version, session, udp_port, os } if version == VERSION => {
-                    write_msg(&mut rd, &hello(session))?;
-                    (session, udp_port, os)
-                }
-                Msg::Hello { version, .. } => bail!("{peer} speaks protocol v{version}, this build v{VERSION}; update both"),
-                other => bail!("bad handshake from {peer}: {other:?}"),
-            }
-        } else {
-            let session = new_session_id();
-            write_msg(&mut rd, &hello(session))?;
-            match read_msg(&mut rd)? {
-                Msg::Hello { version, session: s, udp_port, os } if version == VERSION && s == session => {
-                    (session, udp_port, os)
-                }
-                Msg::Hello { version, .. } if version != VERSION => {
-                    bail!("{peer} speaks protocol v{version}, this build v{VERSION}; update both")
-                }
-                other => bail!("bad handshake from {peer}: {other:?}"),
-            }
-        };
-
-        self.peer_os.store(os_code(peer_os), Ordering::SeqCst);
+    fn connected(self: &Arc<Self>, s: SessionInfo) {
+        let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peer_os.store(os_code(s.peer_os), Ordering::SeqCst);
+        self.edge.store(edge_code(s.edge), Ordering::SeqCst);
         self.last_seq.store(0, Ordering::SeqCst);
         self.mark_udp_seen();
         self.motion_over_tcp.store(false, Ordering::SeqCst);
-        *self.peer_ip.lock().unwrap() = Some(peer.ip());
-        self.session.store(session, Ordering::SeqCst);
+        *self.udp_rx.lock().unwrap() = Some(UdpRx { ip: s.udp_dest.ip(), session: s.session, key: s.keys.recv });
         self.clip.reset();
         {
             // Displays may have been plugged in or rearranged since the last connection.
@@ -274,63 +242,81 @@ impl Peer {
                 *cur = desk;
             }
         }
+        if let Ok(a) = s.udp.local_addr() {
+            self.udp_port.store(a.port() as u64, Ordering::Relaxed);
+        }
+        let (udp, me) = (s.udp.clone(), self.clone());
+        self.udp_started.call_once(move || {
+            let _ = thread::Builder::new().name("peer-udp".into()).spawn(move || me.udp_loop(&udp));
+        });
 
-        let (tx, rx) = mpsc::channel();
-        let wr = stream.try_clone()?;
-        thread::Builder::new().name("peer-writer".into()).spawn(move || writer_loop(wr, rx))?;
         let (mtx, mrx) = mpsc::channel();
         let sender = MotionSender {
-            udp: udp.clone(),
-            dest: SocketAddr::new(peer.ip(), peer_udp),
-            session,
-            tcp: tx.clone(),
+            udp: s.udp.clone(),
+            dest: s.udp_dest,
+            tx: UdpTx::new(s.keys.send, s.session),
+            tcp: s.tcp.clone(),
             over_tcp: self.motion_over_tcp.clone(),
+            close: s.close.clone(),
         };
-        thread::Builder::new().name("peer-motion".into()).spawn(move || sender.run(mrx))?;
-        let (me, tcp) = (self.clone(), tx.clone());
-        thread::Builder::new().name("peer-udp-watch".into()).spawn(move || me.watch_udp(session, tcp))?;
+        let _ = thread::Builder::new().name("peer-motion".into()).spawn(move || sender.run(mrx));
+        let (me, tcp) = (self.clone(), s.tcp.clone());
+        let _ = thread::Builder::new().name("peer-udp-watch".into()).spawn(move || me.watch_udp(gen, tcp));
+        self.hook.lock().unwrap().link = Some(Link { tcp: s.tcp, motion: mtx });
+        info!("connected ({:?}); move the cursor to the {:?} edge to cross over", s.peer_os, s.edge);
+    }
 
-        self.hook.lock().unwrap().link = Some(Link { tcp: tx, motion: mtx });
-        ipc::emit(&Event::Status { state: State::Connected });
-        info!("connected to {peer} ({peer_os:?}); move the cursor to the {:?} edge to cross over", self.edge);
-
-        let mut buf = Vec::with_capacity(256);
-        loop {
-            match read_msg_buf(&mut rd, &mut buf)? {
-                Msg::EnterScreen { ratio } => self.enter(ratio),
-                Msg::LeaveScreen { ratio } => self.return_local(ratio),
-                Msg::ReleaseAll => self.released(),
-                Msg::Key { vk, down } => self.inject_key(vk, down),
-                Msg::MouseButton { button, down } => self.inject_button(button, down),
-                Msg::Clipboard { text } => self.clip.apply(text),
-                Msg::Motion { dx, dy, scroll_x, scroll_y } => {
-                    if self.controlled() {
-                        self.apply_motion(dx, dy, scroll_x, scroll_y);
-                    }
+    fn on_msg(&self, m: Msg) {
+        match m {
+            Msg::EnterScreen { ratio } => self.enter(ratio),
+            Msg::LeaveScreen { ratio } => self.return_local(ratio),
+            Msg::ReleaseAll => self.released(),
+            Msg::Key { vk, down } => self.inject_key(vk, down),
+            Msg::MouseButton { button, down } => self.inject_button(button, down),
+            Msg::Clipboard { text } => self.clip.apply(text),
+            Msg::Motion { dx, dy, scroll_x, scroll_y } => {
+                if self.controlled() {
+                    self.apply_motion(dx, dy, scroll_x, scroll_y);
                 }
-                Msg::UdpStatus { ok } => {
-                    self.motion_over_tcp.store(!ok, Ordering::SeqCst);
-                    if ok {
-                        info!("the other machine receives our UDP again: mouse movement back on UDP");
-                    } else {
-                        warn!("the other machine gets no UDP from us (firewall?): sending mouse movement over TCP");
-                    }
-                }
-                Msg::Heartbeat | Msg::Hello { .. } => {}
-                // Pairing messages belong to a pairing exchange, never an established session.
-                Msg::PairRequest | Msg::PairRejected | Msg::PairSpake { .. } | Msg::PairSealed { .. } | Msg::PairFailed => {}
             }
+            Msg::UdpStatus { ok } => {
+                self.motion_over_tcp.store(!ok, Ordering::SeqCst);
+                if ok {
+                    info!("the other machine receives our UDP again: mouse movement back on UDP");
+                } else {
+                    warn!("the other machine gets no UDP from us (firewall?): sending mouse movement over TCP");
+                }
+            }
+            // Handshake, pairing and layout messages are conn's business.
+            _ => {}
         }
     }
 
+    fn set_sharing(&self, on: bool) {
+        self.sharing.store(on, Ordering::SeqCst);
+        if on {
+            return;
+        }
+        let h = self.hook.lock().unwrap();
+        match self.mode.load(Ordering::SeqCst) {
+            FORWARDING => self.force_local(&h),
+            CONTROLLED => self.take_back(&h),
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- connection
+
+impl Peer {
     /// Watches UDP from the other machine for one session. The other side sends a
     /// keepalive every second, so silence means a firewall drops its UDP: tell it to send
     /// mouse movement over TCP until UDP comes through again.
-    fn watch_udp(&self, session: u32, tcp: Sender<Msg>) {
+    fn watch_udp(&self, gen: u64, tcp: Sender<Msg>) {
         let mut blocked = false;
         loop {
             thread::sleep(Duration::from_millis(500));
-            if self.session.load(Ordering::SeqCst) != session || self.hook.lock().unwrap().link.is_none() {
+            if self.gen.load(Ordering::SeqCst) != gen || self.hook.lock().unwrap().link.is_none() {
                 return; // session over; dropping `tcp` lets its writer finish
             }
             let silent = self.now_ms().saturating_sub(self.udp_seen.load(Ordering::Relaxed)) > UDP_SILENCE.as_millis() as u64;
@@ -342,7 +328,7 @@ impl Peer {
                 return;
             }
             if blocked {
-                let port = self.bind.port();
+                let port = self.udp_port.load(Ordering::Relaxed);
                 warn!(
                     "no UDP from the other machine for {}s: this machine's firewall is probably blocking UDP port {port}. \
                      Mouse movement falls back to TCP; allow UDP {port} for the lowest latency.",
@@ -355,7 +341,8 @@ impl Peer {
     }
 
     /// Connection gone: back to local control so neither cursor can stay trapped.
-    fn disconnect(&self) {
+    pub fn disconnect(&self) {
+        *self.udp_rx.lock().unwrap() = None;
         let prev = {
             let mut h = self.hook.lock().unwrap();
             h.link = None;
@@ -369,7 +356,6 @@ impl Peer {
             CONTROLLED => self.release_injected(),
             _ => {}
         }
-        ipc::emit(&Event::Status { state: State::Searching });
     }
 }
 
@@ -383,10 +369,10 @@ impl Peer {
         if self.mode.compare_exchange(FORWARDING, LOCAL, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return;
         }
-        let (x, y) = self.desk.lock().unwrap().place(self.edge, ratio, self.cfg.edge_inset);
+        let (x, y) = self.desk.lock().unwrap().place(self.edge(), ratio, self.inset());
         platform::unlock_cursor();
         platform::set_cursor_pos(x, y);
-        ipc::emit(&Event::Status { state: State::Connected });
+        self.status(self.idle_state());
         info!("control is back on this machine");
     }
 
@@ -395,7 +381,7 @@ impl Peer {
         if self.mode.compare_exchange(FORWARDING, LOCAL, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             platform::unlock_cursor();
             send_tcp(h, Msg::ReleaseAll);
-            ipc::emit(&Event::Status { state: State::Connected });
+            self.status(self.idle_state());
             warn!("failsafe (Ctrl+Alt+Shift+Q): local control restored");
         }
     }
@@ -404,9 +390,10 @@ impl Peer {
     fn on_local(&self, h: &mut HookState, ev: &RawEvent) -> bool {
         match *ev {
             RawEvent::Move { x, y, .. } => {
+                let edge = self.edge();
                 let desk = self.desk.lock().unwrap();
-                if desk.at(self.edge, x, y) {
-                    let ratio = desk.ratio(self.edge, x, y);
+                if desk.at(edge, x, y) {
+                    let ratio = desk.ratio(edge, x, y);
                     drop(desk);
                     send_tcp(h, Msg::EnterScreen { ratio });
                     if let Some(l) = &h.link {
@@ -414,7 +401,7 @@ impl Peer {
                     }
                     self.mode.store(FORWARDING, Ordering::SeqCst);
                     platform::lock_cursor();
-                    ipc::emit(&Event::Status { state: State::Forwarding });
+                    self.status(State::Forwarding);
                     info!("controlling the other machine");
                     return true;
                 }
@@ -475,10 +462,10 @@ impl Peer {
             return;
         }
         let (px, py) = *self.pos.lock().unwrap();
-        let ratio = self.desk.lock().unwrap().ratio(self.edge, px, py);
+        let ratio = self.desk.lock().unwrap().ratio(self.edge(), px, py);
         send_tcp(h, Msg::LeaveScreen { ratio });
         let _ = self.jobs.send(Job::ReleaseInjected);
-        ipc::emit(&Event::Status { state: State::Connected });
+        self.status(self.idle_state());
         info!("local input detected: this machine took control back");
     }
 }
@@ -498,7 +485,8 @@ impl HookHandler for Peer {
                 return true; // swallow the Q
             }
         }
-        if h.link.is_none() {
+        // Paused: everything passes through and the edge does not cross.
+        if h.link.is_none() || !self.sharing.load(Ordering::SeqCst) {
             return false;
         }
 
@@ -521,8 +509,13 @@ impl HookHandler for Peer {
 impl Peer {
     /// The other machine's cursor crossed onto our screen.
     fn enter(&self, ratio: f32) {
+        if !self.sharing.load(Ordering::SeqCst) {
+            // Paused: hand control straight back so the other cursor is not left locked.
+            send_tcp(&self.hook.lock().unwrap(), Msg::LeaveScreen { ratio });
+            return;
+        }
         self.release_injected();
-        let (x, y) = self.desk.lock().unwrap().place(self.edge, ratio, self.cfg.edge_inset);
+        let (x, y) = self.desk.lock().unwrap().place(self.edge(), ratio, self.inset());
         {
             let _h = self.hook.lock().unwrap();
             if self.mode.load(Ordering::SeqCst) == FORWARDING {
@@ -534,7 +527,7 @@ impl Peer {
             self.inj.move_to(x, y, 0, 0);
             self.mode.store(CONTROLLED, Ordering::SeqCst);
         }
-        ipc::emit(&Event::Status { state: State::Controlled });
+        self.status(State::Controlled);
         info!("the other machine is controlling this one");
     }
 
@@ -551,7 +544,7 @@ impl Peer {
                 self.clip.push(&l.tcp);
             }
         }
-        ipc::emit(&Event::Status { state: State::Connected });
+        self.status(self.idle_state());
         info!("control returned to the other machine");
     }
 
@@ -559,7 +552,7 @@ impl Peer {
     fn released(&self) {
         if self.mode.compare_exchange(CONTROLLED, LOCAL, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             self.release_injected();
-            ipc::emit(&Event::Status { state: State::Connected });
+            self.status(self.idle_state());
             info!("the other machine released control");
         }
     }
@@ -616,9 +609,10 @@ impl Peer {
 
     /// Swaps modifier keys when the other machine runs a different OS.
     fn translate_key(&self, vk: u16) -> u16 {
+        let keymap = &self.settings.lock().unwrap().keymap;
         match (self.peer_os(), Os::current()) {
-            (Os::Windows, Os::MacOS) => remap_win_to_mac(vk, &self.cfg.keymap),
-            (Os::MacOS, Os::Windows) => remap_mac_to_win(vk, &self.cfg.keymap),
+            (Os::Windows, Os::MacOS) => remap_win_to_mac(vk, keymap),
+            (Os::MacOS, Os::Windows) => remap_mac_to_win(vk, keymap),
             _ => vk,
         }
     }
@@ -626,7 +620,7 @@ impl Peer {
     /// Korean IME keys from a Windows keyboard have no Mac key; they become a key sequence.
     fn ime_sequence(&self, vk: u16) -> Option<&'static [(u16, bool)]> {
         match (self.peer_os(), Os::current()) {
-            (Os::Windows, Os::MacOS) => win_ime_key_to_mac(vk, &self.cfg.keymap),
+            (Os::Windows, Os::MacOS) => win_ime_key_to_mac(vk, &self.settings.lock().unwrap().keymap),
             _ => None,
         }
     }
@@ -644,15 +638,17 @@ impl Peer {
                     continue;
                 }
             };
-            if *self.peer_ip.lock().unwrap() != Some(src.ip()) {
+            // A copy (no allocation) so the lock is not held while decrypting.
+            let Some(rx) = *self.udp_rx.lock().unwrap() else { continue };
+            if rx.ip != src.ip() {
                 continue;
             }
+            // Other sessions, forgeries and tampered packets all fail here.
+            let Some(p) = udpcrypt::open(&rx.key, rx.session, &buf[..n]) else { continue };
+            // Only authenticated datagrams (motion or the sealed keepalive) count as UDP
+            // getting through; a spoofed packet cannot hide a firewall block.
             self.mark_udp_seen();
-            let Some(p) = decode_motion(&buf[..n]) else { continue }; // keepalive
-            if p.session != self.session.load(Ordering::SeqCst) {
-                continue;
-            }
-            // Only this thread advances `last_seq`; `session()` resets it to 0 between sessions.
+            // Only this thread advances `last_seq`; `connected()` resets it to 0 between sessions.
             let last = self.last_seq.load(Ordering::Acquire);
             if last & SEQ_VALID != 0 && !seq_newer(p.seq, last as u32) {
                 continue; // reordered or duplicate
@@ -682,14 +678,18 @@ impl Peer {
 
     fn apply_motion(&self, dx: i32, dy: i32, sx: i32, sy: i32) {
         if sx != 0 || sy != 0 {
-            let sx = if self.cfg.invert_scroll_x { -sx } else { sx };
-            let sy = if self.cfg.invert_scroll_y { -sy } else { sy };
+            let (ix, iy) = {
+                let s = self.settings.lock().unwrap();
+                (s.invert_scroll_x, s.invert_scroll_y)
+            };
+            let sx = if ix { -sx } else { sx };
+            let sy = if iy { -sy } else { sy };
             self.inj.scroll(sx, sy);
         }
         if dx == 0 && dy == 0 {
             return;
         }
-        let edge = self.edge;
+        let edge = self.edge();
         let mut pos = self.pos.lock().unwrap();
         let desk = self.desk.lock().unwrap();
         let (nx, ny) = desk.step(*pos, dx, dy);
@@ -709,6 +709,24 @@ impl Peer {
 
 /// Marks `Peer::last_seq` as holding a real sequence number.
 const SEQ_VALID: u64 = 1 << 32;
+
+fn edge_code(e: Edge) -> u8 {
+    match e {
+        Edge::Left => 0,
+        Edge::Right => 1,
+        Edge::Top => 2,
+        Edge::Bottom => 3,
+    }
+}
+
+fn edge_from_code(c: u8) -> Edge {
+    match c {
+        0 => Edge::Left,
+        1 => Edge::Right,
+        2 => Edge::Top,
+        _ => Edge::Bottom,
+    }
+}
 
 fn os_code(os: Os) -> u8 {
     match os {
@@ -739,30 +757,65 @@ fn send_motion(h: &HookState, m: [i32; 4]) {
     }
 }
 
+/// Sent every `KEEPALIVE_INTERVAL` as a sealed zero-motion packet: opens the return path
+/// through stateful firewalls and tells the receiver our UDP gets through.
+const KEEPALIVE_MOTION: [i32; 4] = [0; 4];
+
+/// The UDP send key and its sequence counter, owned together so a sequence number is never
+/// sealed twice under one key.
+struct UdpTx {
+    key: [u8; 32],
+    session: u32,
+    seq: u32,
+}
+
+impl UdpTx {
+    fn new(key: [u8; 32], session: u32) -> UdpTx {
+        UdpTx { key, session, seq: 0 }
+    }
+
+    /// Seals the next packet into `out`. `None` once the sequence space is used up: the
+    /// session must end so a new handshake brings fresh keys.
+    fn seal(&mut self, m: [i32; 4], out: &mut [u8; 64]) -> Option<usize> {
+        let seq = self.seq.checked_add(1)?;
+        let pkt = MotionPacket { session: self.session, seq, dx: m[0], dy: m[1], scroll_x: m[2], scroll_y: m[3] };
+        let n = udpcrypt::seal(&self.key, self.session, seq, &pkt, out)?;
+        self.seq = seq;
+        Some(n)
+    }
+}
+
 /// Sends our mouse movement to the other machine: over UDP normally, over TCP while the
 /// other machine reports that our UDP does not reach it. Also sends the UDP keepalive.
 struct MotionSender {
     udp: Arc<UdpSocket>,
     dest: SocketAddr,
-    session: u32,
+    tx: UdpTx,
     tcp: Sender<Msg>,
     over_tcp: Arc<AtomicBool>,
+    /// Ends the session (shuts the TCP stream down); `conn` then re-handshakes.
+    close: Closer,
 }
 
 impl MotionSender {
     /// Blocks for the first queued motion, merges everything already queued, sends ONE
     /// packet. Latency-neutral (no timer), but caps the packet rate when the mouse polls at
-    /// 1-8 kHz. Ends when the session's link is dropped.
-    fn run(self, rx: Receiver<[i32; 4]>) {
+    /// 1-8 kHz. Ends when the session's link is dropped, or when the UDP sequence space
+    /// runs out (then it ends the session too).
+    fn run(mut self, rx: Receiver<[i32; 4]>) {
         platform::boost_thread_priority();
-        let mut seq = 0u32;
-        let mut buf = [0u8; 48];
-        let _ = self.udp.send_to(KEEPALIVE, self.dest);
+        // A sealed packet is up to 8 header + 30 body + 16 tag = 54 bytes.
+        let mut buf = [0u8; 64];
+        if !self.send(KEEPALIVE_MOTION, &mut buf) {
+            return;
+        }
         loop {
             let mut acc = match rx.recv_timeout(KEEPALIVE_INTERVAL) {
                 Ok(m) => m,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let _ = self.udp.send_to(KEEPALIVE, self.dest);
+                    if !self.send(KEEPALIVE_MOTION, &mut buf) {
+                        return;
+                    }
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -776,18 +829,26 @@ impl MotionSender {
                 let _ = self.tcp.send(Msg::Motion { dx: acc[0], dy: acc[1], scroll_x: acc[2], scroll_y: acc[3] });
                 continue;
             }
-            seq = seq.wrapping_add(1);
-            let pkt = MotionPacket { session: self.session, seq, dx: acc[0], dy: acc[1], scroll_x: acc[2], scroll_y: acc[3] };
-            if let Some(n) = encode_motion_into(&pkt, &mut buf) {
-                let _ = self.udp.send_to(&buf[..n], self.dest);
+            if !self.send(acc, &mut buf) {
+                return;
             }
         }
     }
-}
 
-fn new_session_id() -> u32 {
-    let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos() ^ d.as_secs() as u32).unwrap_or(1);
-    t ^ process::id().rotate_left(16)
+    /// Seals and sends one packet. `false` (session closed) once the sequence numbers run out.
+    fn send(&mut self, m: [i32; 4], buf: &mut [u8; 64]) -> bool {
+        match self.tx.seal(m, buf) {
+            Some(n) => {
+                let _ = self.udp.send_to(&buf[..n], self.dest);
+                true
+            }
+            None => {
+                warn!("UDP sequence numbers used up: reconnecting for fresh keys");
+                (self.close)();
+                false
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -810,5 +871,59 @@ mod tests {
         assert!(!pushes_out(Edge::Left, 1, 0));
         assert!(pushes_out(Edge::Bottom, 0, 2));
         assert!(!pushes_out(Edge::Top, 5, 0));
+    }
+
+    #[test]
+    fn udp_tx_refuses_past_limit() {
+        let key = [1u8; 32];
+        let mut tx = UdpTx::new(key, 9);
+        let mut out = [0u8; 64];
+        let n = tx.seal([1, 2, 3, 4], &mut out).unwrap();
+        assert_eq!(udpcrypt::open(&key, 9, &out[..n]).unwrap().seq, 1);
+        tx.seq = udpcrypt::SEQ_LIMIT - 2;
+        let worst = [i32::MIN; 4];
+        assert!(tx.seal(worst, &mut out).unwrap() <= 64);
+        assert_eq!(tx.seal(worst, &mut out), None);
+        assert_eq!(tx.seal(worst, &mut out), None);
+        assert_eq!(tx.seq, udpcrypt::SEQ_LIMIT - 1, "a refused seq must not be consumed");
+    }
+
+    #[test]
+    fn motion_sender_ends_session_when_seq_exhausted() {
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let dest = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dest.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let c = closed.clone();
+        let (tcp, tcp_rx) = mpsc::channel();
+        let mut tx = UdpTx::new([1; 32], 9);
+        // The opening keepalive takes the last sequence number; the motion then has none.
+        tx.seq = udpcrypt::SEQ_LIMIT - 2;
+        let sender = MotionSender {
+            udp,
+            dest: dest.local_addr().unwrap(),
+            tx,
+            tcp,
+            over_tcp: Arc::new(AtomicBool::new(false)),
+            close: Arc::new(move || c.store(true, Ordering::SeqCst)),
+        };
+        let (mtx, mrx) = mpsc::channel();
+        mtx.send([5, 0, 0, 0]).unwrap();
+        // Returns although `mtx` is still alive: the exhausted sequence ended it.
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            sender.run(mrx);
+            let _ = done.send(());
+        });
+        assert!(finished.recv_timeout(Duration::from_secs(3)).is_ok(), "sender kept running after seq ran out");
+        assert!(closed.load(Ordering::SeqCst));
+        let mut b = [0u8; 64];
+        let (n, _) = dest.recv_from(&mut b).unwrap();
+        // The keepalive is sealed (a spoofed one cannot fake UDP reachability): zero motion.
+        let p = udpcrypt::open(&[1; 32], 9, &b[..n]).expect("sealed keepalive");
+        assert_eq!((p.seq, p.dx, p.dy, p.scroll_x, p.scroll_y), (udpcrypt::SEQ_LIMIT - 1, 0, 0, 0, 0));
+        assert!(dest.recv_from(&mut b).is_err(), "no motion packet may be sent");
+        assert!(tcp_rx.try_recv().is_err(), "and nothing over TCP either");
+        drop(mtx);
     }
 }

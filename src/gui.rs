@@ -250,6 +250,18 @@ impl App {
             return;
         }
         self.error = None;
+        // The engine owns the paired-device record (pairing, layout, unpair write it):
+        // never overwrite it with the copy this window loaded at startup.
+        match Settings::load(&self.path) {
+            Ok(disk) => self.settings.peer = disk.peer,
+            Err(e) => {
+                // Writing back would replace the engine's record with this window's stale copy.
+                let msg = format!("config.toml could not be re-read, not starting (nothing was written): {e:#}");
+                self.shared.push_log(msg.clone());
+                self.error = Some(msg);
+                return;
+            }
+        }
         let write = || self.settings.save(&self.path);
         if let Err(e) = write() {
             self.error = Some(format!("Cannot save config: {e}"));

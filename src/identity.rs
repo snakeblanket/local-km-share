@@ -1,4 +1,3 @@
-#![allow(dead_code)] // consumed by the pairing/connection tasks that follow
 
 use anyhow::{bail, Context, Result};
 use std::path::Path;

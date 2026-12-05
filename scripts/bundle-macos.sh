@@ -54,6 +54,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>다른 컴퓨터를 찾고 마우스·키보드를 공유하려면 로컬 네트워크 접근이 필요합니다.</string>
+  <key>NSBonjourServices</key><array><string>_lkvm._tcp</string></array>
 </dict></plist>
 PLIST
 

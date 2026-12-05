@@ -4,7 +4,6 @@
 //! Record = `u16 BE len` + Noise ciphertext (at most 65535 bytes). A message is
 //! `u32 BE total_len` + the serialized `Msg`, split across as many records as needed.
 //! Writer and reader hold independent nonce counters (they run on different threads).
-#![allow(dead_code)] // wired into connections by a later task
 
 use crate::identity::{Identity, NOISE_PARAMS};
 use crate::protocol::{decode_msg, encode_msg, invalid, Msg, MAX_FRAME};
@@ -27,6 +26,16 @@ pub enum HandshakeError {
     BadPeerKey,
     Io(io::Error),
     Protocol(String),
+}
+
+impl std::fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HandshakeError::BadPeerKey => f.write_str("the peer's static key does not match"),
+            HandshakeError::Io(e) => write!(f, "{e}"),
+            HandshakeError::Protocol(s) => f.write_str(s),
+        }
+    }
 }
 
 impl From<io::Error> for HandshakeError {

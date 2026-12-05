@@ -2,7 +2,6 @@
 //!
 //! Events go engine -> GUI on stdout, commands go GUI -> engine on stdin, one JSON object
 //! per line. Logs stay on stderr.
-#![allow(dead_code)]
 
 use crate::input::Edge;
 use crate::protocol::Os;
@@ -42,6 +41,10 @@ pub enum Event {
     PairResult { ok: bool, error: Option<String> },
     Paired { peer: PeerSummary },
     TrustBroken { peer_id: String },
+    /// The engine turned pairing mode off by itself (`reason`: "too_many_attempts" after
+    /// 10 wrong codes in one pairing-mode session). The GUI closes its code screen; a new
+    /// `PairingMode{on:true}` starts a fresh session.
+    PairingModeOff { reason: String },
     LayoutChanged { edge: Edge },
     Unpaired,
     Log { line: String },

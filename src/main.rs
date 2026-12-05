@@ -1,5 +1,6 @@
 mod clipboard;
 mod config;
+mod conn;
 mod discovery;
 mod gui;
 mod identity;
@@ -15,9 +16,13 @@ mod secure;
 mod status;
 mod udpcrypt;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use config::{Cli, Settings};
+use std::sync::{mpsc, Arc, Mutex};
+
+/// TCP and UDP port, the same on both machines.
+const PORT: u16 = 24800;
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -27,10 +32,11 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
-    let supervised = cli.supervised;
-    let cfg = Settings::load(&cli.config)?;
-    // Task 7 consumes the commands; for now the receiver just stays alive (EOF still shuts down).
-    let _commands = supervised.then(ipc::commands);
+    let settings = Settings::load(&cli.config)?;
+    let dir = cli.config.parent().map(|d| d.to_path_buf()).unwrap_or_else(config::config_dir);
+    let id = identity::Identity::load_or_create(&dir)?;
+    // EOF on stdin (GUI stopped or died) runs the shutdown path.
+    let commands = ipc::commands();
     status::handle_termination_signals();
 
     if !platform::check_permissions() {
@@ -38,5 +44,27 @@ fn main() -> Result<()> {
     }
     platform::init();
 
-    peer::run(cfg)
+    let (events, event_rx) = mpsc::channel::<ipc::Event>();
+    std::thread::Builder::new().name("ipc-events".into()).spawn(move || {
+        for ev in event_rx {
+            ipc::emit(&ev);
+        }
+    })?;
+
+    let settings = Arc::new(Mutex::new(settings));
+    let peer = peer::Peer::new(settings.clone(), events.clone()).context("starting the engine")?;
+    let p = peer.clone();
+    status::on_exit(move || p.disconnect());
+
+    let link: Arc<dyn conn::EngineLink> = Arc::new(peer::PeerLink(peer.clone()));
+    let env = conn::Env { config_path: Some(cli.config.clone()), discovery: true, bind_ip: [0, 0, 0, 0].into() };
+    std::thread::Builder::new().name("conn".into()).spawn(move || {
+        if let Err(e) = conn::run(link, id, settings, commands, PORT, events, env) {
+            log::error!("network failed: {e:#}");
+            status::shutdown(1);
+        }
+    })?;
+
+    // Blocks: the hook (and its event loop) must live on this thread.
+    platform::run_hook(peer)
 }

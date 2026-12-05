@@ -1,7 +1,6 @@
 //! AEAD for UDP motion packets: `session u32 BE | seq u32 BE | ciphertext+tag`.
 //! AAD is the first 8 bytes; nonce is `[0; 8] ++ seq BE`. Allocation-free on both sides.
 //! Replay protection stays with the caller (`seq_newer`).
-#![allow(dead_code)] // wired into connections by a later task
 
 use crate::protocol::{decode_motion, encode_motion_into, MotionPacket};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
@@ -38,7 +37,7 @@ pub fn seal(key: &[u8; 32], session: u32, seq: u32, m: &MotionPacket, out: &mut 
 }
 
 /// Authenticates and decodes a datagram for `session`; `None` for anything else
-/// (keepalives, wrong session/key, tampering).
+/// (old plaintext keepalives, wrong session/key, tampering).
 pub fn open(key: &[u8; 32], session: u32, buf: &[u8]) -> Option<MotionPacket> {
     if buf.len() < HEADER + TAG + 1 || buf.len() > 64 || buf[..4] != session.to_be_bytes() {
         return None;
@@ -58,7 +57,6 @@ pub fn open(key: &[u8; 32], session: u32, buf: &[u8]) -> Option<MotionPacket> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::KEEPALIVE;
 
     const KEY: [u8; 32] = [7; 32];
     fn pkt(session: u32, seq: u32) -> MotionPacket {
@@ -94,8 +92,8 @@ mod tests {
     }
 
     #[test]
-    fn keepalive_not_motion() {
-        assert_eq!(open(&KEY, 11, KEEPALIVE), None);
+    fn plaintext_keepalive_not_motion() {
+        assert_eq!(open(&KEY, 11, &[0xFF]), None); // the old plaintext keepalive
     }
 
     #[test]
