@@ -4,7 +4,7 @@ How to build and publish a new version of LocalKVM. Everything needed to go from
 
 ## Fixed values
 
-The signing identity, team ID and notarization Apple ID are not kept in this repository. On the release Mac they live in `scripts/release.local.env` (ignored by git), which `bundle-macos.sh` reads:
+The signing identity, team ID and notarization Apple ID are not kept in this repository. On the release Mac they live in `scripts/release.local.env` (ignored by git), which `bundle-macos.sh` reads (the Release workflow uses its own secrets instead, see [Release automation](#release-automation-github)):
 
 ```sh
 : "${SIGN_IDENTITY:=Developer ID Application: <Company> (<TEAM_ID>)}"
@@ -17,54 +17,95 @@ The signing identity, team ID and notarization Apple ID are not kept in this rep
 | Notary profile name | `lkvm-notary` |
 | Bundle ID | `kr.bainble.lkvm` (**never change it**: a new ID resets every user's Accessibility/Input Monitoring permissions) |
 
-## Releasing a new version (on a Mac that is already set up)
+## Releasing a new version
 
-1. Raise `version` in `Cargo.toml` (for example `0.1.0` → `0.2.0`). Use only digits and dots (no `0.2.0-beta` style suffixes).
-2. Run, from the project folder:
+Releases are built on GitHub: pushing a version tag starts the **Release** workflow (`.github/workflows/release.yml`), which builds, signs and notarizes the macOS DMG, builds the Windows app and installer, and attaches them all to a draft release of that tag. It needs the secrets in [Release automation](#release-automation-github) once.
 
-   ```bash
-   ./scripts/bundle-macos.sh
-   ```
-
-   It signs and notarizes with the values in `scripts/release.local.env`. Without that file (and without `SIGN_IDENTITY` in the environment) it makes an ad-hoc build that is not fit for release.
-
-   The build and two Apple notarizations (the app, then the DMG) take a few minutes. If the keychain asks to use the private key, enter your Mac login password and click **Always Allow**.
-3. It succeeded if the last line is:
-
-   ```
-   notarized: ready to distribute
-   ```
-
-   If it prints something else or stops with an error, see [Troubleshooting](#troubleshooting).
-4. The result is `dist/LocalKVM-<version>.dmg`.
-5. Commit the version change and tag it (also add a `protocol-vN` tag if the protocol version changed), then push both:
+1. Raise `version` in `Cargo.toml` (for example `0.2.0` → `0.3.0`). Use only digits and dots (no `0.3.0-beta` style suffixes). `main` is protected, so make the change in a pull request and merge it once CI passes.
+2. Tag the merged commit on `main` (also add a `protocol-vN` tag if the protocol version changed) and push the tag:
 
    ```bash
-   git tag -a v0.2.0 -m "LocalKVM 0.2.0"
-   git push origin main v0.2.0
+   git switch main && git pull
+   git tag -a v0.3.0 -m "LocalKVM 0.3.0"
+   git push origin v0.3.0
    ```
 
-   Pushing the tag starts the **Release (Windows)** workflow. It builds the Windows app and installer on GitHub and attaches them to the release of that tag, creating a draft release if there is none ([Windows build](#windows-build)).
-6. When the workflow has finished, attach the DMG, write the notes and publish:
+3. Wait for the **Release** workflow (Actions tab, about 15 minutes; Apple's notarization takes most of it). The draft release then holds `LocalKVM-<version>.dmg`, `LocalKVM-<version>-windows-x64-setup.exe` and `LocalKVM-<version>-windows-x64.exe`.
+4. Write the notes and publish:
 
    ```bash
-   gh release upload v0.2.0 dist/LocalKVM-0.2.0.dmg
-   gh release edit v0.2.0 --notes-file notes.md --draft=false
+   gh release edit v0.3.0 --notes-file notes.md --draft=false
    ```
 
    Publishing starts the **Release checksums** workflow, which attaches `SHA256SUMS` with the SHA-256 of every file of the release. If a file is replaced after publishing, run it again by hand (Actions > Release checksums > Run workflow).
 
+If a job fails, fix the cause and run the workflow again for the same tag (Actions > Release > Run workflow, with the tag); files already uploaded are replaced.
+
+### Building the DMG on a Mac instead
+
+The workflow is not required: on a Mac set up as in [One-time setup](#one-time-setup-releasing-from-a-new-mac), run from the project folder:
+
+```bash
+./scripts/bundle-macos.sh
+```
+
+It signs and notarizes with the values in `scripts/release.local.env`. Without that file (and without `SIGN_IDENTITY` in the environment) it makes an ad-hoc build that is not fit for release. The build and two Apple notarizations (the app, then the DMG) take a few minutes. If the keychain asks to use the private key, enter your Mac login password and click **Always Allow**.
+
+It succeeded if the last line is `notarized: ready to distribute` (otherwise see [Troubleshooting](#troubleshooting)). The result is `dist/LocalKVM-<version>.dmg`; attach it with `gh release upload v0.3.0 dist/LocalKVM-0.3.0.dmg --clobber`.
+
 ### Checks before publishing (optional)
 
+Download the DMG from the draft release, open it, then:
+
 ```bash
-spctl -a -vv dist/LocalKVM.app
+spctl -a -vv /Volumes/Local\ KVM/LocalKVM.app
 ```
 
 ```bash
-xcrun stapler validate dist/LocalKVM-0.2.0.dmg
+xcrun stapler validate LocalKVM-0.3.0.dmg
 ```
 
-The first must print `accepted` and `source=Notarized Developer ID`, the second `The validate action worked!` (use the current version in the file name).
+The first must print `accepted` and `source=Notarized Developer ID`, the second `The validate action worked!` (use the current version in the file name). The workflow runs the same checks before uploading.
+
+## Release automation (GitHub)
+
+The macOS job of the **Release** workflow signs with the Developer ID certificate and notarizes with an App Store Connect API key. Both are stored as secrets of the repository's `release` environment, which only runs from `v*` tags and `main` may use (Settings > Environments > release). Secrets are never shown in logs or to pull requests from forks. The job puts the certificate in a temporary keychain and deletes it at the end.
+
+Keep a copy of the `.p12`, its password and the `.p8` outside GitHub as well (a password manager or the company's secrets store): GitHub secrets cannot be read back.
+
+### 1. Export the certificate
+
+On the Mac that has the certificate (see [Signing certificate](#2-signing-certificate)): **Keychain Access** > `Developer ID Application: <Company>` (expand it: the private key must be underneath) > right-click > **Export** > save as `DeveloperID.p12` with a strong password.
+
+### 2. Create the notarization API key
+
+At <https://appstoreconnect.apple.com/access/integrations/api> (needs the Account Holder or an Admin): **Team Keys** > **+** > name `LocalKVM notarization`, access **Developer** > **Generate**. Download the `AuthKey_<KEYID>.p8` (it can be downloaded only once) and note the **Key ID** and the **Issuer ID** shown above the list.
+
+### 3. Add the secrets
+
+From the project folder, with the files in the current folder (each command reads the value from a file or asks for it, so nothing ends up in the shell history):
+
+```bash
+base64 -i DeveloperID.p12 | gh secret set MACOS_CERT_P12_BASE64 --env release
+gh secret set MACOS_CERT_PASSWORD --env release
+gh secret set MACOS_NOTARY_KEY --env release < AuthKey_<KEYID>.p8
+gh secret set MACOS_NOTARY_KEY_ID --env release
+gh secret set MACOS_NOTARY_ISSUER --env release
+```
+
+| Secret | Value |
+|---|---|
+| `MACOS_CERT_P12_BASE64` | the `.p12` file, base64 |
+| `MACOS_CERT_PASSWORD` | the `.p12` password |
+| `MACOS_NOTARY_KEY` | the contents of the `.p8` file |
+| `MACOS_NOTARY_KEY_ID` | the API key's Key ID |
+| `MACOS_NOTARY_ISSUER` | the Issuer ID |
+
+To test the setup without a new version, run the workflow by hand for the current tag (Actions > Release > Run workflow): it rebuilds that release's files and replaces them.
+
+The same API key also works on a Mac: set `NOTARY_KEY` (path to the `.p8`), `NOTARY_KEY_ID` and `NOTARY_ISSUER` instead of `NOTARY_PROFILE`.
+
+If the certificate is renewed, export and upload the new `.p12` (step 1 and the first two secrets). If the API key leaks, revoke it in App Store Connect and repeat step 2.
 
 ## One-time setup (releasing from a new Mac)
 
@@ -122,7 +163,7 @@ The window shown when the DMG is opened (background, icon positions) comes from 
 
 ## Windows build
 
-The **Release (Windows)** workflow (`.github/workflows/release.yml`) runs on every `v*` tag. It can also be started by hand for an existing tag (Actions > Release (Windows) > Run workflow). It produces:
+The Windows job of the **Release** workflow produces:
 
 - `LocalKVM-<version>-windows-x64-setup.exe`: the installer. It is a per-user install into `%LOCALAPPDATA%\Programs\Local KVM`, with a Start menu shortcut and an uninstaller, and needs no administrator rights.
 - `LocalKVM-<version>-windows-x64.exe`: the same app as a single portable exe.
@@ -136,7 +177,7 @@ Unsigned files make SmartScreen warn on first run (**More info** > **Run anyway*
 - `WINDOWS_CERT_PFX_BASE64`: the `.pfx` file, base64 (`base64 -i cert.pfx | pbcopy` on a Mac)
 - `WINDOWS_CERT_PASSWORD`: its password
 
-The release workflow then signs the app and the installer with signtool and a timestamp. A cloud signing service whose key cannot be exported (for example Azure Trusted Signing) needs a different signing step in `windows-package.ps1`.
+The Release workflow then signs the app and the installer with signtool and a timestamp. A cloud signing service whose key cannot be exported (for example Azure Trusted Signing) needs a different signing step in `windows-package.ps1`.
 
 ### Cross build on a Mac (for testing)
 
