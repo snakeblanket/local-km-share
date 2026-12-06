@@ -1243,6 +1243,24 @@ mod tests {
         fn saved_peer(&self) -> Option<PeerRecord> {
             Settings::load(&self.path).unwrap().peer
         }
+
+        /// The saved peer record, or `None` when it is missing or the file is mid-write.
+        fn try_saved_peer(&self) -> Option<PeerRecord> {
+            Settings::load(&self.path).ok().and_then(|s| s.peer)
+        }
+
+        /// Polls `f` until it is true or `secs` pass; for state the engine updates on its own
+        /// thread, where a fixed sleep is too short on a slow machine and too long on a fast one.
+        fn until(&self, secs: u64, f: impl Fn() -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < deadline {
+                if f() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            f()
+        }
     }
 
     fn start(id: Identity, peer: Option<PeerRecord>) -> Node {
@@ -1799,20 +1817,28 @@ mod tests {
         let (small, large) = ordered();
         let b = start(large.clone(), Some(record(&small, None, Edge::Left)));
         b.cmd(Command::SetEdge { edge: Edge::Top });
-        thread::sleep(Duration::from_millis(300));
+        assert!(
+            b.until(10, || b.try_saved_peer().is_some_and(|p| p.layout_dirty)),
+            "the pending sync must survive a restart"
+        );
         assert!(b.peer().unwrap().layout_dirty);
-        assert!(b.saved_peer().unwrap().layout_dirty, "the pending sync must survive a restart");
         let a = start(small.clone(), Some(record(&large, Some(b.addr()), Edge::Right)));
         assert_eq!(
             a.wait(10, |e| matches!(e, Event::LayoutChanged { .. })),
             Some(Event::LayoutChanged { edge: Edge::Bottom })
         );
         assert_eq!(a.peer().unwrap().edge, Edge::Bottom);
-        thread::sleep(Duration::from_millis(500));
+        assert!(
+            b.until(10, || {
+                b.peer().is_some_and(|p| p.edge == Edge::Top && !p.layout_dirty)
+                    && b.try_saved_peer().is_some_and(|p| !p.layout_dirty)
+                    && a.peer().is_some_and(|p| !p.layout_dirty)
+            }),
+            "the peer's LayoutAck clears the flag: b {:?}, a {:?}",
+            b.peer(),
+            a.peer()
+        );
         assert_eq!(b.peer().unwrap().edge, Edge::Top);
-        assert!(!b.peer().unwrap().layout_dirty, "the peer's LayoutAck clears the flag");
-        assert!(!b.saved_peer().unwrap().layout_dirty);
-        assert!(!a.peer().unwrap().layout_dirty);
 
         // Both sides changed it offline: one deterministic winner (the smaller id), no swap.
         a.settings.lock().unwrap().peer.as_mut().unwrap().last_addr = Some("127.0.0.1:9".parse().unwrap());
@@ -1825,7 +1851,12 @@ mod tests {
         let b = start(large, Some(b2));
         let a = start(small, Some(PeerRecord { last_addr: Some(b.addr()), ..a2 }));
         assert!(a.wait(10, connected).is_some());
-        thread::sleep(Duration::from_millis(800));
+        assert!(
+            a.until(10, || a.peer().is_some_and(|p| !p.layout_dirty) && b.peer().is_some_and(|p| !p.layout_dirty)),
+            "both records settle: a {:?}, b {:?}",
+            a.peer(),
+            b.peer()
+        );
         let (ea, eb) = (a.peer().unwrap(), b.peer().unwrap());
         assert_eq!(ea.edge, Edge::Left, "the smaller id keeps its edge");
         assert_eq!(eb.edge, Edge::Right);
@@ -1851,7 +1882,19 @@ mod tests {
             a.cmd(Command::EnterCode { code });
             assert!(a.wait(10, connected).is_some());
             assert!(b.wait(10, connected).is_some());
-            thread::sleep(Duration::from_millis(500));
+            assert!(
+                a.until(10, || {
+                    let (pa, pb) = (a.peer(), b.peer());
+                    pa.zip(pb)
+                        .is_some_and(|(pa, pb)| pa.edge == pb.edge.opposite() && !pa.layout_dirty && !pb.layout_dirty)
+                        && a.try_saved_peer()
+                            .zip(b.try_saved_peer())
+                            .is_some_and(|(sa, sb)| sa.edge == sb.edge.opposite())
+                }),
+                "initiator_remembers={initiator_remembers}: {:?} vs {:?}",
+                a.peer(),
+                b.peer()
+            );
             let (pa, pb) = (a.peer().unwrap(), b.peer().unwrap());
             assert_eq!(pa.edge, pb.edge.opposite(), "initiator_remembers={initiator_remembers}: {pa:?} vs {pb:?}");
             assert_eq!(a.saved_peer().unwrap().edge, b.saved_peer().unwrap().edge.opposite());
