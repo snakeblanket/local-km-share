@@ -68,6 +68,8 @@ struct Link {
 struct HookState {
     link: Option<Link>,
     mods: u8,
+    /// Where the local cursor was at its last move; where the switch hotkey hands control over.
+    last_pos: Option<(i32, i32)>,
     /// Keys/buttons whose DOWN went through locally before we started forwarding.
     /// Their UP must also go through locally or they would stay stuck here.
     local_keys: HashSet<u16>,
@@ -383,11 +385,54 @@ impl Peer {
 
     /// Failsafe: stop forwarding immediately and tell the other machine to release everything.
     fn force_local(&self, h: &HookState) {
-        if self.mode.compare_exchange(FORWARDING, LOCAL, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-            platform::unlock_cursor();
-            send_tcp(h, Msg::ReleaseAll);
-            self.status(self.idle_state());
+        if self.stop_forwarding(h) {
             warn!("failsafe (Ctrl+Alt+Shift+Q): local control restored");
+        }
+    }
+
+    /// FORWARDING to LOCAL: unlock the cursor and have the other machine release everything.
+    fn stop_forwarding(&self, h: &HookState) -> bool {
+        if self.mode.compare_exchange(FORWARDING, LOCAL, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return false;
+        }
+        platform::unlock_cursor();
+        send_tcp(h, Msg::ReleaseAll);
+        self.status(self.idle_state());
+        true
+    }
+
+    /// LOCAL to FORWARDING at `ratio` along the edge: the other machine takes over our input.
+    fn start_forwarding(&self, h: &HookState, ratio: f32) {
+        send_tcp(h, Msg::EnterScreen { ratio });
+        if let Some(l) = &h.link {
+            self.clip.push(&l.tcp); // read off the hook thread, sent after EnterScreen
+        }
+        self.mode.store(FORWARDING, Ordering::SeqCst);
+        platform::lock_cursor();
+        self.status(State::Forwarding);
+        info!("controlling the other machine");
+    }
+
+    fn edge_crossing(&self) -> bool {
+        self.settings.lock().unwrap().edge_crossing
+    }
+
+    /// The switch hotkey: hand control to the other machine, take it back, or take it from there.
+    fn switch(&self, h: &HookState) {
+        match self.mode.load(Ordering::SeqCst) {
+            FORWARDING => {
+                if self.stop_forwarding(h) {
+                    info!("switch hotkey: control is back on this machine");
+                }
+            }
+            CONTROLLED => self.take_back(h),
+            _ => {
+                let ratio = match h.last_pos {
+                    Some((x, y)) => self.desk.lock().unwrap().ratio(self.edge(), x, y),
+                    None => 0.5,
+                };
+                self.start_forwarding(h, ratio);
+            }
         }
     }
 
@@ -395,19 +440,14 @@ impl Peer {
     fn on_local(&self, h: &mut HookState, ev: &RawEvent) -> bool {
         match *ev {
             RawEvent::Move { x, y, .. } => {
+                h.last_pos = Some((x, y));
                 let edge = self.edge();
-                let desk = self.desk.lock().unwrap();
-                if desk.at(edge, x, y) {
-                    let ratio = desk.ratio(edge, x, y);
-                    drop(desk);
-                    send_tcp(h, Msg::EnterScreen { ratio });
-                    if let Some(l) = &h.link {
-                        self.clip.push(&l.tcp); // read off the hook thread, sent after EnterScreen
-                    }
-                    self.mode.store(FORWARDING, Ordering::SeqCst);
-                    platform::lock_cursor();
-                    self.status(State::Forwarding);
-                    info!("controlling the other machine");
+                let (at, ratio) = {
+                    let desk = self.desk.lock().unwrap();
+                    (desk.at(edge, x, y), desk.ratio(edge, x, y))
+                };
+                if at && self.edge_crossing() {
+                    self.start_forwarding(h, ratio);
                     return true;
                 }
             }
@@ -493,6 +533,14 @@ impl HookHandler for Peer {
         // Paused: everything passes through and the edge does not cross.
         if h.link.is_none() || !self.sharing.load(Ordering::SeqCst) {
             return false;
+        }
+
+        if let RawEvent::Key { vk, down: true } = *ev {
+            let key = self.settings.lock().unwrap().switch_hotkey;
+            if key.is_some_and(|k| k.pressed(h.mods, vk, true)) {
+                self.switch(&h);
+                return true; // swallow the key
+            }
         }
 
         match self.mode.load(Ordering::SeqCst) {
@@ -698,7 +746,7 @@ impl Peer {
         let mut pos = self.pos.lock().unwrap();
         let desk = self.desk.lock().unwrap();
         let (nx, ny) = desk.step(*pos, dx, dy);
-        if desk.at(edge, nx, ny) && pushes_out(edge, dx, dy) {
+        if desk.at(edge, nx, ny) && pushes_out(edge, dx, dy) && self.edge_crossing() {
             let ratio = desk.ratio(edge, nx, ny);
             drop(desk);
             drop(pos);

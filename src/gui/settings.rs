@@ -332,7 +332,14 @@ fn general(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi, out: &mut Ve
         ui.label(T::CheckUpdates.s(lang));
         toggle(ui, &mut p.check_updates);
         ui.end_row();
+
+        ui.label(T::EdgeCrossing.s(lang));
+        toggle(ui, &mut p.edge_crossing);
+        ui.end_row();
     });
+    if !p.edge_crossing {
+        ui.label(RichText::new(T::EdgeCrossingHint.s(lang)).small().color(ui.visuals().weak_text_color()));
+    }
     if let Some(u) = &m.update {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
