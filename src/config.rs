@@ -104,6 +104,8 @@ pub struct Prefs {
     pub language: Language,
     pub check_updates: bool,
     pub edge_crossing: bool,
+    #[serde(with = "hotkey_opt")]
+    pub switch_hotkey: Option<Hotkey>,
 }
 
 impl Prefs {
@@ -118,6 +120,7 @@ impl Prefs {
             language: s.language,
             check_updates: s.check_updates,
             edge_crossing: s.edge_crossing,
+            switch_hotkey: s.switch_hotkey,
         }
     }
 
@@ -132,6 +135,7 @@ impl Prefs {
         s.language = self.language;
         s.check_updates = self.check_updates;
         s.edge_crossing = self.edge_crossing;
+        s.switch_hotkey = self.switch_hotkey;
     }
 }
 
@@ -308,13 +312,21 @@ mod tests {
     }
 
     #[test]
-    fn prefs_carry_edge_crossing_but_not_the_hotkey() {
+    fn prefs_carry_edge_crossing_and_the_hotkey() {
         let mut s = Settings { switch_hotkey: None, ..Settings::default() };
         let mut p = Prefs::of(&s);
+        assert_eq!(p.switch_hotkey, None);
         p.edge_crossing = false;
+        p.switch_hotkey = Hotkey::parse("alt+f2");
         p.apply(&mut s);
         assert!(!s.edge_crossing);
-        assert_eq!(s.switch_hotkey, None);
+        assert_eq!(s.switch_hotkey, Hotkey::parse("alt+f2"));
+        // Over the engine's JSON line protocol, with "off" too.
+        for k in [Hotkey::parse("alt+f2"), None] {
+            p.switch_hotkey = k;
+            let back: Prefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+            assert_eq!(back, p);
+        }
     }
 
     #[test]

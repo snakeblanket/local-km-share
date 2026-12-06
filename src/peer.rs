@@ -97,6 +97,10 @@ struct UdpRx {
     key: [u8; 32],
 }
 
+/// How long the engine lets the switch hotkey through after the settings window starts recording a
+/// new one, if the window never says it stopped.
+pub const HOTKEY_RECORDING_SECS: u64 = 30;
+
 pub struct Peer {
     /// Shared with `conn` (keymap, scroll inversion, inset; the peer record is conn's).
     settings: Arc<Mutex<Settings>>,
@@ -105,6 +109,9 @@ pub struct Peer {
     edge: AtomicU8,
     /// SetSharing{on:false}: the hook passes everything through and edges do not cross.
     sharing: AtomicBool,
+    /// While the settings window records a new switch hotkey, the hotkey is let through until
+    /// this many ms after `epoch` (0: not recording).
+    hotkey_paused_until: AtomicU64,
     /// This machine's displays; refreshed at every connection.
     desk: Mutex<Desktop>,
     inj: Injector,
@@ -151,6 +158,7 @@ impl Peer {
             events,
             edge: AtomicU8::new(edge_code(edge)),
             sharing: AtomicBool::new(true),
+            hotkey_paused_until: AtomicU64::new(0),
             desk: Mutex::new(desk),
             mode: AtomicU8::new(LOCAL),
             hook: Mutex::new(HookState::default()),
@@ -226,6 +234,11 @@ impl EngineLink for PeerLink {
 
     fn set_clipboard(&self, on: bool) {
         self.0.clip.set_enabled(on)
+    }
+
+    fn set_hotkey_recording(&self, on: bool) {
+        let until = if on { self.0.epoch.elapsed().as_millis() as u64 + HOTKEY_RECORDING_SECS * 1000 } else { 0 };
+        self.0.hotkey_paused_until.store(until, Ordering::SeqCst);
     }
 }
 
@@ -536,7 +549,8 @@ impl HookHandler for Peer {
         }
 
         if let RawEvent::Key { vk, down: true } = *ev {
-            let key = self.settings.lock().unwrap().switch_hotkey;
+            let paused = self.hotkey_paused_until.load(Ordering::SeqCst) > self.epoch.elapsed().as_millis() as u64;
+            let key = if paused { None } else { self.settings.lock().unwrap().switch_hotkey };
             if key.is_some_and(|k| k.pressed(h.mods, vk, true)) {
                 self.switch(&h);
                 return true; // swallow the key

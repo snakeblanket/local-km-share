@@ -103,6 +103,8 @@ pub enum Action {
     ConfirmNo,
     CloseWindow,
     SetSharing(bool),
+    /// The settings window starts or stops capturing a new switch hotkey.
+    RecordHotkey(bool),
     SetPrefs(Prefs),
     EngineStarted,
     EngineExited {
@@ -478,6 +480,7 @@ impl Model {
                 self.sharing = on;
                 vec![Command::SetSharing { on }]
             }
+            Action::RecordHotkey(on) => vec![Command::RecordingHotkey { on }],
             Action::SetPrefs(prefs) => {
                 self.prefs = prefs.clone();
                 vec![Command::UpdatePrefs { prefs }]
@@ -1073,6 +1076,8 @@ mod tests {
         let mut m = running(Some(peer(B, "맥북")), t0);
         let p2 = Prefs { device_name: "거실".into(), ..prefs() };
         assert_eq!(m.act(Action::SetPrefs(p2.clone()), t0), vec![C::UpdatePrefs { prefs: p2 }]);
+        assert_eq!(m.act(Action::RecordHotkey(true), t0), vec![C::RecordingHotkey { on: true }]);
+        assert_eq!(m.act(Action::RecordHotkey(false), t0), vec![C::RecordingHotkey { on: false }]);
         m.act(Action::EngineExited { permissions_ok: true }, t0);
         let p3 = Prefs { clipboard: false, ..prefs() };
         assert_eq!(m.act(Action::SetPrefs(p3.clone()), t0), vec![]);

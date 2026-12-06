@@ -93,6 +93,8 @@ pub trait EngineLink: Send + Sync {
     fn set_sharing(&self, _on: bool) {}
     /// The clipboard-sharing preference changed (`UpdatePrefs`).
     fn set_clipboard(&self, _on: bool) {}
+    /// `RecordingHotkey`: the settings window is capturing a new switch hotkey.
+    fn set_hotkey_recording(&self, _on: bool) {}
 }
 
 /// Environment of a connection manager; production uses the config file, mDNS and 0.0.0.0.
@@ -480,6 +482,7 @@ impl Core {
                 self.engine.set_sharing(on);
                 self.status();
             }
+            Command::RecordingHotkey { on } => self.engine.set_hotkey_recording(on),
             Command::CancelPair => {
                 // The dialer's code channel closes: it reports "cancelled" and hangs up.
                 *self.codes.lock().unwrap() = None;
@@ -1174,6 +1177,7 @@ mod tests {
         disconnected: AtomicUsize,
         edges: Mutex<Vec<Edge>>,
         clipboard: Mutex<Vec<bool>>,
+        hotkey_recording: Mutex<Vec<bool>>,
     }
 
     impl EngineLink for Fake {
@@ -1189,6 +1193,9 @@ mod tests {
         }
         fn set_clipboard(&self, on: bool) {
             self.clipboard.lock().unwrap().push(on);
+        }
+        fn set_hotkey_recording(&self, on: bool) {
+            self.hotkey_recording.lock().unwrap().push(on);
         }
     }
 
@@ -1401,6 +1408,22 @@ mod tests {
         assert!(!saved.clipboard);
         assert_eq!(saved.peer.map(|p| p.id), Some(b.id.device_id.clone()));
         assert_eq!(a.engine.clipboard.lock().unwrap().as_slice(), &[false]);
+    }
+
+    #[test]
+    fn hotkey_recording_reaches_the_engine_and_the_hotkey_is_saved() {
+        let a = start(ident(), None);
+        a.cmd(Command::RecordingHotkey { on: true });
+        let mut prefs = Prefs::of(&a.settings.lock().unwrap());
+        prefs.switch_hotkey = crate::input::Hotkey::parse("alt+shift+f9");
+        a.cmd(Command::UpdatePrefs { prefs });
+        a.cmd(Command::RecordingHotkey { on: false });
+        assert!(a.until(10, || a.engine.hotkey_recording.lock().unwrap().len() == 2));
+        assert_eq!(a.engine.hotkey_recording.lock().unwrap().as_slice(), &[true, false]);
+        assert!(a.until(10, || {
+            Settings::load(&a.path).ok().is_some_and(|s| s.switch_hotkey == crate::input::Hotkey::parse("alt+shift+f9"))
+        }));
+        assert_eq!(a.settings.lock().unwrap().switch_hotkey, crate::input::Hotkey::parse("alt+shift+f9"));
     }
 
     #[test]
