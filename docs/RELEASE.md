@@ -97,6 +97,14 @@ Developer ID 인증서는 팀의 **Account Holder**만 만들 수 있습니다. 
 
 새 인증서도 같은 팀이면 `SIGN_IDENTITY` 문자열이 그대로라 배포 명령은 바뀌지 않습니다.
 
+## DMG 창 꾸미기
+
+DMG를 열면 나오는 창(배경, 아이콘 위치)은 `assets/dmg/`에 있는 파일로 정해집니다. `bundle-macos.sh`가 `scripts/make-dmg.sh`로 이 파일들을 DMG에 넣으며, 이때 Finder는 쓰지 않습니다.
+
+- **배경 그림만 바꿀 때:** `scripts/make-dmg-background.swift`를 고친 뒤 `swift scripts/make-dmg-background.swift`를 실행합니다.
+- **아이콘 위치나 창 크기를 바꿀 때:** `scripts/make-dmg-layout.sh` 맨 위의 값(배경 그림의 위치와 같게)을 고친 뒤 `./scripts/make-dmg-layout.sh dist/LocalKVM.app`을 실행합니다. 처음 실행할 때 Finder 자동화를 허용할지 묻습니다. 새 `assets/dmg/DS_Store`가 저장되면 커밋하세요.
+- 볼륨 이름 `Local KVM`, 앱 이름 `LocalKVM.app`, `.background/background.tiff` 경로는 저장된 레이아웃이 가리키므로 바꾸지 않습니다.
+
 ## Windows 빌드
 
 Mac에서 Windows용 exe를 만듭니다(처음 한 번 `brew install mingw-w64`, `rustup target add x86_64-pc-windows-gnu`).

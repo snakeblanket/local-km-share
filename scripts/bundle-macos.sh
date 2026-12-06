@@ -56,7 +56,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>LSUIElement</key><true/>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>NSLocalNetworkUsageDescription</key><string>다른 컴퓨터를 찾고 마우스·키보드를 공유하려면 로컬 네트워크 접근이 필요합니다.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Local KVM needs local network access to find your other computer and share the mouse and keyboard with it.</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleLocalizations</key><array><string>en</string><string>ko</string></array>
   <key>NSBonjourServices</key><array><string>_lkvm._tcp</string></array>
 </dict></plist>
 PLIST
@@ -73,6 +75,12 @@ for s in 16 32 128 256 512; do
 done
 mkdir -p "$APP/Contents/Resources"
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+
+# Permission prompt text: English in Info.plist, Korean for Korean systems.
+mkdir -p "$APP/Contents/Resources/ko.lproj"
+cat > "$APP/Contents/Resources/ko.lproj/InfoPlist.strings" <<'STRINGS'
+"NSLocalNetworkUsageDescription" = "다른 컴퓨터를 찾고 마우스·키보드를 공유하려면 로컬 네트워크 접근이 필요합니다.";
+STRINGS
 
 # Submits $1 for notarization and waits; on rejection prints Apple's log and stops.
 notarize() {
@@ -98,13 +106,10 @@ if [ -n "$SIGN_IDENTITY" ] && [ -n "$NOTARY_PROFILE" ]; then
     xcrun stapler staple "$APP"
 fi
 
-# Disk image: the app plus a link to /Applications to drag it onto.
-mkdir "$TMP/dmg"
-ditto "$APP" "$TMP/dmg/LocalKVM.app"
-ln -s /Applications "$TMP/dmg/Applications"
+# Disk image: the app and a link to /Applications to drag it onto, on the styled background.
 # Built, signed and notarized in the temp dir; moved to $DMG only once every step passed.
 img="$TMP/LocalKVM.dmg"
-hdiutil create -quiet -volname "Local KVM" -srcfolder "$TMP/dmg" -ov -format UDZO "$img"
+./scripts/make-dmg.sh "$APP" "$img" >/dev/null
 if [ -n "$SIGN_IDENTITY" ]; then
     codesign --force --timestamp --sign "$SIGN_IDENTITY" "$img"
 fi
