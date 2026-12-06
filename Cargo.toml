@@ -34,7 +34,7 @@ sys-locale = "0.3"
 embed-resource = "3"
 
 [dev-dependencies]
-tiny-skia = "0.11" # examples/make_icons.rs only
+tiny-skia = "0.12" # examples/make_icons.rs only
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
