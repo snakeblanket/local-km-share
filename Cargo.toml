@@ -2,7 +2,9 @@
 name = "local-kvm"
 version = "0.2.0"
 edition = "2021"
-description = "Lightweight software KVM: share mouse/keyboard between Windows 10 (master) and macOS (client) over LAN"
+description = "Software KVM: share one mouse and keyboard between Windows and macOS computers on the same network"
+license = "MIT"
+repository = "https://github.com/snakeblanket/local-km-share"
 
 [dependencies]
 anyhow = "1"
