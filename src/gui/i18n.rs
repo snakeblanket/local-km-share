@@ -105,7 +105,10 @@ tr! {
         "No computers found yet. Check you're on the same Wi-Fi (network) and the other app is running."
     ),
     CodeTitle => ("{name}에 뜬 코드 입력", "Enter the code shown on {name}"),
-    CodeSub => ("이 코드로 두 컴퓨터 사이 통신이 암호화됩니다", "This code encrypts the link between the two computers"),
+    CodeSub => (
+        "이 코드로 상대 컴퓨터가 맞는지 확인한 뒤 암호화 연결을 만들어요",
+        "This code confirms it's the right computer before an encrypted connection is set up"
+    ),
     ShowCodeTitle => ("{name}에서 이 코드를 입력하세요", "Enter this code on {name}"),
     LayoutTitle => ("{name}는 어디에 있나요?", "Where is {name}?"),
     LayoutSub => ("끌어서 놓으면 {name}에도 자동으로 맞춰져요", "Drag and drop; {name} is updated to match"),
