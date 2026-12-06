@@ -2,10 +2,12 @@
 
 use crate::platform::PermissionStatus;
 use anyhow::Result;
+use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
 
 pub const INSTANCE_PORT: u16 = 24801;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used on macOS and in tests
@@ -166,43 +168,94 @@ pub fn fix_firewall() -> Result<()> {
 }
 
 pub enum Instance {
-    Primary(Receiver<()>),
+    /// This is the only GUI. `show`: one () per "show" request from a later launch (silent
+    /// when the signalling port could not be bound). `_lock` holds the instance lock for
+    /// as long as it lives.
+    Primary { show: Receiver<()>, _lock: Option<File> },
     Secondary,
 }
 
-/// Binds 127.0.0.1:port. Primary: a thread sends () for every "show" line received.
-/// Port already taken: asks the running instance to show itself and returns Secondary.
-pub fn single_instance(port: u16) -> Instance {
-    match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(listener) => {
-            let (tx, rx) = channel();
-            std::thread::spawn(move || {
-                for conn in listener.incoming().flatten() {
-                    let tx = tx.clone();
-                    std::thread::spawn(move || {
-                        for line in BufReader::new(conn).lines().map_while(|l| l.ok()) {
-                            if line.trim() == "show" && tx.send(()).is_err() {
-                                return;
-                            }
-                        }
-                    });
-                }
-            });
-            Instance::Primary(rx)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
-                let _ = s.write_all(b"show\n");
+/// The reply to "show", so a launch can tell our instance from another program on the port.
+const ACK: &str = "ok lkvm";
+const ACK_WAIT: Duration = Duration::from_millis(500);
+
+/// One GUI per user. The lock is an OS file lock on `lock_path` (released when the process
+/// ends, even on a crash); 127.0.0.1:`port` only carries "show" requests, so another
+/// program holding that port cannot stop the app from starting.
+///
+/// Lock taken: Primary (listening on `port` when it can). Lock held by another process:
+/// asks it to show its window and returns Secondary. The lock file cannot be used at all:
+/// logs a warning and runs as Primary without it.
+pub fn single_instance(lock_path: &Path, port: u16) -> Instance {
+    let lock = match lock_file(lock_path) {
+        Ok(Some(f)) => Some(f),
+        Ok(None) => {
+            if !signal(port) {
+                log::warn!("the running Local KVM did not answer on 127.0.0.1:{port}; its window was not shown");
             }
-            Instance::Secondary
+            return Instance::Secondary;
         }
         Err(e) => {
-            log::warn!("single-instance bind failed: {e}; continuing without it");
+            log::warn!("single-instance lock {}: {e}; continuing without it", lock_path.display());
+            None
+        }
+    };
+    let show = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => primary(l),
+        Err(e) => {
+            log::warn!("cannot listen on 127.0.0.1:{port} ({e}); a second launch will not show this window");
             let (tx, rx) = channel();
             std::mem::forget(tx); // keep the receiver open but silent
-            Instance::Primary(rx)
+            rx
         }
+    };
+    Instance::Primary { show, _lock: lock }
+}
+
+/// Opens and locks `path`: `Ok(None)` when another process holds the lock.
+fn lock_file(path: &Path) -> std::io::Result<Option<File>> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
     }
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Serves "show" requests on `listener`: one () per request, each answered with `ACK`.
+fn primary(listener: TcpListener) -> Receiver<()> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let Ok(mut out) = conn.try_clone() else { return };
+                for line in BufReader::new(conn).lines().map_while(|l| l.ok()) {
+                    if line.trim() == "show" {
+                        if tx.send(()).is_err() {
+                            return;
+                        }
+                        let _ = writeln!(out, "{ACK}");
+                    }
+                }
+            });
+        }
+    });
+    rx
+}
+
+/// Asks the instance on `port` to show its window; true when it acknowledged within `ACK_WAIT`.
+fn signal(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, ACK_WAIT) else { return false };
+    if s.set_read_timeout(Some(ACK_WAIT)).is_err() || s.write_all(b"show\n").is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).is_ok() && line.trim() == ACK
 }
 
 pub fn copy_to_clipboard(text: &str) {
@@ -248,14 +301,41 @@ mod tests {
         );
     }
 
+    fn lock_path(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lkvm-instance-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("gui.lock")
+    }
+
+    /// I-7: the listener stays bound throughout (no free-then-rebind race on the port).
     #[test]
     fn second_instance_signals_first() {
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let Instance::Primary(rx) = single_instance(port) else { panic!("expected primary") };
-        assert!(matches!(single_instance(port), Instance::Secondary));
+        let path = lock_path("signal");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _lock = lock_file(&path).unwrap().expect("first lock");
+        let rx = primary(listener);
+        assert!(matches!(single_instance(&path, port), Instance::Secondary));
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+        assert!(signal(port), "the primary acknowledges");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+    }
+
+    /// I-5: another program listening on the signalling port must not stop the app, and
+    /// is not mistaken for our instance.
+    #[test]
+    fn foreign_listener_does_not_block_startup() {
+        let path = lock_path("foreign");
+        let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = foreign.local_addr().unwrap().port();
+        let first = single_instance(&path, port);
+        assert!(matches!(first, Instance::Primary { .. }), "a foreign listener made us secondary");
+        let t = std::time::Instant::now();
+        assert!(!signal(port), "no ack from a foreign program");
+        assert!(t.elapsed() < Duration::from_secs(2));
+        // The lock, not the port, decides: a second launch is still secondary.
+        assert!(matches!(single_instance(&path, port), Instance::Secondary));
+        drop(first);
+        assert!(matches!(single_instance(&path, port), Instance::Primary { .. }), "lock released");
     }
 }

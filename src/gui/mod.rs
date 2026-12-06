@@ -76,8 +76,9 @@ fn write_prefs(path: &Path, p: &Prefs) -> Result<()> {
 }
 
 pub fn run() -> Result<()> {
-    let instance = match sys::single_instance(sys::INSTANCE_PORT) {
-        sys::Instance::Primary(rx) => rx,
+    // `_lock` keeps the single-instance lock until the GUI exits.
+    let (instance, _lock) = match sys::single_instance(&config::config_dir().join("gui.lock"), sys::INSTANCE_PORT) {
+        sys::Instance::Primary { show, _lock } => (show, _lock),
         sys::Instance::Secondary => {
             log::info!("Local KVM is already running; asked it to show its window");
             return Ok(());
