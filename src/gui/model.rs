@@ -470,6 +470,11 @@ impl Model {
                 if self.screen != Screen::Hidden {
                     return Vec::new();
                 }
+                // Something went wrong (broken config, engine keeps stopping): the
+                // troubleshooting tab, also before the first pairing.
+                if permissions_ok && self.error.is_some() {
+                    return self.go(Screen::Settings(Tab::Troubleshoot), now);
+                }
                 match reopen_screen(permissions_ok, self.peer.is_some()) {
                     Screen::Onboarding(Step::FindDevice) => self.act_inner(Action::NewDevice, now),
                     to => self.go(to, now),
@@ -624,6 +629,33 @@ mod tests {
         let mut m = running(None, t0);
         assert_eq!(m.act(Action::Reopen { permissions_ok: true }, t0), vec![]);
         assert_eq!(m.screen, Screen::Onboarding(Step::FindDevice));
+    }
+
+    /// I-3: with an error (broken config, engine keeps crashing) a reopen lands on the
+    /// troubleshooting tab even before the first pairing; the guide can open it too.
+    #[test]
+    fn reopen_with_error_opens_troubleshoot() {
+        let t0 = Instant::now();
+        let mut m = Model::new(prefs(), None, true); // engine not running (broken config)
+        m.error = Some("config.toml: bad".into());
+        m.act(Action::CloseWindow, t0);
+        m.act(Action::Reopen { permissions_ok: true }, t0);
+        assert_eq!(m.screen, Screen::Settings(Tab::Troubleshoot));
+        let mut m = running(None, t0);
+        m.error = Some("engine keeps stopping".into());
+        m.act(Action::CloseWindow, t0);
+        assert_eq!(m.act(Action::Reopen { permissions_ok: true }, t0), vec![]);
+        assert_eq!(m.screen, Screen::Settings(Tab::Troubleshoot));
+        // Permissions still come first.
+        let mut m = Model::new(prefs(), None, false);
+        m.error = Some("x".into());
+        m.act(Action::CloseWindow, t0);
+        m.act(Action::Reopen { permissions_ok: false }, t0);
+        assert_eq!(m.screen, Screen::Onboarding(Step::Permissions));
+        // The guide's troubleshooting link leaves the pairing session.
+        let mut m = running(None, t0);
+        assert_eq!(m.act(Action::OpenSettings(Tab::Troubleshoot), t0), vec![C::PairingMode { on: false }]);
+        assert_eq!(m.screen, Screen::Settings(Tab::Troubleshoot));
     }
 
     #[test]

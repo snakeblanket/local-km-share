@@ -1,7 +1,7 @@
 //! The first-run guide: permissions, find a device, the pairing code, and the layout.
 
 use super::i18n::{fill, Lang, T};
-use super::model::{parse_manual_addr, short_id, Action, Model, Pairing, Screen, Step};
+use super::model::{parse_manual_addr, short_id, Action, Model, Pairing, Screen, Step, Tab};
 use super::theme::palette;
 use super::widgets::{code_boxes, device_row, layout_canvas, primary, secondary, step_header};
 use crate::platform::PermissionStatus;
@@ -33,7 +33,26 @@ pub fn show(ui: &mut Ui, m: &Model, lang: Lang, perms: PermissionStatus, st: &mu
         Step::ShowCode => show_code(ui, m, lang, &mut out),
         Step::Layout => layout(ui, m, lang, &mut out),
     }
+    footer(ui, m, lang, step, &mut out);
     out
+}
+
+/// The bottom line of every step: this device (on the device list) and a link to the
+/// troubleshooting tab, reachable before the first pairing (firewall, log, broken config).
+fn footer(ui: &mut Ui, m: &Model, lang: Lang, step: Step, out: &mut Vec<Action>) {
+    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+        ui.horizontal(|ui| {
+            if let (Step::FindDevice, Some((id, name))) = (step, &m.me) {
+                ui.label(muted(ui, &fill(T::ThisDevice.s(lang), &format!("{name} · ID {}", short_id(id)))).small());
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let c = palette(ui.visuals().dark_mode);
+                if ui.link(RichText::new(T::TabTrouble.s(lang)).small().color(c.accent)).clicked() {
+                    out.push(Action::OpenSettings(Tab::Troubleshoot));
+                }
+            });
+        });
+    });
 }
 
 fn muted(ui: &Ui, text: &str) -> RichText {
@@ -154,11 +173,6 @@ fn find_device(ui: &mut Ui, m: &Model, lang: Lang, st: &mut OnboardingUi, out: &
         }
     });
 
-    if let Some((id, name)) = &m.me {
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.label(muted(ui, &fill(T::ThisDevice.s(lang), &format!("{name} · ID {}", short_id(id)))).small());
-        });
-    }
 }
 
 fn enter_code(ui: &mut Ui, m: &Model, lang: Lang, st: &mut OnboardingUi, out: &mut Vec<Action>) {
