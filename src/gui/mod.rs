@@ -214,7 +214,12 @@ impl App {
     }
 
     fn send(&mut self, cmds: Vec<Command>) {
-        let Some(engine) = &mut self.engine else { return };
+        let Some(engine) = &mut self.engine else {
+            if !cmds.is_empty() {
+                log::warn!("no engine running; dropped {cmds:?}");
+            }
+            return;
+        };
         for c in cmds {
             if let Err(e) = engine.send(&c) {
                 log::warn!("sending {c:?} to the engine: {e}");
@@ -229,10 +234,11 @@ impl App {
             _ => None,
         };
         let cmds = self.model.act(a, Instant::now());
-        if let (Some(p), true) = (prefs, cmds.is_empty()) {
-            self.save_prefs(&p); // no engine to persist them
+        if let (Some(p), true) = (prefs, self.engine.is_none()) {
+            self.save_prefs(&p); // no engine to persist them (none runs: safe to write)
+        } else {
+            self.send(cmds);
         }
-        self.send(cmds);
     }
 
     /// Writes `p` into config.toml directly (the engine is not running), keeping the peer record.
@@ -267,7 +273,11 @@ impl App {
             Ok(p) => p,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
+                // The probe thread died without an answer: try again (an engine exit
+                // would otherwise never be handled).
+                log::warn!("permission probe ended without a result; probing again");
                 self.probe = None;
+                self.start_probe();
                 return;
             }
         };
@@ -276,13 +286,14 @@ impl App {
         let ok = perms_ok(result);
         if self.exit_pending {
             self.exit_pending = false;
-            self.model.act(Action::EngineExited { permissions_ok: ok }, Instant::now());
-            if ok {
-                if self.restarts.on_exit(Instant::now()) {
-                    self.start_engine();
-                } else {
-                    self.model.error = Some(T::EngineFailed.s(self.lang()).to_string());
-                }
+            // The model is already marked down (`poll_engine`); this only decides between
+            // the permissions step and a restart.
+            if !ok {
+                self.model.act(Action::EngineExited { permissions_ok: false }, Instant::now());
+            } else if self.restarts.on_exit(Instant::now()) {
+                self.start_engine();
+            } else {
+                self.model.error = Some(T::EngineFailed.s(self.lang()).to_string());
             }
         } else if let AfterProbe::StartEngine { advance_guide } = after_probe(result, self.model.screen) {
             // Granted while the guide was closed too: the engine starts either way.
@@ -326,6 +337,9 @@ impl App {
         let Some(status) = self.engine.as_mut().and_then(|e| e.exited()) else { return };
         self.engine = None;
         self.model.push_log(format!("engine exited ({status})"));
+        // Down at once: nothing is shown as connected, and prefs set before the probe
+        // returns are written directly.
+        self.model.act(Action::EngineExited { permissions_ok: true }, Instant::now());
         self.exit_pending = true;
         self.probe = None; // a probe started before the exit may be stale
         self.start_probe();

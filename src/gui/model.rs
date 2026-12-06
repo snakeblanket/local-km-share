@@ -1077,6 +1077,24 @@ mod tests {
         assert_eq!(m.act(Action::EngineStarted, t0), vec![C::PairingMode { on: true }]);
     }
 
+    /// I-6: the shell marks the model down as soon as the engine exits (before the
+    /// permission probe returns), so prefs set meanwhile are saved directly; a failed
+    /// probe then moves to the permissions step.
+    #[test]
+    fn engine_exit_then_probe() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(B, "맥북")), t0);
+        m.apply(E::Status { state: State::Connected }, t0);
+        assert_eq!(m.act(Action::EngineExited { permissions_ok: true }, t0), vec![]);
+        assert!(!m.engine_running);
+        let mut p = prefs();
+        p.clipboard = false;
+        assert_eq!(m.act(Action::SetPrefs(p.clone()), t0), vec![], "no engine: the shell writes config.toml");
+        assert_eq!(m.prefs, p);
+        assert_eq!(m.act(Action::EngineExited { permissions_ok: false }, t0), vec![]);
+        assert_eq!(m.screen, Screen::Onboarding(Step::Permissions));
+    }
+
     #[test]
     fn permissions_ok_moves_on() {
         let t0 = Instant::now();

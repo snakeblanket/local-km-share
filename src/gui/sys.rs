@@ -17,8 +17,12 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// How long a permission probe may take before it is killed and counts as failed.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Runs `<exe> --check-permissions` in a fresh process (macOS only reports
-/// Input Monitoring grants to new processes). Failure: all false on macOS, all true elsewhere.
+/// Input Monitoring grants to new processes), killed after `PROBE_TIMEOUT`.
+/// Failure: all false on macOS, all true elsewhere.
 pub fn probe_permissions() -> PermissionStatus {
     let fallback = !cfg!(target_os = "macos");
     let fail = PermissionStatus { accessibility: fallback, input_monitoring: fallback };
@@ -30,12 +34,34 @@ pub fn probe_permissions() -> PermissionStatus {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let Ok(out) = cmd.output() else { return fail };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .rev()
-        .find_map(|l| serde_json::from_str::<PermissionStatus>(l.trim()).ok())
-        .unwrap_or(fail)
+    let Some(out) = run_bounded(cmd, PROBE_TIMEOUT) else {
+        log::warn!("permission probe failed or took longer than {PROBE_TIMEOUT:?}");
+        return fail;
+    };
+    out.lines().rev().find_map(|l| serde_json::from_str::<PermissionStatus>(l.trim()).ok()).unwrap_or(fail)
+}
+
+/// Runs `cmd` and returns its stdout, or `None` when it cannot start or is still running
+/// after `timeout` (it is then killed). The output must be small (it is read after exit).
+fn run_bounded(mut cmd: std::process::Command, timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    Some(out)
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -337,5 +363,19 @@ mod tests {
         assert!(matches!(single_instance(&path, port), Instance::Secondary));
         drop(first);
         assert!(matches!(single_instance(&path, port), Instance::Primary { .. }), "lock released");
+    }
+
+    /// I-6: a permission probe that hangs is killed and counts as failed.
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_is_killed_on_timeout() {
+        let t = std::time::Instant::now();
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("5");
+        assert_eq!(run_bounded(cmd, Duration::from_millis(300)), None);
+        assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
+        let mut cmd = std::process::Command::new("echo");
+        cmd.arg("hi");
+        assert_eq!(run_bounded(cmd, Duration::from_secs(3)).as_deref(), Some("hi\n"));
     }
 }
