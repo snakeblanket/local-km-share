@@ -12,6 +12,10 @@
 set -e
 cd "$(dirname "$0")/.."
 
+# Signing values kept out of the repository (see docs/RELEASE.md); the environment still wins.
+# shellcheck disable=SC1091
+[ -f scripts/release.local.env ] && . ./scripts/release.local.env
+
 BUNDLE_ID=${BUNDLE_ID:-kr.bainble.lkvm}
 SIGN_IDENTITY=${SIGN_IDENTITY:-}
 NOTARY_PROFILE=${NOTARY_PROFILE:-}

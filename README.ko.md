@@ -148,7 +148,7 @@ rustup target add x86_64-pc-windows-gnu
 
 ## 배포본 만들기
 
-서명·공증된 macOS DMG와 Windows exe를 만드는 방법은 [docs/RELEASE.md](docs/RELEASE.md)에 있습니다. 환경 변수 없이 `./scripts/bundle-macos.sh`만 실행하면 내 Mac에서만 쓸 수 있는 ad-hoc 빌드가 됩니다.
+서명·공증된 macOS DMG와 Windows exe를 만드는 방법은 [docs/RELEASE.md](docs/RELEASE.md)에 있습니다. 로컬 서명 설정(`scripts/release.local.env`) 없이 `./scripts/bundle-macos.sh`를 실행하면 내 Mac에서만 쓸 수 있는 ad-hoc 빌드가 됩니다.
 
 ## 방화벽과 권한
 
