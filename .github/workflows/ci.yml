@@ -4,8 +4,9 @@ on:
   push:
     branches: [main]
     paths-ignore: ['**.md', 'docs/**', 'LICENSE', '.github/dependabot.yml']
+  # Pull requests always run CI: the checks are required for merging, and a skipped required
+  # check never reports, so a docs-only PR could not be merged.
   pull_request:
-    paths-ignore: ['**.md', 'docs/**', 'LICENSE', '.github/dependabot.yml']
   workflow_dispatch:
 
 # A newer push to the same branch or PR cancels the run still in progress.
