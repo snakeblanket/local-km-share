@@ -2170,7 +2170,7 @@ dependencies = [
  "env_logger",
  "flume",
  "hex",
- "hkdf 0.12.4",
+ "hkdf 0.13.0",
  "log",
  "mdns-sd",
  "postcard",
