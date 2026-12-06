@@ -7,6 +7,7 @@ use anyhow::Result;
 use eframe::egui;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::time::Instant;
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -64,7 +65,7 @@ pub fn header_text(m: &Model, lang: Lang) -> String {
 }
 
 /// What the tray shows for `m`.
-pub fn tray_view(m: &Model, lang: Lang) -> TrayView {
+pub fn tray_view(m: &Model, lang: Lang, now: Instant) -> TrayView {
     let repair = m.needs_repair();
     let mut items = Vec::new();
     let header = header_text(m, lang);
@@ -89,7 +90,12 @@ pub fn tray_view(m: &Model, lang: Lang) -> TrayView {
             _ => TrayIconKind::Connecting,
         }
     };
-    TrayView { icon, tooltip: format!("Local KVM · {header}"), items }
+    let mut tooltip = format!("Local KVM · {header}");
+    if m.hint(now) == Some(T::SlowConnecting) {
+        tooltip.push('\n');
+        tooltip.push_str(T::SlowConnecting.s(lang));
+    }
+    TrayView { icon, tooltip, items }
 }
 
 #[cfg(target_os = "macos")]
@@ -253,7 +259,7 @@ mod tests {
 
     #[test]
     fn tray_without_peer() {
-        let v = tray_view(&running(None), Ko);
+        let v = tray_view(&running(None), Ko, Instant::now());
         assert_eq!(v.items, vec![TrayItem::Header("연결된 기기 없음".into()), TrayItem::Settings, TrayItem::Separator, TrayItem::Quit]);
         assert_eq!(v.icon, TrayIconKind::Connecting);
     }
@@ -262,7 +268,7 @@ mod tests {
     fn tray_connected() {
         let mut m = running(office());
         m.apply(Event::Status { state: State::Connected }, Instant::now());
-        let v = tray_view(&m, Ko);
+        let v = tray_view(&m, Ko, Instant::now());
         assert_eq!(v.items[0], TrayItem::Header("회사 PC · 연결됨 · 암호화".into()));
         assert!(v.items.contains(&TrayItem::Sharing(true)));
         assert!(v.items.contains(&TrayItem::Clipboard(true)));
@@ -273,7 +279,7 @@ mod tests {
     fn tray_repair() {
         let mut m = running(office());
         m.apply(Event::TrustBroken { peer_id: "aaaaaaaaaaaaaaaa".into() }, Instant::now());
-        let v = tray_view(&m, Ko);
+        let v = tray_view(&m, Ko, Instant::now());
         assert!(v.items.contains(&TrayItem::Repair));
         assert_eq!(v.icon, TrayIconKind::Attention);
     }
@@ -283,7 +289,7 @@ mod tests {
         let mut m = running(office());
         m.act(Action::SetSharing(false), Instant::now());
         m.apply(Event::Status { state: State::Paused }, Instant::now());
-        let v = tray_view(&m, Ko);
+        let v = tray_view(&m, Ko, Instant::now());
         assert_eq!(v.icon, TrayIconKind::Paused);
         assert!(v.items.contains(&TrayItem::Sharing(false)));
     }
@@ -292,6 +298,20 @@ mod tests {
     fn tray_engine_down() {
         let mut m = running(office());
         m.act(Action::EngineExited { permissions_ok: true }, Instant::now());
-        assert_eq!(tray_view(&m, Ko).icon, TrayIconKind::Attention);
+        assert_eq!(tray_view(&m, Ko, Instant::now()).icon, TrayIconKind::Attention);
+    }
+
+    /// I-4: a connection that takes long puts the hint in the tooltip.
+    #[test]
+    fn tray_tooltip_slow_connecting() {
+        let t0 = Instant::now();
+        let mut m = running(office());
+        m.apply(Event::Status { state: State::Connecting }, t0);
+        let hint = crate::gui::i18n::T::SlowConnecting.s(Ko);
+        assert!(!tray_view(&m, Ko, t0).tooltip.contains(hint));
+        let later = t0 + std::time::Duration::from_secs(31);
+        let v = tray_view(&m, Ko, later);
+        assert!(v.tooltip.contains(hint), "{}", v.tooltip);
+        assert!(v.tooltip.starts_with("Local KVM · 회사 PC"), "{}", v.tooltip);
     }
 }

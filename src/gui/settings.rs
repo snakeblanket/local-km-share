@@ -10,6 +10,7 @@ use crate::config::{Language, Prefs};
 use crate::keymap::{LangKey, MacMod, ModMap};
 use crate::protocol::Os;
 use eframe::egui::{self, Align, Layout, RichText, ScrollArea, TextEdit, Ui};
+use std::time::Instant;
 
 const SIDEBAR_WIDTH: f32 = 150.0;
 const TABS: [(Tab, T); 4] = [
@@ -97,6 +98,14 @@ fn muted(ui: &Ui, text: &str) -> RichText {
     RichText::new(text).color(palette(ui.visuals().dark_mode).muted)
 }
 
+/// The "taking long to connect" hint, under the status on the layout and troubleshooting tabs.
+fn slow_hint(ui: &mut Ui, m: &Model, lang: Lang) {
+    if m.hint(Instant::now()) == Some(T::SlowConnecting) {
+        let c = palette(ui.visuals().dark_mode);
+        ui.label(RichText::new(T::SlowConnecting.s(lang)).small().color(c.warn));
+    }
+}
+
 /// Draws the settings window (sidebar of tabs, the active tab on the right); returns what the user did.
 pub fn show(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi) -> Vec<Action> {
     let mut out = Vec::new();
@@ -161,6 +170,8 @@ fn layout(ui: &mut Ui, m: &Model, lang: Lang, out: &mut Vec<Action>) {
     });
     ui.add_space(4.0);
     ui.label(muted(ui, &format!("{} · {} · ID {}", peer.name, os_name(peer.os), short_id(&peer.id))));
+    ui.label(header_text(m, lang));
+    slow_hint(ui, m, lang);
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         if secondary(ui, T::OtherDevice.s(lang)).clicked() {
@@ -295,6 +306,7 @@ fn troubleshoot(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi) {
     ui.heading(T::TabTrouble.s(lang));
     ui.add_space(4.0);
     ui.label(header_text(m, lang));
+    slow_hint(ui, m, lang);
     if let Some((id, _)) = &m.me {
         ui.horizontal(|ui| {
             ui.label(muted(ui, T::DeviceId.s(lang)));

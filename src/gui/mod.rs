@@ -154,7 +154,7 @@ impl App {
         instance: Receiver<()>,
     ) -> App {
         let lang = i18n::current(model.prefs.language);
-        let tray = match Tray::new(ctx, &tray_view(&model, lang), lang) {
+        let tray = match Tray::new(ctx, &tray_view(&model, lang, Instant::now()), lang) {
             Ok(t) => Some(t),
             Err(e) => {
                 log::error!("tray icon: {e:#}");
@@ -455,7 +455,7 @@ impl eframe::App for App {
 
         let lang = self.lang();
         if let Some(tray) = &mut self.tray {
-            tray.update(&tray_view(&self.model, lang), lang);
+            tray.update(&tray_view(&self.model, lang, now), lang);
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
