@@ -9,6 +9,10 @@ mod i18n;
 mod model;
 #[allow(dead_code)]
 mod sys;
+#[allow(dead_code)]
+mod theme;
+#[allow(dead_code)]
+mod widgets;
 
 use crate::config::{self, Settings};
 use crate::ipc;
@@ -40,30 +44,10 @@ pub fn run() -> Result<()> {
         ..Default::default()
     };
     eframe::run_native("local-kvm", options, Box::new(|cc| Ok(Box::new({
-        install_korean_font(&cc.egui_ctx);
+        theme::install_korean_font(&cc.egui_ctx);
         App::new(&cc.egui_ctx)
     }))))
         .map_err(|e| anyhow!("GUI failed: {e}"))
-}
-
-/// egui's built-in fonts have no Hangul. Adds the system Korean font as a fallback so
-/// Korean labels and log lines render instead of showing boxes.
-fn install_korean_font(ctx: &egui::Context) {
-    const CANDIDATES: &[&str] = if cfg!(windows) {
-        &[r"C:\Windows\Fonts\malgun.ttf", r"C:\Windows\Fonts\gulim.ttc"]
-    } else {
-        &["/System/Library/Fonts/AppleSDGothicNeo.ttc", "/System/Library/Fonts/Supplemental/AppleGothic.ttf"]
-    };
-    let Some(bytes) = CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) else {
-        log::warn!("no Korean system font found; Hangul may not display");
-        return;
-    };
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert("korean".into(), Arc::new(egui::FontData::from_owned(bytes)));
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().push("korean".into());
-    }
-    ctx.set_fonts(fonts);
 }
 
 // ---------------------------------------------------------------- settings
