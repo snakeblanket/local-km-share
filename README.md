@@ -163,7 +163,7 @@ How to make the signed, notarized macOS DMG and the Windows exe is described in 
 - On macOS, turn on LocalKVM under System Settings > Privacy & Security > **Accessibility** and **Input Monitoring**. Without them the setup window shows how. Allow the "Accept incoming connections" and "Local Network" prompts when they appear.
 - On Windows, input may not reach windows running as administrator (Task Manager, UAC prompts and so on). Run local-kvm as administrator too if you need that.
 
-Local KVM checks GitHub for a newer release about once a day (it sends a plain request to the GitHub API for the latest release of this repository, nothing else) and shows "Update available" in the menu when there is one. Turn it off with **Check for updates** in Settings > General.
+Local KVM checks GitHub for a newer release about once a day (it sends a plain request to the GitHub API for the latest release of this repository, nothing else) and shows "Update available" in the menu when there is one. Turn it off with **Check for updates** in Settings > General, or press **Check now** there to check at once and see whether you have the latest version.
 
 Set the log level with the environment variable `RUST_LOG=debug` (the engine log is shown on the Troubleshooting tab in Settings).
 

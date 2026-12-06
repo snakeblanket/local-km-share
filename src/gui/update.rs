@@ -10,6 +10,27 @@ pub const FIRST_CHECK_AFTER: Duration = Duration::from_secs(10);
 /// Then one check per this long.
 pub const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// What a check found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// A release newer than this build.
+    Newer(Release),
+    /// GitHub answered and this build is the latest.
+    Current,
+    /// No usable answer (offline, no `curl`, rate limit, an error reply).
+    Failed,
+}
+
+/// Where a check the user asked for stands (the settings window shows it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckState {
+    #[default]
+    Idle,
+    Checking,
+    Current,
+    Failed,
+}
+
 /// A release newer than this build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
@@ -44,10 +65,10 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
     matches!((parse_version(tag), parse_version(current)), (Some(t), Some(c)) if t > c)
 }
 
-/// The release in a GitHub "latest release" reply when it is newer than `current`. Error
-/// replies (`{"message": "Not Found", ...}`), drafts, prereleases and page links that are
-/// not on github.com count as nothing.
-pub fn newer_release(json: &str, current: &str) -> Option<Release> {
+/// Reads a GitHub "latest release" reply. A reply that is not a release (an error such as
+/// `{"message": "Not Found", ...}`, or not JSON) is `Failed`; drafts, prereleases and page
+/// links that are not on github.com count as no newer release.
+pub fn classify(json: &str, current: &str) -> Outcome {
     #[derive(Deserialize)]
     struct Reply {
         tag_name: String,
@@ -57,16 +78,16 @@ pub fn newer_release(json: &str, current: &str) -> Option<Release> {
         #[serde(default)]
         prerelease: bool,
     }
-    let r: Reply = serde_json::from_str(json).ok()?;
+    let Ok(r) = serde_json::from_str::<Reply>(json) else { return Outcome::Failed };
     if r.draft || r.prerelease || !r.html_url.starts_with("https://github.com/") || !is_newer(&r.tag_name, current) {
-        return None;
+        return Outcome::Current;
     }
-    Some(Release { version: r.tag_name, url: r.html_url })
+    Outcome::Newer(Release { version: r.tag_name, url: r.html_url })
 }
 
-/// Asks GitHub for the latest release (blocking, at most ~10 s): a newer one than this
-/// build, or `None` (also on any failure, including 404 while the repository is private).
-pub fn check() -> Option<Release> {
+/// Asks GitHub for the latest release (blocking, at most ~10 s). Any failure, including 404
+/// while the repository is private, is `Failed`.
+pub fn check() -> Outcome {
     let current = env!("CARGO_PKG_VERSION");
     let mut cmd = std::process::Command::new("curl");
     cmd.args(["-fsSL", "--max-time", "10", "-H", "Accept: application/vnd.github+json", "-H"])
@@ -82,18 +103,18 @@ pub fn check() -> Option<Release> {
         Ok(o) => o,
         Err(e) => {
             log::debug!("update check: cannot run curl: {e}");
-            return None;
+            return Outcome::Failed;
         }
     };
     if !out.status.success() {
         log::debug!("update check: curl {} ({})", out.status, String::from_utf8_lossy(&out.stderr).trim());
-        return None;
+        return Outcome::Failed;
     }
-    let found = newer_release(&String::from_utf8_lossy(&out.stdout), current);
-    if found.is_none() {
+    let outcome = classify(&String::from_utf8_lossy(&out.stdout), current);
+    if outcome == Outcome::Current {
         log::debug!("update check: no newer release");
     }
-    found
+    outcome
 }
 
 #[cfg(test)]
@@ -125,21 +146,24 @@ mod tests {
             "body": "notes"
         }"#;
         assert_eq!(
-            newer_release(sample, "0.2.0"),
-            Some(Release {
+            classify(sample, "0.2.0"),
+            Outcome::Newer(Release {
                 version: "v0.3.0".into(),
                 url: "https://github.com/snakeblanket/local-km-share/releases/tag/v0.3.0".into()
             })
         );
-        assert_eq!(newer_release(sample, "0.3.0"), None, "not newer");
+        assert_eq!(classify(sample, "0.3.0"), Outcome::Current, "not newer");
+        assert_eq!(classify(sample, "0.4.0"), Outcome::Current, "older than this build");
         let not_found = r#"{"message":"Not Found","documentation_url":"https://docs.github.com/rest/releases/releases#get-the-latest-release","status":"404"}"#;
-        assert_eq!(newer_release(not_found, "0.2.0"), None);
-        assert_eq!(newer_release("", "0.2.0"), None);
-        assert_eq!(newer_release("<html>", "0.2.0"), None);
+        assert_eq!(classify(not_found, "0.2.0"), Outcome::Failed);
+        assert_eq!(classify("", "0.2.0"), Outcome::Failed);
+        assert_eq!(classify("<html>", "0.2.0"), Outcome::Failed);
         let pre = sample.replace(r#""prerelease": false"#, r#""prerelease": true"#);
-        assert_eq!(newer_release(&pre, "0.2.0"), None);
+        assert_eq!(classify(&pre, "0.2.0"), Outcome::Current);
+        let draft = sample.replace(r#""draft": false"#, r#""draft": true"#);
+        assert_eq!(classify(&draft, "0.2.0"), Outcome::Current);
         let elsewhere = sample.replace("https://github.com/", "https://example.com/");
-        assert_eq!(newer_release(&elsewhere, "0.2.0"), None);
+        assert_eq!(classify(&elsewhere, "0.2.0"), Outcome::Current);
     }
 
     #[test]

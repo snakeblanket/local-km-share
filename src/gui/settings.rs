@@ -5,6 +5,7 @@ use super::model::{short_id, Action, Model, Screen, Tab};
 use super::sys;
 use super::theme::palette;
 use super::tray::header_text;
+use super::update::CheckState;
 use super::widgets::{danger, layout_canvas, primary, secondary, toggle};
 use crate::config::{Language, Prefs};
 use crate::input::{Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT};
@@ -40,6 +41,8 @@ pub struct SettingsUi {
     restart: bool,
     /// The edge margin while it is being dragged or typed; sent when that ends.
     inset: Option<i32>,
+    /// [Check now] was clicked; taken by the shell.
+    check_now: bool,
     /// Since when the switch hotkey is being recorded (`None`: not recording).
     recording: Option<Instant>,
     /// Why the last recorded key combination was refused.
@@ -87,6 +90,11 @@ impl SettingsUi {
         }
         self.inset = None;
         (value != p.edge_inset).then(|| Prefs { edge_inset: value, ..p.clone() })
+    }
+
+    /// Whether [Check now] was clicked since the last call.
+    pub fn take_check_now(&mut self) -> bool {
+        std::mem::take(&mut self.check_now)
     }
 
     /// Whether [Restart engine] was clicked since the last call.
@@ -394,7 +402,26 @@ fn general(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi, out: &mut Ve
         ui.end_row();
 
         ui.label(T::CheckUpdates.s(lang));
-        toggle(ui, &mut p.check_updates);
+        ui.horizontal(|ui| {
+            toggle(ui, &mut p.check_updates);
+            let checking = m.update_check == CheckState::Checking;
+            let can = p.check_updates && !checking;
+            if ui.add_enabled(can, egui::Button::new(T::CheckNow.s(lang))).clicked() {
+                st.check_now = true;
+            }
+            match m.update_check {
+                CheckState::Idle => {}
+                CheckState::Checking => {
+                    ui.label(muted(ui, T::CheckingUpdate.s(lang)));
+                }
+                CheckState::Current => {
+                    ui.label(RichText::new(fill(T::UpToDate.s(lang), env!("CARGO_PKG_VERSION"))).color(c.ok));
+                }
+                CheckState::Failed => {
+                    ui.label(RichText::new(T::CheckFailed.s(lang)).color(c.warn));
+                }
+            }
+        });
         ui.end_row();
 
         ui.label(T::EdgeCrossing.s(lang));
