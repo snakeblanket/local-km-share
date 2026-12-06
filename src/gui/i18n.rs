@@ -190,6 +190,11 @@ tr! {
     FirewallFix => ("방화벽 자동 설정", "Set up firewall"),
     FirewallDone => ("방화벽 규칙을 추가했어요", "Firewall rule added"),
     CheckUpdates => ("업데이트 확인", "Check for updates"),
+    EdgeCrossing => ("가장자리로 넘기기", "Switch at the screen edge"),
+    EdgeCrossingHint => (
+        "끄면 화면 끝으로 밀어도 넘어가지 않아요. 전환 단축키(기본 Ctrl+Alt+K)로만 넘어가요.",
+        "When off, pushing the cursor to the edge does nothing; only the switch hotkey (default Ctrl+Alt+K) moves control."
+    ),
     UpdateAvailable => ("새 버전이 있어요: {name}", "A new version is available: {name}"),
     Download => ("다운로드", "Download"),
     MenuUpdate => ("업데이트 있음: {name}…", "Update available: {name}…"),

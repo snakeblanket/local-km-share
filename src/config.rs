@@ -1,4 +1,4 @@
-use crate::input::Edge;
+use crate::input::{Edge, Hotkey};
 use crate::keymap::ModMap;
 use crate::protocol::Os;
 use anyhow::{Context, Result};
@@ -53,6 +53,11 @@ pub struct Settings {
     pub language: Language,
     /// The GUI checks GitHub for a newer release (the engine ignores this).
     pub check_updates: bool,
+    /// Moving the cursor onto the peer's edge hands control over. Off: only the switch hotkey does.
+    pub edge_crossing: bool,
+    /// Hands control to the peer, takes it back, or takes it from the peer. `None` (`"off"`) disables it.
+    #[serde(with = "hotkey_opt")]
+    pub switch_hotkey: Option<Hotkey>,
     /// Absent, or a v5 config's `peer = "ip:port"` string, means unpaired; a malformed `[peer]` table is an error.
     #[serde(deserialize_with = "lenient_peer", skip_serializing_if = "Option::is_none")]
     pub peer: Option<PeerRecord>,
@@ -69,6 +74,8 @@ impl Default for Settings {
             keymap: ModMap::default(),
             language: Language::System,
             check_updates: true,
+            edge_crossing: true,
+            switch_hotkey: Some(Hotkey::SWITCH),
             peer: None,
         }
     }
@@ -96,6 +103,7 @@ pub struct Prefs {
     pub keymap: ModMap,
     pub language: Language,
     pub check_updates: bool,
+    pub edge_crossing: bool,
 }
 
 impl Prefs {
@@ -109,6 +117,7 @@ impl Prefs {
             keymap: s.keymap.clone(),
             language: s.language,
             check_updates: s.check_updates,
+            edge_crossing: s.edge_crossing,
         }
     }
 
@@ -122,6 +131,7 @@ impl Prefs {
         s.keymap = self.keymap.clone();
         s.language = self.language;
         s.check_updates = self.check_updates;
+        s.edge_crossing = self.edge_crossing;
     }
 }
 
@@ -226,6 +236,30 @@ fn lenient_peer<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PeerRecord>, D
     }
 }
 
+/// serde adapter: `Option<Hotkey>` as "ctrl+alt+k", or "off". A text that does not parse is
+/// logged and replaced by the default, so a typo never stops the app from starting.
+mod hotkey_opt {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(k: &Option<Hotkey>, s: S) -> Result<S::Ok, S::Error> {
+        match k {
+            Some(k) => s.serialize_str(&k.to_string()),
+            None => s.serialize_str("off"),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Hotkey>, D::Error> {
+        let text = String::deserialize(d)?;
+        if matches!(text.trim().to_ascii_lowercase().as_str(), "off" | "none" | "") {
+            return Ok(None);
+        }
+        Ok(Some(Hotkey::parse(&text).unwrap_or_else(|| {
+            log::warn!("switch_hotkey {text:?} is not a key chord like \"ctrl+alt+k\"; using the default");
+            Hotkey::SWITCH
+        })))
+    }
+}
+
 /// serde adapter: `[u8; 32]` as a 64-char lowercase hex string.
 mod hex_key {
     use super::*;
@@ -249,6 +283,38 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lkvm-config-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("config.toml")
+    }
+
+    #[test]
+    fn switch_settings_defaults_and_overrides() {
+        let d = Settings::default();
+        assert!(d.edge_crossing);
+        assert_eq!(d.switch_hotkey, Some(Hotkey::SWITCH));
+        let s: Settings = toml::from_str("edge_crossing = false\nswitch_hotkey = \"alt+shift+f9\"").unwrap();
+        assert!(!s.edge_crossing);
+        assert_eq!(s.switch_hotkey, Hotkey::parse("alt+shift+f9"));
+        let s: Settings = toml::from_str("switch_hotkey = \"off\"").unwrap();
+        assert_eq!(s.switch_hotkey, None);
+        // A typo falls back to the default instead of failing to load.
+        let s: Settings = toml::from_str("switch_hotkey = \"ctrl+spacebar\"").unwrap();
+        assert_eq!(s.switch_hotkey, Some(Hotkey::SWITCH));
+        // Round trip, including "off".
+        for k in [Some(Hotkey::SWITCH), None] {
+            let s = Settings { switch_hotkey: k, edge_crossing: false, ..Settings::default() };
+            let back: Settings = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+            assert_eq!(back.switch_hotkey, k);
+            assert!(!back.edge_crossing);
+        }
+    }
+
+    #[test]
+    fn prefs_carry_edge_crossing_but_not_the_hotkey() {
+        let mut s = Settings { switch_hotkey: None, ..Settings::default() };
+        let mut p = Prefs::of(&s);
+        p.edge_crossing = false;
+        p.apply(&mut s);
+        assert!(!s.edge_crossing);
+        assert_eq!(s.switch_hotkey, None);
     }
 
     #[test]

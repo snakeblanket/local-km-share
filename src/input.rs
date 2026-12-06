@@ -214,6 +214,72 @@ pub fn is_failsafe(mods: u8, vk: u16, down: bool) -> bool {
     down && vk == VK_Q && mods == (MOD_CTRL | MOD_ALT | MOD_SHIFT)
 }
 
+/// A key chord: one or more of Ctrl/Alt/Shift plus one key, as Windows VK codes (the macOS hook
+/// reports the same codes, with Control and Option as Ctrl and Alt).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hotkey {
+    pub mods: u8,
+    pub vk: u16,
+}
+
+impl Hotkey {
+    /// The default switch key: Ctrl+Alt+K.
+    pub const SWITCH: Hotkey = Hotkey { mods: MOD_CTRL | MOD_ALT, vk: 0x4B };
+
+    /// "ctrl+alt+k": modifiers `ctrl`/`alt`/`shift` (also `control`/`option`), then one key
+    /// (`a`-`z`, `0`-`9`, `f1`-`f12`), in any case. At least one modifier is required so a bare
+    /// key is never swallowed. `None` for anything else.
+    pub fn parse(text: &str) -> Option<Hotkey> {
+        let mut mods = 0u8;
+        let mut vk = None;
+        for part in text.split('+') {
+            let part = part.trim().to_ascii_lowercase();
+            let bit = match part.as_str() {
+                "ctrl" | "control" => MOD_CTRL,
+                "alt" | "option" => MOD_ALT,
+                "shift" => MOD_SHIFT,
+                _ => 0,
+            };
+            if bit != 0 {
+                mods |= bit;
+                continue;
+            }
+            let b = part.as_bytes();
+            let code = match b {
+                [c @ b'a'..=b'z'] => Some(u16::from(*c - b'a') + 0x41),
+                [c @ b'0'..=b'9'] => Some(u16::from(*c - b'0') + 0x30),
+                [b'f', ..] => part[1..].parse::<u16>().ok().filter(|n| (1..=12).contains(n)).map(|n| 0x70 + n - 1),
+                _ => None,
+            };
+            if vk.replace(code?).is_some() {
+                return None; // two keys
+            }
+        }
+        (mods != 0).then_some(Hotkey { mods, vk: vk? })
+    }
+
+    /// Whether this key-down completes the chord (exactly these modifiers held).
+    pub fn pressed(&self, mods: u8, vk: u16, down: bool) -> bool {
+        down && vk == self.vk && mods == self.mods
+    }
+}
+
+impl std::fmt::Display for Hotkey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (bit, name) in [(MOD_CTRL, "ctrl"), (MOD_ALT, "alt"), (MOD_SHIFT, "shift")] {
+            if self.mods & bit != 0 {
+                write!(f, "{name}+")?;
+            }
+        }
+        match self.vk {
+            0x41..=0x5A => write!(f, "{}", char::from((self.vk - 0x41) as u8 + b'a')),
+            0x30..=0x39 => write!(f, "{}", self.vk - 0x30),
+            0x70..=0x7B => write!(f, "f{}", self.vk - 0x70 + 1),
+            _ => write!(f, "?"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +316,30 @@ mod tests {
         assert_eq!(x, 1919 - 16);
         let (x, y) = d.place(Edge::Left, 1.0, 16);
         assert_eq!((x, y), (-1680 + 16, 1049));
+    }
+
+    #[test]
+    fn hotkey_parsing() {
+        assert_eq!(Hotkey::parse("ctrl+alt+k"), Some(Hotkey::SWITCH));
+        assert_eq!(Hotkey::parse(" Control + Option + K "), Some(Hotkey::SWITCH));
+        assert_eq!(Hotkey::parse("alt+shift+f12"), Some(Hotkey { mods: MOD_ALT | MOD_SHIFT, vk: 0x7B }));
+        assert_eq!(Hotkey::parse("ctrl+5"), Some(Hotkey { mods: MOD_CTRL, vk: 0x35 }));
+        for bad in ["", "k", "ctrl", "ctrl+", "ctrl+k+j", "ctrl+f13", "ctrl+f0", "ctrl+space", "ctrl+ab"] {
+            assert_eq!(Hotkey::parse(bad), None, "{bad:?}");
+        }
+        for h in ["ctrl+alt+k", "ctrl+alt+shift+f1", "shift+9"] {
+            assert_eq!(Hotkey::parse(h).unwrap().to_string(), h);
+        }
+    }
+
+    #[test]
+    fn hotkey_needs_exactly_its_modifiers() {
+        let h = Hotkey::SWITCH;
+        assert!(h.pressed(MOD_CTRL | MOD_ALT, 0x4B, true));
+        assert!(!h.pressed(MOD_CTRL | MOD_ALT, 0x4B, false));
+        assert!(!h.pressed(MOD_CTRL, 0x4B, true));
+        assert!(!h.pressed(MOD_CTRL | MOD_ALT | MOD_SHIFT, 0x4B, true));
+        assert!(!h.pressed(MOD_CTRL | MOD_ALT, 0x4A, true));
     }
 
     #[test]

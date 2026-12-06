@@ -18,6 +18,16 @@ invert_scroll_y = false
 # and files are not shared.
 clipboard = true
 
+# Moving the cursor onto the peer's edge hands control over. Set to false to switch only with
+# the hotkey below.
+edge_crossing = true
+
+# Hotkey that hands control to the other computer, takes it back, or takes it from the other
+# computer (press it on whichever keyboard you are using). Modifiers ctrl, alt, shift (Control and
+# Option on a Mac), plus one key: a-z, 0-9 or f1-f12, e.g. "ctrl+alt+k". "off" disables it.
+# Works whether or not edge_crossing is on. Needs a restart to change.
+switch_hotkey = "ctrl+alt+k"
+
 # Check GitHub once a day for a newer release (GUI only; when off, no request is made)
 check_updates = true
 

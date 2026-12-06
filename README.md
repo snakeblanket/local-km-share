@@ -35,6 +35,8 @@ To add another computer later, click **Connect another device** in Settings. **O
 Open it from the menu bar icon (macOS) or the tray icon (Windows). Closing the window keeps the app running. The icon shows the connection status.
 
 - **Sharing on:** when off, the connection stays up but all input stays on this computer and nothing crosses the edge.
+- **Switch at the screen edge:** when off, pushing the cursor to the edge does nothing and only the switch hotkey moves control.
+- **Switch hotkey:** `Ctrl+Alt+K` (Control+Option+K on a Mac). While you use this computer it hands control to the other one; while you control the other one it brings control back; while the other one controls this one it takes control. It works whether or not edge switching is on, and the key is not sent to the other computer. Change or disable it with `switch_hotkey` in `config.toml` (for example `"alt+shift+f9"`, or `"off"`; restart required).
 - **Share clipboard**
 - **Settings…**
 - **Quit:** the engine releases any pressed keys and buttons, unlocks the cursor and exits.
