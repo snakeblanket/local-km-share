@@ -1,29 +1,129 @@
-name: Release (Windows)
+name: Release
 
-# On a version tag, builds the Windows app and installer and attaches them to the GitHub release
-# of that tag (created as a draft if it does not exist yet). The macOS DMG is built, signed and
-# notarized on a Mac (docs/RELEASE.md) and uploaded to the same release.
+# On a version tag, builds the macOS DMG (signed and notarized) and the Windows app and installer,
+# and attaches them to the GitHub release of that tag, created as a draft if it does not exist
+# yet. Publishing the release (by hand, after writing the notes) attaches SHA256SUMS
+# (checksums.yml). Setup and secrets: docs/RELEASE.md.
+#
+# Run by hand without a tag for a trial run: builds, signs and notarizes the branch it is run on
+# and keeps the files as the run's artifacts, without touching any release.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag to build (e.g. v0.2.0)
-        required: true
+        description: Existing tag to build and upload (e.g. v0.3.0). Empty for a trial run.
+        required: false
 
 permissions:
   contents: write
 
+env:
+  # Empty on a trial run.
+  TAG: ${{ github.event.inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+  GH_REPO: ${{ github.repository }}
+
 jobs:
-  windows:
-    runs-on: windows-latest
-    env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  draft:
+    name: Draft release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create the release if it does not exist
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --draft --title "LocalKVM ${TAG#v}" \
+              --notes "Draft: add notes before publishing."
+
+  macos:
+    name: macOS (sign, notarize)
+    needs: draft
+    runs-on: macos-latest
+    # The signing secrets live in this environment, which only tag runs and main may use.
+    environment: release
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.TAG || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Import the signing certificate and notary key
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          for v in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_NOTARY_KEY MACOS_NOTARY_KEY_ID MACOS_NOTARY_ISSUER; do
+            [ -n "$(printenv "$v")" ] || { echo "::error::secret $v is not set (docs/RELEASE.md)"; exit 1; }
+          done
+          # A throwaway keychain holding only the Developer ID identity, deleted in the last step.
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kc_pw=$(openssl rand -hex 24)
+          security create-keychain -p "$kc_pw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kc_pw" "$kc"
+          printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -f pkcs12 -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          # The intermediate certificate, in case the .p12 holds only the leaf.
+          curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$kc" || true
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pw" "$kc" > /dev/null
+          # shellcheck disable=SC2046 # one keychain path per word
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          # Sign by the identity's SHA-1, so the workflow needs no team name or ID.
+          id=$(security find-identity -v -p codesigning "$kc" | awk '/Developer ID Application/ { print $2; exit }')
+          [ -n "$id" ] || { echo "::error::no Developer ID Application identity in the .p12"; exit 1; }
+          printf '%s\n' "$MACOS_NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          {
+            echo "SIGN_IDENTITY=$id"
+            echo "NOTARY_KEY=$RUNNER_TEMP/notary.p8"
+            echo "NOTARY_KEY_ID=$MACOS_NOTARY_KEY_ID"
+            echo "NOTARY_ISSUER=$MACOS_NOTARY_ISSUER"
+            echo "SIGNING_KEYCHAIN=$kc"
+          } >> "$GITHUB_ENV"
+      - name: Build, sign and notarize
+        run: |
+          set -o pipefail
+          ./scripts/bundle-macos.sh | tee "$RUNNER_TEMP/bundle.log"
+          [ "$(tail -n 1 "$RUNNER_TEMP/bundle.log")" = 'notarized: ready to distribute' ]
+      - name: Check
+        run: |
+          spctl -a -vv dist/LocalKVM.app
+          xcrun stapler validate dist/LocalKVM-*.dmg
+          shasum -a 256 dist/LocalKVM-*.dmg
+      - name: Upload to the release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/LocalKVM-*.dmg --clobber
+      - name: Keep as an artifact (trial run)
+        if: env.TAG == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/LocalKVM-*.dmg
+          if-no-files-found: error
+      - name: Remove the keychain and key
+        if: always()
+        run: |
+          [ -n "$SIGNING_KEYCHAIN" ] && security delete-keychain "$SIGNING_KEYCHAIN" || true
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/cert.p12"
+
+  windows:
+    name: Windows
+    needs: draft
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo build --release --locked
@@ -34,15 +134,18 @@ jobs:
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: ./scripts/windows-package.ps1
       - name: Upload to the release
+        if: env.TAG != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view $env:TAG *> $null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $env:TAG --draft --title "LocalKVM $($env:TAG.TrimStart('v'))" --notes "Draft: add notes before publishing."
-            if ($LASTEXITCODE -ne 0) { exit 1 }
-          }
           $files = Get-ChildItem dist\LocalKVM-*-windows-x64*.exe | ForEach-Object FullName
           gh release upload $env:TAG @files --clobber
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Keep as an artifact (trial run)
+        if: env.TAG == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/LocalKVM-*-windows-x64*.exe
+          if-no-files-found: error

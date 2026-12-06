@@ -8,6 +8,9 @@
 #                   for local use only.
 #   NOTARY_PROFILE  notarytool keychain profile (xcrun notarytool store-credentials). With
 #                   SIGN_IDENTITY: the app and the DMG are notarized and stapled.
+#   NOTARY_KEY, NOTARY_KEY_ID, NOTARY_ISSUER
+#                   instead of NOTARY_PROFILE: an App Store Connect API key (.p8 path, key
+#                   ID, issuer ID), as the release workflow uses. Takes precedence when set.
 # Output: dist/LocalKVM.app and dist/LocalKVM-<version>.dmg
 set -e
 cd "$(dirname "$0")/.."
@@ -19,6 +22,14 @@ cd "$(dirname "$0")/.."
 BUNDLE_ID=${BUNDLE_ID:-kr.bainble.lkvm}
 SIGN_IDENTITY=${SIGN_IDENTITY:-}
 NOTARY_PROFILE=${NOTARY_PROFILE:-}
+NOTARY_KEY=${NOTARY_KEY:-}
+if [ -n "$NOTARY_KEY" ]; then
+    [ -n "${NOTARY_KEY_ID:-}" ] && [ -n "${NOTARY_ISSUER:-}" ] ||
+        { echo "NOTARY_KEY needs NOTARY_KEY_ID and NOTARY_ISSUER" >&2; exit 1; }
+    NOTARY_AUTH="API key $NOTARY_KEY_ID"
+else
+    NOTARY_AUTH=$NOTARY_PROFILE
+fi
 TARGETS="aarch64-apple-darwin x86_64-apple-darwin"
 APP=dist/LocalKVM.app
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
@@ -86,15 +97,24 @@ cat > "$APP/Contents/Resources/ko.lproj/InfoPlist.strings" <<'STRINGS'
 "NSLocalNetworkUsageDescription" = "다른 컴퓨터를 찾고 마우스·키보드를 공유하려면 로컬 네트워크 접근이 필요합니다.";
 STRINGS
 
+# Runs notarytool with the API key or the keychain profile.
+notary() {
+    if [ -n "$NOTARY_KEY" ]; then
+        xcrun notarytool "$@" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER"
+    else
+        xcrun notarytool "$@" --keychain-profile "$NOTARY_PROFILE"
+    fi
+}
+
 # Submits $1 for notarization and waits; on rejection prints Apple's log and stops.
 notarize() {
-    out=$(xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json) || true
+    out=$(notary submit "$1" --wait --output-format json) || true
     id=$(printf '%s' "$out" | plutil -extract id raw -o - - 2>/dev/null || true)
     status=$(printf '%s' "$out" | plutil -extract status raw -o - - 2>/dev/null || true)
     if [ "$status" != "Accepted" ]; then
         echo "notarization of $1 failed (status: ${status:-none})" >&2
         printf '%s\n' "$out" >&2
-        [ -n "$id" ] && xcrun notarytool log "$id" --keychain-profile "$NOTARY_PROFILE" >&2
+        [ -n "$id" ] && notary log "$id" >&2
         exit 1
     fi
 }
@@ -104,7 +124,7 @@ if [ -n "$SIGN_IDENTITY" ]; then
 else
     codesign --force --sign - "$APP"
 fi
-if [ -n "$SIGN_IDENTITY" ] && [ -n "$NOTARY_PROFILE" ]; then
+if [ -n "$SIGN_IDENTITY" ] && [ -n "$NOTARY_AUTH" ]; then
     ditto -c -k --keepParent "$APP" "$TMP/app.zip"
     notarize "$TMP/app.zip"
     xcrun stapler staple "$APP"
@@ -117,18 +137,18 @@ img="$TMP/LocalKVM.dmg"
 if [ -n "$SIGN_IDENTITY" ]; then
     codesign --force --timestamp --sign "$SIGN_IDENTITY" "$img"
 fi
-if [ -n "$SIGN_IDENTITY" ] && [ -n "$NOTARY_PROFILE" ]; then
+if [ -n "$SIGN_IDENTITY" ] && [ -n "$NOTARY_AUTH" ]; then
     notarize "$img"
     xcrun stapler staple "$img"
 fi
 mv "$img" "$DMG"
 
 echo "Built $APP and $DMG ($VERSION, $BUNDLE_ID)"
-if [ -n "$SIGN_IDENTITY" ] && [ -n "$NOTARY_PROFILE" ]; then
+if [ -n "$SIGN_IDENTITY" ] && [ -n "$NOTARY_AUTH" ]; then
     echo "notarized: ready to distribute"
 elif [ -n "$SIGN_IDENTITY" ]; then
-    echo "WARNING: signed, NOT notarized: not ready to distribute (set NOTARY_PROFILE)"
+    echo "WARNING: signed, NOT notarized: not ready to distribute (set NOTARY_PROFILE or NOTARY_KEY)"
 else
-    [ -n "$NOTARY_PROFILE" ] && echo "NOTARY_PROFILE ignored: notarization needs SIGN_IDENTITY"
+    [ -n "$NOTARY_AUTH" ] && echo "notarization credentials ignored: notarization needs SIGN_IDENTITY"
     echo "ad-hoc: local use only"
 fi
