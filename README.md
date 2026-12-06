@@ -148,7 +148,7 @@ rustup target add x86_64-pc-windows-gnu
 
 ## Making release builds
 
-How to make the signed, notarized macOS DMG and the Windows exe is described in [docs/RELEASE.md](docs/RELEASE.md) (in Korean). Running `./scripts/bundle-macos.sh` with no environment variables makes an ad-hoc build that only works on your own Mac.
+How to make the signed, notarized macOS DMG and the Windows exe is described in [docs/RELEASE.md](docs/RELEASE.md). Running `./scripts/bundle-macos.sh` with no environment variables makes an ad-hoc build that only works on your own Mac.
 
 ## Firewall and permissions
 
