@@ -6,6 +6,25 @@
 //! * `run_hook(handler)`: install global hooks and block running the OS event loop
 //! * `Injector`: `new()`, `move_to(x, y, dx, dy)`, `button`, `key`, `scroll`
 //!   (injected events must be distinguishable from local input in the hook)
+//! * `permission_status() -> PermissionStatus`, `request_permission(Perm)`,
+//!   `open_permission_settings(Perm)`: the OS permissions input sharing needs (for the GUI)
+
+use serde::{Deserialize, Serialize};
+
+/// Which input permissions this process has (always both on Windows).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PermissionStatus {
+    pub accessibility: bool,
+    pub input_monitoring: bool,
+}
+
+/// A permission the GUI can ask for or open the settings page of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // for the GUI (next tasks)
+pub enum Perm {
+    Accessibility,
+    InputMonitoring,
+}
 
 #[cfg(windows)]
 mod windows;

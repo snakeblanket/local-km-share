@@ -221,6 +221,10 @@ impl EngineLink for PeerLink {
     fn set_sharing(&self, on: bool) {
         self.0.set_sharing(on)
     }
+
+    fn set_clipboard(&self, on: bool) {
+        self.0.clip.set_enabled(on)
+    }
 }
 
 impl Peer {

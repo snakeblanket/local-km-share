@@ -60,6 +60,17 @@ pub fn check_permissions() -> bool {
     true
 }
 
+/// Windows needs no permission prompt for hooks or injection.
+pub fn permission_status() -> super::PermissionStatus {
+    super::PermissionStatus { accessibility: true, input_monitoring: true }
+}
+
+#[allow(dead_code)] // for the GUI (next tasks)
+pub fn request_permission(_p: super::Perm) {}
+
+#[allow(dead_code)] // for the GUI (next tasks)
+pub fn open_permission_settings(_p: super::Perm) {}
+
 /// Process-wide setup, called once at startup by both roles.
 pub fn init() {
     unsafe {

@@ -8,6 +8,8 @@ use crate::keymap::{mac_to_vk, vk_to_mac};
 use anyhow::{bail, Result};
 use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
+use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+use core_foundation::string::CFStringRef;
 use core_foundation::string::CFString;
 use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
 use core_graphics::geometry::{CGPoint, CGRect};
@@ -22,6 +24,8 @@ type CFRef = *mut c_void;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -33,6 +37,8 @@ extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
@@ -115,6 +121,38 @@ const HID_TAP: u32 = 0; // kCGHIDEventTap (posting)
 const SCROLL_UNIT_PIXEL: u32 = 0;
 /// Wire scroll units are 1/120 notch; one notch ~ 40 pixels.
 const SCROLL_DIVISOR: i32 = 3;
+
+pub fn permission_status() -> super::PermissionStatus {
+    unsafe { super::PermissionStatus { accessibility: AXIsProcessTrusted(), input_monitoring: CGPreflightListenEventAccess() } }
+}
+
+/// Shows the system prompt for `p` (macOS shows each prompt at most once per app).
+#[allow(dead_code)] // for the GUI (next tasks)
+pub fn request_permission(p: super::Perm) {
+    match p {
+        super::Perm::Accessibility => {
+            let key = unsafe { CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt) };
+            let options = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
+            unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
+        }
+        super::Perm::InputMonitoring => {
+            unsafe { CGRequestListenEventAccess() };
+        }
+    }
+}
+
+/// Opens System Settings at the privacy pane for `p`.
+#[allow(dead_code)] // for the GUI (next tasks)
+pub fn open_permission_settings(p: super::Perm) {
+    let pane = match p {
+        super::Perm::Accessibility => "Privacy_Accessibility",
+        super::Perm::InputMonitoring => "Privacy_ListenEvent",
+    };
+    let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
+    if let Err(e) = std::process::Command::new("open").arg(&url).spawn() {
+        log::warn!("cannot open System Settings: {e}");
+    }
+}
 
 pub fn check_permissions() -> bool {
     let ok = unsafe { AXIsProcessTrusted() };

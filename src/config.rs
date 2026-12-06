@@ -6,6 +6,7 @@ use clap::Parser;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The engine is only started by the GUI (or by hand for debugging) as
 /// `local-kvm --supervised --config <path>`.
@@ -48,6 +49,8 @@ pub struct Settings {
     /// Pixels the cursor is placed inside the edge after a switch, to avoid ping-pong.
     pub edge_inset: i32,
     pub keymap: ModMap,
+    /// GUI language.
+    pub language: Language,
     /// Absent, or a v5 config's `peer = "ip:port"` string, means unpaired; a malformed `[peer]` table is an error.
     #[serde(deserialize_with = "lenient_peer", skip_serializing_if = "Option::is_none")]
     pub peer: Option<PeerRecord>,
@@ -62,8 +65,58 @@ impl Default for Settings {
             invert_scroll_y: false,
             edge_inset: 16,
             keymap: ModMap::default(),
+            language: Language::System,
             peer: None,
         }
+    }
+}
+
+/// GUI language; `System` follows the OS.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    System,
+    Ko,
+    En,
+}
+
+/// Everything the GUI edits (`Command::UpdatePrefs`): all settings except the peer record,
+/// which is the engine's.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Prefs {
+    pub device_name: String,
+    pub clipboard: bool,
+    pub invert_scroll_x: bool,
+    pub invert_scroll_y: bool,
+    pub edge_inset: i32,
+    pub keymap: ModMap,
+    pub language: Language,
+}
+
+impl Prefs {
+    #[allow(dead_code)] // for the GUI (next tasks)
+    pub fn of(s: &Settings) -> Prefs {
+        Prefs {
+            device_name: s.device_name.clone(),
+            clipboard: s.clipboard,
+            invert_scroll_x: s.invert_scroll_x,
+            invert_scroll_y: s.invert_scroll_y,
+            edge_inset: s.edge_inset,
+            keymap: s.keymap.clone(),
+            language: s.language,
+        }
+    }
+
+    /// Copies these preferences into `s`, leaving `s.peer` alone; `edge_inset` is clamped to 2..=200.
+    pub fn apply(&self, s: &mut Settings) {
+        s.device_name = self.device_name.clone();
+        s.clipboard = self.clipboard;
+        s.invert_scroll_x = self.invert_scroll_x;
+        s.invert_scroll_y = self.invert_scroll_y;
+        s.edge_inset = self.edge_inset.clamp(2, 200);
+        s.keymap = self.keymap.clone();
+        s.language = self.language;
     }
 }
 
@@ -89,13 +142,16 @@ impl Settings {
     }
 }
 
-/// Writes `path.tmp` in the same directory, fsyncs it, then renames it over `path`, so a
-/// crash leaves either the old or the new file, never a truncated one. With `private` the
+/// Writes a temp file (`path.{pid}.{n}.tmp`, unique per call so concurrent writers never
+/// share one) in the same directory, fsyncs it, then renames it over `path`, so a crash
+/// leaves either the old or the new file, never a truncated one. With `private` the
 /// file is created 0600 on unix; otherwise an existing file's permissions carry over.
 pub(crate) fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write;
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}.{n}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
     let result = (|| {
         let mut opts = std::fs::OpenOptions::new();
@@ -268,6 +324,61 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         Settings::default().save(&path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn prefs_apply_keeps_peer() {
+        let peer = PeerRecord {
+            id: "0123456789abcdef".into(),
+            name: "Laptop".into(),
+            os: Os::MacOS,
+            public_key: [7; 32],
+            edge: Edge::Left,
+            last_addr: None,
+            layout_dirty: false,
+        };
+        let mut s = Settings { peer: Some(peer.clone()), ..Settings::default() };
+        let p = Prefs { device_name: "새 이름".into(), clipboard: false, edge_inset: 999, language: Language::En, ..Prefs::of(&s) };
+        p.apply(&mut s);
+        assert_eq!(s.peer, Some(peer));
+        assert_eq!(s.device_name, "새 이름");
+        assert!(!s.clipboard);
+        assert_eq!(s.edge_inset, 200);
+        assert_eq!(s.language, Language::En);
+        Prefs { edge_inset: 0, ..Prefs::of(&s) }.apply(&mut s);
+        assert_eq!(s.edge_inset, 2);
+    }
+
+    #[test]
+    fn language_serializes_lowercase() {
+        let path = temp_path("language");
+        Settings { language: Language::Ko, ..Settings::default() }.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("language = \"ko\""), "{text}");
+        assert_eq!(Settings::load(&path).unwrap().language, Language::Ko);
+        std::fs::write(&path, "device_name = \"x\"\n").unwrap();
+        assert_eq!(Settings::load(&path).unwrap().language, Language::System);
+    }
+
+    /// Concurrent writers of the same file used to share one `.tmp` name and race.
+    #[test]
+    fn atomic_tmp_names_unique() {
+        let path = temp_path("tmpnames");
+        let threads: Vec<_> = (0..2)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        let s = Settings { device_name: format!("t{t}-{i}"), ..Settings::default() };
+                        s.save(&path).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        Settings::load(&path).unwrap();
     }
 
     #[test]

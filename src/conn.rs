@@ -22,7 +22,7 @@
 //! thread per session (`net::writer_loop_with`). The engine (`EngineLink`) gets the session's
 //! senders and keys and owns input, injection and UDP.
 
-use crate::config::{PeerRecord, Settings};
+use crate::config::{PeerRecord, Prefs, Settings};
 use crate::discovery::{clamp_name, Discovery, Seen};
 use crate::identity::Identity;
 use crate::input::Edge;
@@ -89,6 +89,8 @@ pub trait EngineLink: Send + Sync {
     fn set_edge(&self, _edge: Edge) {}
     /// `SetSharing`: paused means the hook passes everything through and edges do not cross.
     fn set_sharing(&self, _on: bool) {}
+    /// The clipboard-sharing preference changed (`UpdatePrefs`).
+    fn set_clipboard(&self, _on: bool) {}
 }
 
 /// Environment of a connection manager; production uses the config file, mDNS and 0.0.0.0.
@@ -217,6 +219,8 @@ struct Core {
     /// Latest mDNS address per device id (untrusted hint).
     seen: Mutex<HashMap<String, SocketAddr>>,
     save_lock: Mutex<()>,
+    /// LAN advertisement, kept so a new device name can be announced.
+    discovery: Mutex<Option<Discovery>>,
 }
 
 /// Counts a connection in setup for as long as it lives (or until the session is live).
@@ -269,8 +273,10 @@ pub fn run(
         next_gen: AtomicU64::new(1),
         seen: Mutex::new(HashMap::new()),
         save_lock: Mutex::new(()),
+        discovery: Mutex::new(None),
     });
     info!("listening on port {port} (TCP+UDP) as {}", core.id.device_id);
+    core.ready();
 
     let c = core.clone();
     thread::Builder::new().name("conn-accept".into()).spawn(move || {
@@ -301,15 +307,14 @@ pub fn run(
     if core.env.discovery {
         match Discovery::start(&core.id, &name, port) {
             Ok(d) => {
-                let tx = input.clone();
+                let (tx, rx) = (input.clone(), d.events());
+                *core.discovery.lock().unwrap() = Some(d);
                 thread::Builder::new().name("conn-discovery".into()).spawn(move || {
-                    let rx = d.events();
                     while let Ok(s) = rx.recv() {
                         if tx.send(Input::Seen(s)).is_err() {
                             return;
                         }
                     }
-                    drop(d);
                 })?;
             }
             Err(e) => warn!("LAN discovery unavailable ({e:#}); the other computer's address can be entered by hand"),
@@ -356,6 +361,19 @@ impl Core {
         } else {
             State::Searching
         }
+    }
+
+    /// The first event: this device and the stored peer.
+    fn ready(&self) {
+        let ev = {
+            let s = self.settings.lock().unwrap();
+            Event::Ready {
+                device_id: self.id.device_id.clone(),
+                device_name: s.device_name.clone(),
+                peer: s.peer.as_ref().map(|p| PeerSummary { id: p.id.clone(), name: p.name.clone(), os: p.os, edge: p.edge }),
+            }
+        };
+        self.emit(ev);
     }
 
     /// Emits the current state. Never call with `live` locked.
@@ -453,18 +471,31 @@ impl Core {
                 self.engine.set_sharing(on);
                 self.status();
             }
-            Command::ReloadSettings => {
-                let Some(path) = &self.env.config_path else { return };
-                match Settings::load(path) {
-                    Ok(mut fresh) => {
-                        // The peer record is the engine's; the GUI edits everything else.
-                        let mut s = self.settings.lock().unwrap();
-                        fresh.peer = s.peer.clone();
-                        *s = fresh;
-                    }
-                    Err(e) => warn!("reloading settings failed: {e:#}"),
+            Command::CancelPair => {
+                // The dialer's code channel closes: it reports "cancelled" and hangs up.
+                *self.codes.lock().unwrap() = None;
+            }
+            Command::UpdatePrefs { prefs } => self.update_prefs(prefs),
+        }
+    }
+
+    fn update_prefs(&self, prefs: Prefs) {
+        let (name, clipboard) = {
+            let mut s = self.settings.lock().unwrap();
+            let (old_name, old_clip) = (s.device_name.clone(), s.clipboard);
+            prefs.apply(&mut s);
+            ((s.device_name != old_name).then(|| s.device_name.clone()), (s.clipboard != old_clip).then_some(s.clipboard))
+        };
+        self.save();
+        if let Some(name) = name {
+            if let Some(d) = self.discovery.lock().unwrap().as_ref() {
+                if let Err(e) = d.rename(&self.id, &name, self.port) {
+                    warn!("cannot announce the new device name: {e:#}");
                 }
             }
+        }
+        if let Some(on) = clipboard {
+            self.engine.set_clipboard(on);
         }
     }
 
@@ -780,7 +811,7 @@ impl Core {
         }
         *self.responder_stream.lock().unwrap() = s.try_clone().ok();
         // Pairing mode may have been turned off between the check and registering the stream.
-        let r = if self.pairing_mode.load(Ordering::SeqCst) { self.respond_attempts(&mut s) } else { Ok(None) };
+        let r = if self.pairing_mode.load(Ordering::SeqCst) { self.respond_attempts(&mut s, &h.name) } else { Ok(None) };
         *self.responder_stream.lock().unwrap() = None;
         self.responding.store(false, Ordering::SeqCst);
         let cancelled = !self.pairing_mode.load(Ordering::SeqCst);
@@ -805,10 +836,11 @@ impl Core {
         }
     }
 
-    fn respond_attempts(&self, s: &mut TcpStream) -> Result<Option<Introduce>> {
+    /// `peer_name`: the requester's `Hello` name (already clamped), shown with the code.
+    fn respond_attempts(&self, s: &mut TcpStream, peer_name: &str) -> Result<Option<Introduce>> {
         write_msg(s, &Msg::Accepted)?;
         let code = pairing::new_code();
-        self.emit(Event::PairCode { code: code.clone() });
+        self.emit(Event::PairCode { code: code.clone(), peer_name: peer_name.to_string() });
         let me = self.me_intro();
         for attempt in 1..=MAX_PAIR_ATTEMPTS {
             // The person on the other side is typing the code: wait without the 10 s limit
@@ -1050,6 +1082,7 @@ mod tests {
         connected: AtomicUsize,
         disconnected: AtomicUsize,
         edges: Mutex<Vec<Edge>>,
+        clipboard: Mutex<Vec<bool>>,
     }
 
     impl EngineLink for Fake {
@@ -1063,6 +1096,9 @@ mod tests {
         fn set_edge(&self, edge: Edge) {
             self.edges.lock().unwrap().push(edge);
         }
+        fn set_clipboard(&self, on: bool) {
+            self.clipboard.lock().unwrap().push(on);
+        }
     }
 
     struct Node {
@@ -1073,6 +1109,8 @@ mod tests {
         events: Receiver<Event>,
         engine: Arc<Fake>,
         path: PathBuf,
+        /// The node's first event.
+        ready: Event,
     }
 
     impl Node {
@@ -1122,22 +1160,29 @@ mod tests {
     }
 
     fn start_with(id: Identity, peer: Option<PeerRecord>, name: String) -> Node {
-        let port = free_port();
         let dir = std::env::temp_dir().join(format!("lkvm-conn-{}-{}", id.device_id, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("config.toml");
-        let settings = Arc::new(Mutex::new(Settings { device_name: name, peer, ..Settings::default() }));
-        settings.lock().unwrap().save(&path).unwrap();
+        Settings { device_name: name, peer, ..Settings::default() }.save(&path).unwrap();
+        launch(id, path)
+    }
+
+    /// Runs a node on the settings already saved at `path` (a restart when another node used it).
+    fn launch(id: Identity, path: PathBuf) -> Node {
+        let port = free_port();
+        let settings = Arc::new(Mutex::new(Settings::load(&path).unwrap()));
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let engine = Arc::new(Fake::default());
         let env = Env { config_path: Some(path.clone()), discovery: false, bind_ip: Ipv4Addr::LOCALHOST.into() };
         let (e, i, s) = (engine.clone() as Arc<dyn EngineLink>, id.clone(), settings.clone());
         thread::spawn(move || run(e, i, s, cmd_rx, port, ev_tx, env).unwrap());
-        // The first status comes after the ports are bound.
-        let first = ev_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(first, Event::Status { .. }), "{first:?}");
-        Node { id, port, settings, cmds: cmd_tx, events: ev_rx, engine, path }
+        // Ready comes first, after the ports are bound; then the first status.
+        let ready = ev_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(ready, Event::Ready { .. }), "{ready:?}");
+        let second = ev_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(second, Event::Status { .. }), "{second:?}");
+        Node { id, port, settings, cmds: cmd_tx, events: ev_rx, engine, path, ready }
     }
 
     fn record(of: &Identity, addr: Option<SocketAddr>, edge: Edge) -> PeerRecord {
@@ -1160,7 +1205,7 @@ mod tests {
 
     fn pair_code(n: &Node) -> String {
         match n.wait(10, |e| matches!(e, Event::PairCode { .. })) {
-            Some(Event::PairCode { code }) => code,
+            Some(Event::PairCode { code, .. }) => code,
             other => panic!("no PairCode: {other:?}"),
         }
     }
@@ -1187,6 +1232,95 @@ mod tests {
         }
         // The edges mirror each other.
         assert_eq!(a.peer().unwrap().edge, b.peer().unwrap().edge.opposite());
+    }
+
+    /// Pairs two fresh nodes; returns (requester, responder) once both are connected.
+    fn pair_fresh() -> (Node, Node) {
+        let (a, b) = (start(ident(), None), start(ident(), None));
+        b.cmd(Command::PairingMode { on: true });
+        a.cmd(Command::Pair { id: None, addr: Some(b.addr().to_string()) });
+        assert!(a.wait(10, |e| matches!(e, Event::PairNeedsCode { .. })).is_some());
+        a.cmd(Command::EnterCode { code: pair_code(&b) });
+        assert!(a.wait(10, connected).is_some(), "a never connected");
+        assert!(b.wait(10, connected).is_some(), "b never connected");
+        (a, b)
+    }
+
+    #[test]
+    fn ready_is_first_event() {
+        let id = ident();
+        let a = start_with(id.clone(), None, "Desk".into());
+        assert_eq!(a.ready, Event::Ready { device_id: id.device_id, device_name: "Desk".into(), peer: None });
+    }
+
+    #[test]
+    fn ready_carries_stored_peer() {
+        let (a, b) = pair_fresh();
+        let a2 = launch(a.id.clone(), a.path.clone());
+        match &a2.ready {
+            Event::Ready { device_id, peer: Some(p), .. } => {
+                assert_eq!(device_id, &a.id.device_id);
+                assert_eq!(p.id, b.id.device_id);
+                assert_eq!(p.edge, a.peer().unwrap().edge);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn renamed_prefs(n: &Node) -> Prefs {
+        let mut prefs = Prefs::of(&n.settings.lock().unwrap());
+        prefs.device_name = "Renamed".into();
+        prefs.clipboard = false;
+        prefs
+    }
+
+    #[test]
+    fn update_prefs_persists_and_keeps_peer() {
+        let (a, b) = pair_fresh();
+        a.cmd(Command::UpdatePrefs { prefs: renamed_prefs(&a) });
+        thread::sleep(Duration::from_millis(300));
+        let saved = Settings::load(&a.path).unwrap();
+        assert_eq!(saved.device_name, "Renamed");
+        assert!(!saved.clipboard);
+        assert_eq!(saved.peer.map(|p| p.id), Some(b.id.device_id.clone()));
+        assert_eq!(a.engine.clipboard.lock().unwrap().as_slice(), &[false]);
+    }
+
+    #[test]
+    fn update_prefs_without_peer() {
+        let a = start(ident(), None);
+        let mut prefs = renamed_prefs(&a);
+        prefs.invert_scroll_y = true;
+        a.cmd(Command::UpdatePrefs { prefs: prefs.clone() });
+        thread::sleep(Duration::from_millis(300));
+        let saved = Settings::load(&a.path).unwrap();
+        assert_eq!(Prefs::of(&saved), prefs);
+        assert_eq!(saved.peer, None);
+    }
+
+    #[test]
+    fn cancel_pair_reports_cancelled() {
+        let (a, b) = (start(ident(), None), start(ident(), None));
+        b.cmd(Command::PairingMode { on: true });
+        a.cmd(Command::Pair { id: None, addr: Some(b.addr().to_string()) });
+        assert!(a.wait(10, |e| matches!(e, Event::PairNeedsCode { .. })).is_some());
+        a.cmd(Command::CancelPair);
+        let r = a.wait(5, |e| matches!(e, Event::PairResult { .. }));
+        assert_eq!(r, Some(Event::PairResult { ok: false, error: Some("cancelled".into()) }));
+        // With nothing in progress it does nothing.
+        a.cmd(Command::CancelPair);
+        assert_eq!(a.collect(1), vec![]);
+    }
+
+    #[test]
+    fn pair_code_names_requester() {
+        let (a, b) = (start_with(ident(), None, "Requester".into()), start(ident(), None));
+        b.cmd(Command::PairingMode { on: true });
+        a.cmd(Command::Pair { id: None, addr: Some(b.addr().to_string()) });
+        match b.wait(10, |e| matches!(e, Event::PairCode { .. })) {
+            Some(Event::PairCode { peer_name, .. }) => assert_eq!(peer_name, "Requester"),
+            other => panic!("no PairCode: {other:?}"),
+        }
     }
 
     #[test]

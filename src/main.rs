@@ -26,6 +26,12 @@ const PORT: u16 = 24800;
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // `--check-permissions` alone: report the OS input permissions as JSON (for the GUI).
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--check-permissions" {
+        println!("{}", serde_json::to_string(&platform::permission_status())?);
+        return Ok(());
+    }
     // No arguments: open the settings window (the GUI launches this same binary as the engine).
     if std::env::args_os().len() == 1 {
         return gui::run();

@@ -9,7 +9,9 @@
 
 use crate::protocol::{Msg, Os, MAX_CLIPBOARD};
 use log::{debug, info, warn};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 
 enum Cmd {
@@ -21,38 +23,59 @@ enum Cmd {
     Reset,
 }
 
-/// Handle to the clipboard worker. Disabled instances ignore every call.
+/// Handle to the clipboard worker. While disabled every call is ignored.
 #[derive(Clone)]
 pub struct ClipSync {
     tx: Option<Sender<Cmd>>,
+    enabled: Arc<AtomicBool>,
 }
 
 impl ClipSync {
+    /// Always starts the worker, so sharing can be turned on later with `set_enabled`.
     pub fn new(enabled: bool) -> ClipSync {
-        if !enabled {
-            return ClipSync { tx: None };
-        }
+        let enabled = Arc::new(AtomicBool::new(enabled));
         let (tx, rx) = mpsc::channel();
         match thread::Builder::new().name("clipboard".into()).spawn(move || worker(rx)) {
-            Ok(_) => ClipSync { tx: Some(tx) },
+            Ok(_) => ClipSync { tx: Some(tx), enabled },
             Err(e) => {
                 warn!("clipboard sharing disabled: {e}");
-                ClipSync { tx: None }
+                ClipSync { tx: None, enabled }
             }
         }
     }
 
+    pub fn set_enabled(&self, on: bool) {
+        // Turning it back on: what the peer has may have changed meanwhile.
+        if on && !self.enabled.swap(true, Ordering::SeqCst) {
+            self.send(Cmd::Reset);
+        }
+        self.enabled.store(on, Ordering::SeqCst);
+    }
+
     /// Control is leaving this machine: send our clipboard to the peer behind `link`.
     pub fn push(&self, link: &Sender<Msg>) {
+        if !self.enabled() {
+            return;
+        }
         self.send(Cmd::Push(link.clone()));
     }
 
     pub fn apply(&self, text: String) {
+        if !self.enabled() {
+            return;
+        }
         self.send(Cmd::Apply(text));
     }
 
     pub fn reset(&self) {
+        if !self.enabled() {
+            return;
+        }
         self.send(Cmd::Reset);
+    }
+
+    fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
     }
 
     fn send(&self, cmd: Cmd) {

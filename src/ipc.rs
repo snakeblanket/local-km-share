@@ -3,6 +3,7 @@
 //! Events go engine -> GUI on stdout, commands go GUI -> engine on stdin, one JSON object
 //! per line. Logs stay on stderr.
 
+use crate::config::Prefs;
 use crate::input::Edge;
 use crate::protocol::Os;
 use serde::{Deserialize, Serialize};
@@ -33,13 +34,16 @@ pub struct PeerSummary {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum Event {
+    /// Always the engine's first event: who this device is and the stored peer, if any.
+    Ready { device_id: String, device_name: String, peer: Option<PeerSummary> },
     Status { state: State },
     Found { id: String, name: String, os: Os, addr: String },
     Lost { id: String },
-    PairCode { code: String },
+    /// Pairing mode: show `code`; `peer_name` is the requesting device's (unverified) name.
+    PairCode { code: String, peer_name: String },
     PairNeedsCode { peer_name: String },
     /// `error` when `ok` is false: "wrong_code" (try again), "too_many_attempts" (the third
-    /// wrong code: this request is over), "failed" (aborted after the key exchange, or a
+    /// wrong code of one request: that request is over), "failed" (aborted after the key exchange, or a
     /// protocol/IO error), "rejected" (the other side is not in pairing mode), "unreachable",
     /// "timeout" (no code entered in time), "cancelled", "version" (incompatible version).
     PairResult { ok: bool, error: Option<String> },
@@ -56,7 +60,7 @@ pub enum Event {
 }
 
 /// GUI -> engine.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type")]
 pub enum Command {
     PairingMode { on: bool },
@@ -65,7 +69,11 @@ pub enum Command {
     SetEdge { edge: Edge },
     Unpair,
     SetSharing { on: bool },
-    ReloadSettings,
+    /// Ends this side's outbound pairing in progress (it reports `PairResult` "cancelled");
+    /// nothing happens when none is in progress.
+    CancelPair,
+    /// Replaces every setting except the peer record, saves them and applies them live.
+    UpdatePrefs { prefs: Prefs },
 }
 
 /// Writes one event line to stdout.
@@ -136,6 +144,19 @@ pub fn commands() -> Receiver<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Prefs, Settings};
+
+    #[test]
+    fn new_messages_roundtrip() {
+        let ready = Event::Ready { device_id: "0123456789abcdef".into(), device_name: "맥".into(), peer: None };
+        assert_eq!(serde_json::from_str::<Event>(&serde_json::to_string(&ready).unwrap()).unwrap(), ready);
+        let s = serde_json::to_string(&Event::PairCode { code: "012345".into(), peer_name: "PC".into() }).unwrap();
+        assert_eq!(s, r#"{"type":"PairCode","code":"012345","peer_name":"PC"}"#);
+        for c in [Command::CancelPair, Command::UpdatePrefs { prefs: Prefs::of(&Settings::default()) }] {
+            assert_eq!(serde_json::from_str::<Command>(&serde_json::to_string(&c).unwrap()).unwrap(), c);
+        }
+        assert!(serde_json::from_str::<Command>(r#"{"type":"ReloadSettings"}"#).is_err());
+    }
 
     #[test]
     fn event_json_shape() {
@@ -158,7 +179,6 @@ mod tests {
             Command::SetEdge { edge: Edge::Top },
             Command::Unpair,
             Command::SetSharing { on: false },
-            Command::ReloadSettings,
         ];
         for c in all {
             let s = serde_json::to_string(&c).unwrap();

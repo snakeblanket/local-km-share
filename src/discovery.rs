@@ -90,7 +90,7 @@ impl Discovery {
         }
     }
 
-    fn start_on(daemon: &ServiceDaemon, me: &Identity, name: &str, port: u16) -> Result<(String, Receiver<Seen>)> {
+    fn service(me: &Identity, name: &str, port: u16) -> Result<ServiceInfo> {
         let props = [
             ("v", TXT_VERSION),
             ("id", me.device_id.as_str()),
@@ -98,9 +98,13 @@ impl Discovery {
             ("os", os_to_txt(Os::current())),
         ];
         let host = format!("lkvm-{}.local.", me.device_id);
-        let info = ServiceInfo::new(SERVICE_TYPE, &me.device_id, &host, "", port, &props[..])
+        Ok(ServiceInfo::new(SERVICE_TYPE, &me.device_id, &host, "", port, &props[..])
             .context("building mDNS service")?
-            .enable_addr_auto();
+            .enable_addr_auto())
+    }
+
+    fn start_on(daemon: &ServiceDaemon, me: &Identity, name: &str, port: u16) -> Result<(String, Receiver<Seen>)> {
+        let info = Self::service(me, name, port)?;
         let fullname = info.get_fullname().to_string();
         daemon.register(info).context("registering mDNS service")?;
         let browse = daemon.browse(SERVICE_TYPE).context("browsing mDNS")?;
@@ -129,6 +133,13 @@ impl Discovery {
 
     pub fn events(&self) -> Receiver<Seen> {
         self.events.clone()
+    }
+
+    /// Re-announces this device (the same fullname) with a new `name` TXT value.
+    pub fn rename(&self, me: &Identity, name: &str, port: u16) -> Result<()> {
+        let info = Self::service(me, name, port)?;
+        debug_assert_eq!(info.get_fullname(), self.fullname);
+        self.daemon.register(info).context("re-registering mDNS service")
     }
 }
 
