@@ -1,6 +1,13 @@
 //! Settings window + tray icon. The engine runs as a child process (this same binary,
 //! launched with `--config <file> --supervised`), so Start/Stop is a clean process lifecycle.
 
+#[allow(dead_code)] // used by the new shell (Task 5)
+mod engine;
+#[allow(dead_code)]
+mod i18n;
+#[allow(dead_code)]
+mod model;
+
 use crate::config::{self, Settings};
 use crate::ipc;
 use crate::keymap::{LangKey, MacMod, ModMap};
