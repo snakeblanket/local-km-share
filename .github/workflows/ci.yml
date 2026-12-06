@@ -1,11 +1,11 @@
 name: CI
 
+# Every job always runs, because its check is required for merging into main and a check that never
+# reports blocks the merge. When only docs changed, the build and test steps are skipped instead.
 on:
   push:
     branches: [main]
-    paths-ignore: ['**.md', 'docs/**', 'LICENSE', '.github/dependabot.yml']
   pull_request:
-    paths-ignore: ['**.md', 'docs/**', 'LICENSE', '.github/dependabot.yml']
   workflow_dispatch:
 
 # A newer push to the same branch or PR cancels the run still in progress.
@@ -20,6 +20,30 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    name: Changed files
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Docs only: Markdown files, docs/, LICENSE, dependabot.yml. Anything else, or a base
+          # that cannot be compared (manual run, new branch), counts as a code change.
+          code=true
+          if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git diff --name-only "$BASE" "$GITHUB_SHA" | tee "$RUNNER_TEMP/changed"
+            if ! grep -qvE '(\.md$|^docs/|^LICENSE$|^\.github/dependabot\.yml$)' "$RUNNER_TEMP/changed"; then
+              code=false
+            fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   fmt:
     name: Format
     runs-on: ubuntu-latest
@@ -41,6 +65,7 @@ jobs:
 
   test:
     name: Test (${{ matrix.os }})
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
@@ -49,19 +74,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.changes.outputs.code == 'true'
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.code == 'true'
       - name: Clippy
+        if: needs.changes.outputs.code == 'true'
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
+        if: needs.changes.outputs.code == 'true'
         run: cargo test --locked
       - name: Release build
+        if: needs.changes.outputs.code == 'true'
         run: cargo build --release --locked
 
   windows-installer:
     name: Windows installer
-    needs: test
+    needs: [changes, test]
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
