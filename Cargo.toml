@@ -18,7 +18,7 @@ hex = "0.4.3"
 hkdf = "0.12"
 log = "0.4"
 postcard = { version = "1", features = ["use-std"] }
-rand = "0.8"
+rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 snow = { version = "0.10.3", features = ["risky-raw-split"] }
