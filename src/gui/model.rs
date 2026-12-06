@@ -209,6 +209,9 @@ impl Model {
             Event::Ready { device_id, device_name, peer } => {
                 self.me = Some((device_id, device_name));
                 self.peer = peer;
+                // A (re)started engine: its trust-broken flag is not persisted, and it
+                // reports NeedsRepair again if it still applies.
+                self.repair = false;
             }
             Event::Status { state } => {
                 if state == State::Connecting {
@@ -516,7 +519,7 @@ impl Model {
         None
     }
 
-    /// `TrustBroken` or `Status{NeedsRepair}` seen; cleared by `Paired` and `Unpaired`.
+    /// `TrustBroken` or `Status{NeedsRepair}` seen; cleared by `Paired`, `Unpaired` and `Ready`.
     pub fn needs_repair(&self) -> bool {
         self.repair
     }
@@ -1093,6 +1096,23 @@ mod tests {
         assert_eq!(m.prefs, p);
         assert_eq!(m.act(Action::EngineExited { permissions_ok: false }, t0), vec![]);
         assert_eq!(m.screen, Screen::Onboarding(Step::Permissions));
+    }
+
+    /// M-2: a restarted engine reports its own state; an old repair flag does not survive it.
+    #[test]
+    fn repair_flag_reset_by_ready() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(B, "맥북")), t0);
+        m.apply(E::TrustBroken { peer_id: B.into() }, t0);
+        assert!(m.needs_repair());
+        m.act(Action::EngineExited { permissions_ok: true }, t0);
+        m.act(Action::EngineStarted, t0);
+        m.apply(E::Ready { device_id: A.into(), device_name: "맥북".into(), peer: Some(peer(B, "맥북")) }, t0);
+        m.apply(E::Status { state: State::Connected }, t0);
+        assert!(!m.needs_repair());
+        // Still broken after the restart: the engine says so again.
+        m.apply(E::Status { state: State::NeedsRepair }, t0);
+        assert!(m.needs_repair());
     }
 
     #[test]

@@ -185,6 +185,9 @@ impl App {
             quitting: false,
         };
         app.start_engine();
+        if app.tray.is_none() && app.model.screen == Screen::Hidden {
+            app.show_window(); // no tray icon to open it from
+        }
         app
     }
 
@@ -386,6 +389,7 @@ impl App {
             let [w, h] = window_size(screen);
             self.ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         self.shown = Some(screen);
@@ -456,12 +460,20 @@ impl eframe::App for App {
             self.start_probe();
         }
 
-        // Red X: hide to the tray; quitting happens only from the tray menu.
+        // Red X: hide to the tray; quitting happens only from the tray menu. Without a
+        // tray icon there is nothing to quit (or reopen) from, so closing quits.
         if ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if let Some(a) = self.settings.commit_pending(&self.model) {
                 self.act(a); // a device name still being typed
             }
+            if self.tray.is_none() {
+                self.quitting = true;
+                if let Some(e) = self.engine.take() {
+                    e.stop();
+                }
+                return;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.act(Action::CloseWindow);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.shown = Some(Screen::Hidden);

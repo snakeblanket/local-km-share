@@ -33,6 +33,8 @@ pub struct SettingsUi {
     firewall: Option<Result<(), String>>,
     /// [Restart engine] was clicked; taken by the shell.
     restart: bool,
+    /// The edge margin while it is being dragged or typed; sent when that ends.
+    inset: Option<i32>,
 }
 
 impl SettingsUi {
@@ -53,9 +55,29 @@ impl SettingsUi {
         rename_prefs(p, &self.name)
     }
 
-    /// For the shell before the window hides: commits a name still being typed.
+    /// For the shell before the window hides: commits a name still being typed and an
+    /// edge margin still being dragged.
     pub fn commit_pending(&mut self, m: &Model) -> Option<Action> {
-        self.end_edit(&m.prefs, false).map(Action::SetPrefs)
+        let p = self.end_edit(&m.prefs, false).unwrap_or_else(|| m.prefs.clone());
+        let p = self.inset_edit(&p, self.shown_inset(&p), false).unwrap_or(p);
+        (p != m.prefs).then_some(Action::SetPrefs(p))
+    }
+
+    /// The edge margin to draw: the one being dragged, else the saved one.
+    fn shown_inset(&self, p: &Prefs) -> i32 {
+        self.inset.unwrap_or(p.edge_inset)
+    }
+
+    /// The edge margin field showed `value`; `editing` while it is dragged or typed into.
+    /// Returns the prefs to send once the edit ends with a new value (writing config.toml
+    /// once instead of every frame of a drag).
+    fn inset_edit(&mut self, p: &Prefs, value: i32, editing: bool) -> Option<Prefs> {
+        if editing {
+            self.inset = Some(value);
+            return None;
+        }
+        self.inset = None;
+        (value != p.edge_inset).then(|| Prefs { edge_inset: value, ..p.clone() })
     }
 
     /// Whether [Restart engine] was clicked since the last call.
@@ -110,9 +132,13 @@ fn slow_hint(ui: &mut Ui, m: &Model, lang: Lang) {
 pub fn show(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi) -> Vec<Action> {
     let mut out = Vec::new();
     let Screen::Settings(tab) = m.screen else { return out };
+    // A field that is not drawn never reports the end of its edit: commit it now.
     if tab != Tab::General {
-        // The name field is not drawn, so egui never reports its focus loss.
-        out.extend(st.commit_pending(m));
+        out.extend(st.end_edit(&m.prefs, false).map(Action::SetPrefs));
+    }
+    if tab != Tab::Keyboard {
+        let p = &m.prefs;
+        out.extend(st.inset_edit(p, st.shown_inset(p), false).map(Action::SetPrefs));
     }
     let height = ui.available_height();
     ui.horizontal_top(|ui| {
@@ -125,7 +151,7 @@ pub fn show(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi) -> Vec<Acti
             ui.set_min_height(height);
             match tab {
                 Tab::Layout => layout(ui, m, lang, &mut out),
-                Tab::Keyboard => keyboard(ui, m, lang, &mut out),
+                Tab::Keyboard => keyboard(ui, m, lang, st, &mut out),
                 Tab::General => general(ui, m, lang, st, &mut out),
                 Tab::Troubleshoot => troubleshoot(ui, m, lang, st),
             }
@@ -183,7 +209,7 @@ fn layout(ui: &mut Ui, m: &Model, lang: Lang, out: &mut Vec<Action>) {
     });
 }
 
-fn keyboard(ui: &mut Ui, m: &Model, lang: Lang, out: &mut Vec<Action>) {
+fn keyboard(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi, out: &mut Vec<Action>) {
     let mut p = m.prefs.clone();
     ScrollArea::vertical().show(ui, |ui| {
         ui.heading(T::ModKeys.s(lang));
@@ -231,7 +257,11 @@ fn keyboard(ui: &mut Ui, m: &Model, lang: Lang, out: &mut Vec<Action>) {
             });
             ui.end_row();
             ui.label(T::EdgeInset.s(lang));
-            ui.add(egui::DragValue::new(&mut p.edge_inset).range(2..=200));
+            let mut inset = st.shown_inset(&m.prefs);
+            let r = ui.add(egui::DragValue::new(&mut inset).range(2..=200));
+            if let Some(q) = st.inset_edit(&m.prefs, inset, r.dragged() || r.has_focus()) {
+                p.edge_inset = q.edge_inset;
+            }
             ui.end_row();
         });
     });
@@ -459,5 +489,27 @@ mod tests {
         assert_eq!(tab_for_open(&m), Tab::Layout);
         m.error = Some("boom".into());
         assert_eq!(tab_for_open(&m), Tab::Troubleshoot);
+    }
+
+    /// M-5: dragging the edge margin sends nothing until the drag (or typing) ends, then once.
+    #[test]
+    fn inset_sent_once_when_drag_ends() {
+        let p = prefs();
+        let mut st = SettingsUi::default();
+        assert_eq!(st.inset_edit(&p, 20, true), None, "dragging");
+        assert_eq!(st.inset_edit(&p, 40, true), None, "dragging");
+        assert_eq!(st.shown_inset(&p), 40, "the field shows the dragged value");
+        assert_eq!(st.inset_edit(&p, 40, false).map(|q| q.edge_inset), Some(40), "released");
+        assert_eq!(st.shown_inset(&p), p.edge_inset, "follows the saved value again");
+        assert_eq!(st.inset_edit(&p, p.edge_inset, false), None, "unchanged");
+        // A drag cut short by a tab change or the window closing is still committed.
+        let mut m = Model::new(p.clone(), None, true);
+        m.screen = Screen::Settings(Tab::Keyboard);
+        assert_eq!(st.inset_edit(&p, 77, true), None);
+        match st.commit_pending(&m) {
+            Some(Action::SetPrefs(q)) => assert_eq!(q.edge_inset, 77),
+            other => panic!("{other:?}"),
+        }
+        assert!(st.commit_pending(&m).is_none());
     }
 }
