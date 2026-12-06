@@ -1,0 +1,48 @@
+# cargo-deny configuration (https://embarkstudios.github.io/cargo-deny/). CI runs `cargo deny check`.
+
+[graph]
+# Check the dependencies of the platforms the app ships on.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+# Fail on known vulnerabilities, unmaintained crates and yanked versions (RustSec advisory database).
+yanked = "deny"
+ignore = [
+    # curve25519-dalek 4.1.3 (via spake2): the AVX-512 backend bug only exists in nightly builds;
+    # the app is built with stable Rust. Drop this once spake2 moves to curve25519-dalek 5.1+.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only in 4.x; built on stable" },
+]
+
+[licenses]
+# Licenses that may be combined with this MIT-licensed app and shipped in its binaries.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "0BSD",
+    "Unlicense",
+]
+confidence-threshold = 0.9
+exceptions = [
+    # The fonts bundled by egui.
+    { allow = ["OFL-1.1", "Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
+]
+
+[bans]
+# Duplicate versions come from upstream crates moving at different speeds; not worth failing on.
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

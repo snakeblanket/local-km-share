@@ -52,7 +52,7 @@ The signing identity, team ID and notarization Apple ID are not kept in this rep
    gh release edit v0.2.0 --notes-file notes.md --draft=false
    ```
 
-   List the SHA-256 of every file in the notes (`shasum -a 256 <file>`; the workflow log also prints the Windows hashes).
+   Publishing starts the **Release checksums** workflow, which attaches `SHA256SUMS` with the SHA-256 of every file of the release. If a file is replaced after publishing, run it again by hand (Actions > Release checksums > Run workflow).
 
 ### Checks before publishing (optional)
 

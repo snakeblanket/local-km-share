@@ -1,0 +1,38 @@
+name: Release checksums
+
+# Attaches SHA256SUMS (the SHA-256 of every other file of the release) to a release when it is
+# published. Run it by hand after replacing a file of an already published release.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.2.0)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  sums:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+    steps:
+      - name: Download the release files
+        run: |
+          mkdir assets && cd assets
+          gh release download "$TAG"
+          rm -f SHA256SUMS
+          ls -l
+      - name: Write and upload SHA256SUMS
+        working-directory: assets
+        run: |
+          files=(*)
+          [ -e "${files[0]}" ] || { echo "release $TAG has no files"; exit 1; }
+          sha256sum -- "${files[@]}" > ../SHA256SUMS
+          cat ../SHA256SUMS
+          gh release upload "$TAG" ../SHA256SUMS --clobber
