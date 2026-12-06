@@ -271,13 +271,18 @@ mod tests {
         m
     }
     fn office() -> Option<PeerSummary> {
-        Some(PeerSummary { id: "aaaaaaaaaaaaaaaa".into(), name: "회사 PC".into(), os: Os::Windows, edge: Edge::Right })
+        Some(PeerSummary {
+            id: "aaaaaaaaaaaaaaaa".into(), name: "회사 PC".into(), os: Os::Windows, edge: Edge::Right
+        })
     }
 
     #[test]
     fn tray_without_peer() {
         let v = tray_view(&running(None), Ko, Instant::now());
-        assert_eq!(v.items, vec![TrayItem::Header("연결된 기기 없음".into()), TrayItem::Settings, TrayItem::Separator, TrayItem::Quit]);
+        assert_eq!(
+            v.items,
+            vec![TrayItem::Header("연결된 기기 없음".into()), TrayItem::Settings, TrayItem::Separator, TrayItem::Quit]
+        );
         assert_eq!(v.icon, TrayIconKind::Connecting);
     }
 
@@ -337,7 +342,10 @@ mod tests {
                 TrayItem::Quit
             ]
         );
-        assert_eq!(fill(crate::gui::i18n::T::MenuUpdate.s(crate::gui::i18n::Lang::En), "v0.3.0"), "Update available: v0.3.0…");
+        assert_eq!(
+            fill(crate::gui::i18n::T::MenuUpdate.s(crate::gui::i18n::Lang::En), "v0.3.0"),
+            "Update available: v0.3.0…"
+        );
     }
 
     /// I-4: a connection that takes long puts the hint in the tooltip.

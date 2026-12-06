@@ -35,45 +35,89 @@ pub struct PeerSummary {
 #[serde(tag = "type")]
 pub enum Event {
     /// Always the engine's first event: who this device is and the stored peer, if any.
-    Ready { device_id: String, device_name: String, peer: Option<PeerSummary> },
-    Status { state: State },
-    Found { id: String, name: String, os: Os, addr: String },
-    Lost { id: String },
+    Ready {
+        device_id: String,
+        device_name: String,
+        peer: Option<PeerSummary>,
+    },
+    Status {
+        state: State,
+    },
+    Found {
+        id: String,
+        name: String,
+        os: Os,
+        addr: String,
+    },
+    Lost {
+        id: String,
+    },
     /// Pairing mode: show `code`; `peer_name` is the requesting device's (unverified) name.
-    PairCode { code: String, peer_name: String },
-    PairNeedsCode { peer_name: String },
+    PairCode {
+        code: String,
+        peer_name: String,
+    },
+    PairNeedsCode {
+        peer_name: String,
+    },
     /// `error` when `ok` is false: "wrong_code" (try again), "too_many_attempts" (the third
     /// wrong code of one request: that request is over), "failed" (aborted after the key exchange, or a
     /// protocol/IO error), "rejected" (the other side is not in pairing mode), "unreachable",
     /// "timeout" (no code entered in time), "cancelled", "version" (incompatible version).
-    PairResult { ok: bool, error: Option<String> },
-    Paired { peer: PeerSummary },
-    TrustBroken { peer_id: String },
+    PairResult {
+        ok: bool,
+        error: Option<String>,
+    },
+    Paired {
+        peer: PeerSummary,
+    },
+    TrustBroken {
+        peer_id: String,
+    },
     /// The engine turned pairing mode off by itself (`reason`: "too_many_attempts" after
     /// 10 wrong codes in one pairing-mode session). The GUI closes its code screen; a new
     /// `PairingMode{on:true}` starts a fresh session.
-    PairingModeOff { reason: String },
-    LayoutChanged { edge: Edge },
+    PairingModeOff {
+        reason: String,
+    },
+    LayoutChanged {
+        edge: Edge,
+    },
     Unpaired,
     /// A message for the user's log view (e.g. a corrupt identity.key at startup).
-    Log { line: String },
+    Log {
+        line: String,
+    },
 }
 
 /// GUI -> engine.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type")]
 pub enum Command {
-    PairingMode { on: bool },
-    Pair { id: Option<String>, addr: Option<String> },
-    EnterCode { code: String },
-    SetEdge { edge: Edge },
+    PairingMode {
+        on: bool,
+    },
+    Pair {
+        id: Option<String>,
+        addr: Option<String>,
+    },
+    EnterCode {
+        code: String,
+    },
+    SetEdge {
+        edge: Edge,
+    },
     Unpair,
-    SetSharing { on: bool },
+    SetSharing {
+        on: bool,
+    },
     /// Ends this side's outbound pairing in progress (it reports `PairResult` "cancelled");
     /// nothing happens when none is in progress.
     CancelPair,
     /// Replaces every setting except the peer record, saves them and applies them live.
-    UpdatePrefs { prefs: Prefs },
+    UpdatePrefs {
+        prefs: Prefs,
+    },
 }
 
 /// Writes one event line to stdout.
@@ -164,7 +208,8 @@ mod tests {
         assert_eq!(s, r#"{"type":"Status","state":"Connected"}"#);
         let s = serde_json::to_string(&Event::Unpaired).unwrap();
         assert_eq!(s, r#"{"type":"Unpaired"}"#);
-        let ev = Event::Paired { peer: PeerSummary { id: "a".into(), name: "n".into(), os: Os::MacOS, edge: Edge::Left } };
+        let ev =
+            Event::Paired { peer: PeerSummary { id: "a".into(), name: "n".into(), os: Os::MacOS, edge: Edge::Left } };
         let back: Event = serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
         assert_eq!(back, ev);
     }

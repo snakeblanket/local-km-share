@@ -117,10 +117,7 @@ impl SecureWriter {
     fn seal_record(&mut self, plain: &[u8]) -> io::Result<()> {
         let start = self.out.len();
         self.out.resize(start + 2 + plain.len() + TAG_LEN, 0);
-        let n = self
-            .state
-            .write_message(self.nonce, plain, &mut self.out[start + 2..])
-            .map_err(invalid)?;
+        let n = self.state.write_message(self.nonce, plain, &mut self.out[start + 2..]).map_err(invalid)?;
         self.nonce = self.nonce.checked_add(1).ok_or_else(|| invalid("nonce exhausted"))?;
         self.out[start..start + 2].copy_from_slice(&(n as u16).to_be_bytes());
         self.out.truncate(start + 2 + n);
@@ -260,13 +257,10 @@ mod tests {
         }
     }
 
+    type Side = Result<(Keys, TcpStream), HandshakeError>;
+
     /// Runs both sides of a handshake over loopback. `expect_*` is the key each side believes the other has.
-    fn pair_with(
-        init: &Identity,
-        resp: &Identity,
-        init_expects: [u8; 32],
-        resp_expects: [u8; 32],
-    ) -> (Result<(Keys, TcpStream), HandshakeError>, Result<(Keys, TcpStream), HandshakeError>) {
+    fn pair_with(init: &Identity, resp: &Identity, init_expects: [u8; 32], resp_expects: [u8; 32]) -> (Side, Side) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let resp = resp.clone();

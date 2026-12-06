@@ -45,13 +45,26 @@ pub enum Tab {
 pub enum Pairing {
     Idle,
     /// We asked `name` to pair and wait for it to show a code.
-    Dialing { name: String },
+    Dialing {
+        name: String,
+    },
     /// `name` shows a code; `submitted` until its `PairResult` arrives.
-    NeedsCode { name: String, error: Option<T>, submitted: bool },
+    NeedsCode {
+        name: String,
+        error: Option<T>,
+        submitted: bool,
+    },
     /// Another device asked us; `name` must enter `code`.
     /// `notice`: the other side typed a wrong code (the same code stays valid).
-    ShowingCode { code: String, name: String, notice: Option<T> },
-    Failed { error: T, name: String },
+    ShowingCode {
+        code: String,
+        name: String,
+        notice: Option<T>,
+    },
+    Failed {
+        error: T,
+        name: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -65,7 +78,10 @@ pub struct Found {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Confirm {
     /// Replace the stored peer: pair with `new_id`/`new_addr`, or just open FindDevice when both are `None`.
-    Replace { new_id: Option<String>, new_addr: Option<String> },
+    Replace {
+        new_id: Option<String>,
+        new_addr: Option<String>,
+    },
     Unpair,
 }
 
@@ -89,9 +105,13 @@ pub enum Action {
     SetSharing(bool),
     SetPrefs(Prefs),
     EngineStarted,
-    EngineExited { permissions_ok: bool },
+    EngineExited {
+        permissions_ok: bool,
+    },
     /// Show the hidden window (second launch, tray "Settings…") on `reopen_screen`'s choice.
-    Reopen { permissions_ok: bool },
+    Reopen {
+        permissions_ok: bool,
+    },
 }
 
 pub struct Model {
@@ -349,7 +369,9 @@ impl Model {
     fn needs_engine(&self, a: &Action) -> bool {
         match a {
             Action::PickDevice(_) | Action::ManualAddr(_) | Action::CodeChanged(_) | Action::SetEdge(_) => true,
-            Action::ConfirmYes => !matches!(self.confirm, Some(Confirm::Replace { new_id: None, new_addr: None }) | None),
+            Action::ConfirmYes => {
+                !matches!(self.confirm, Some(Confirm::Replace { new_id: None, new_addr: None }) | None)
+            }
             _ => false,
         }
     }
@@ -571,8 +593,8 @@ pub fn short_id(id: &str) -> String {
 mod tests {
     use super::*;
     use crate::config::Settings;
-    use crate::ipc::{Command as C, Event as E, State};
     use crate::input::Edge;
+    use crate::ipc::{Command as C, Event as E, State};
     use crate::protocol::Os;
     use std::time::{Duration, Instant};
 
@@ -834,10 +856,7 @@ mod tests {
 
         let mut m = running(None, t0);
         m.apply(E::PairCode { code: "012345".into(), peer_name: "맥북".into() }, t0);
-        assert_eq!(
-            m.act(Action::CancelPairing, t0),
-            vec![C::PairingMode { on: false }, C::PairingMode { on: true }]
-        );
+        assert_eq!(m.act(Action::CancelPairing, t0), vec![C::PairingMode { on: false }, C::PairingMode { on: true }]);
         assert_eq!(m.screen, Screen::Onboarding(Step::FindDevice));
         assert_eq!(m.pairing, Pairing::Idle);
     }
@@ -852,7 +871,6 @@ mod tests {
         assert_eq!(m.act(Action::ConfirmYes, t0), vec![C::PairingMode { on: true }]);
         assert_eq!(m.screen, Screen::Onboarding(Step::FindDevice));
         assert_eq!(m.confirm, None);
-
 
         // On the list without that approval (the engine reported a stored peer while it was
         // open), picking another device asks first.

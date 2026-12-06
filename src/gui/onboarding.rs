@@ -172,7 +172,6 @@ fn find_device(ui: &mut Ui, m: &Model, lang: Lang, st: &mut OnboardingUi, out: &
             ui.label(warn(ui, T::ManualAddrBad.s(lang)));
         }
     });
-
 }
 
 fn enter_code(ui: &mut Ui, m: &Model, lang: Lang, st: &mut OnboardingUi, out: &mut Vec<Action>) {

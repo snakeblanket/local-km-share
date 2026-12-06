@@ -1,4 +1,3 @@
-
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 
@@ -31,7 +30,8 @@ impl Identity {
             public_key: kp.public.try_into().map_err(|_| anyhow::anyhow!("bad public key length"))?,
         };
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        crate::config::write_atomic(&path, id.serialize().as_bytes(), true).with_context(|| format!("writing {}", path.display()))?;
+        crate::config::write_atomic(&path, id.serialize().as_bytes(), true)
+            .with_context(|| format!("writing {}", path.display()))?;
         Ok(id)
     }
 

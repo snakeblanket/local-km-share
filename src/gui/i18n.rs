@@ -227,7 +227,8 @@ mod tests {
 
     #[test]
     fn pair_errors_mapped() {
-        let all = ["wrong_code", "too_many_attempts", "rejected", "unreachable", "timeout", "cancelled", "version", "failed"];
+        let all =
+            ["wrong_code", "too_many_attempts", "rejected", "unreachable", "timeout", "cancelled", "version", "failed"];
         let keys: Vec<T> = all.iter().map(|e| pair_error(e)).collect();
         for (i, a) in keys.iter().enumerate() {
             for b in &keys[i + 1..] {

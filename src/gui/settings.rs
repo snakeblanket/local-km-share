@@ -2,10 +2,10 @@
 
 use super::i18n::{fill, Lang, T};
 use super::model::{short_id, Action, Model, Screen, Tab};
+use super::sys;
 use super::theme::palette;
 use super::tray::header_text;
 use super::widgets::{danger, layout_canvas, primary, secondary, toggle};
-use super::sys;
 use crate::config::{Language, Prefs};
 use crate::keymap::{LangKey, MacMod, ModMap};
 use crate::protocol::Os;

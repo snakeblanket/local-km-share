@@ -102,7 +102,16 @@ pub fn launch_agent_plist(exe: &Path) -> String {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn reg_run_args(exe: &Path, on: bool) -> Vec<String> {
     let mut v: Vec<String> = if on {
-        vec!["add".into(), RUN_KEY.into(), "/v".into(), "LocalKVM".into(), "/t".into(), "REG_SZ".into(), "/d".into(), format!("\"{}\"", exe.display())]
+        vec![
+            "add".into(),
+            RUN_KEY.into(),
+            "/v".into(),
+            "LocalKVM".into(),
+            "/t".into(),
+            "REG_SZ".into(),
+            "/d".into(),
+            format!("\"{}\"", exe.display()),
+        ]
     } else {
         vec!["delete".into(), RUN_KEY.into(), "/v".into(), "LocalKVM".into()]
     };
@@ -190,9 +199,13 @@ pub fn fix_firewall() -> Result<()> {
     {
         use windows::core::{w, PCWSTR};
         use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
         use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
-        use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+        use windows::Win32::UI::Shell::{
+            ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        };
         use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
         let exe = std::env::current_exe()?;
         let params: Vec<u16> = format!("/c {}", firewall_cmdline(&exe)).encode_utf16().chain(Some(0)).collect();
@@ -236,7 +249,10 @@ pub enum Instance {
     /// This is the only GUI. `show`: one () per "show" request from a later launch (silent
     /// when the signalling port could not be bound). `_lock` holds the instance lock for
     /// as long as it lives.
-    Primary { show: Receiver<()>, _lock: Option<File> },
+    Primary {
+        show: Receiver<()>,
+        _lock: Option<File>,
+    },
     Secondary,
 }
 
@@ -337,7 +353,9 @@ pub fn open_url(url: &str) {
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         let wide: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
-        let h = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+        let h = unsafe {
+            ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+        };
         // Per the ShellExecute contract, values > 32 mean success.
         if (h.0 as isize) <= 32 {
             log::warn!("cannot open {url} (code {})", h.0 as isize);
@@ -363,9 +381,7 @@ mod tests {
 
     #[test]
     fn plist_escapes_and_runs_at_load() {
-        let p = launch_agent_plist(Path::new(
-            "/Applications/Local KVM & Co.app/Contents/MacOS/local-kvm",
-        ));
+        let p = launch_agent_plist(Path::new("/Applications/Local KVM & Co.app/Contents/MacOS/local-kvm"));
         assert!(p.contains("<string>kr.bainble.lkvm</string>"));
         assert!(p.contains("<key>RunAtLoad</key><true/>"));
         assert!(p.contains("Local KVM &amp; Co.app"));

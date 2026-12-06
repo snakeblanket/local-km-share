@@ -58,42 +58,77 @@ pub enum Msg {
     /// Plaintext, first message from both sides. Must stay variant 0 with `version` first:
     /// the version byte is checked before the rest is decoded (an older peer fails cleanly).
     /// `udp_port` is also the sender's TCP listening port. Only the dialer's `intent` counts.
-    Hello { version: u8, device_id: String, name: String, os: Os, udp_port: u16, intent: Intent },
+    Hello {
+        version: u8,
+        device_id: String,
+        name: String,
+        os: Os,
+        udp_port: u16,
+        intent: Intent,
+    },
     /// Listener -> dialer: the `Hello` was accepted; pairing or the Noise handshake follows.
     Accepted,
     Heartbeat,
     /// The sender's cursor crossed its edge: the receiver is controlled from now on.
     /// `ratio` is the position along the edge.
-    EnterScreen { ratio: f32 },
+    EnterScreen {
+        ratio: f32,
+    },
     /// From the controlled machine: control goes back to the sender of `EnterScreen`
     /// (cursor pushed out through the edge, or local input took over).
-    LeaveScreen { ratio: f32 },
-    MouseButton { button: Button, down: bool },
+    LeaveScreen {
+        ratio: f32,
+    },
+    MouseButton {
+        button: Button,
+        down: bool,
+    },
     /// `vk` is a Windows virtual-key code.
-    Key { vk: u16, down: bool },
+    Key {
+        vk: u16,
+        down: bool,
+    },
     /// From the controlling machine: release everything and stop injecting (failsafe).
     ReleaseAll,
     /// Either way: the sender's clipboard text, sent when control leaves the sender.
-    Clipboard { text: String },
+    Clipboard {
+        text: String,
+    },
     /// "Your UDP packets do (not) reach me." While `ok` is false the other side sends
     /// mouse movement as `Motion` over TCP instead (a firewall is dropping the UDP).
-    UdpStatus { ok: bool },
+    UdpStatus {
+        ok: bool,
+    },
     /// Mouse movement/scroll over TCP: the fallback when UDP is blocked.
-    Motion { dx: i32, dy: i32, scroll_x: i32, scroll_y: i32 },
+    Motion {
+        dx: i32,
+        dy: i32,
+        scroll_x: i32,
+        scroll_y: i32,
+    },
     /// Listener -> dialer: the request is refused (not in pairing mode, or a `Resume` from a
     /// device it does not trust). The connection is closed after it.
     PairRejected,
     /// A SPAKE2 key-exchange message (both sides send one, then both read one).
-    PairSpake { msg: Vec<u8> },
+    PairSpake {
+        msg: Vec<u8>,
+    },
     /// The sender's `Introduce`, sealed under the SPAKE2-derived key.
-    PairSealed { nonce: [u8; 12], ct: Vec<u8> },
+    PairSealed {
+        nonce: [u8; 12],
+        ct: Vec<u8>,
+    },
     /// The sealed message did not decrypt: the codes differ.
     PairFailed,
     /// Encrypted session: the sender's layout edge changed; the receiver stores `edge.opposite()`.
-    SetLayout { edge: Edge },
+    SetLayout {
+        edge: Edge,
+    },
     /// Encrypted session: the `SetLayout { edge }` was applied (the sender of `SetLayout`
     /// stops resending it).
-    LayoutAck { edge: Edge },
+    LayoutAck {
+        edge: Edge,
+    },
     /// Encrypted session: the sender forgot this device; the receiver forgets the sender too.
     Unpair,
 }
@@ -121,7 +156,12 @@ fn trim(buf: &mut Vec<u8>) {
 /// Serializes `msg` (no framing) into `out`, replacing its contents.
 pub fn encode_msg(msg: &Msg, out: &mut Vec<u8>) -> io::Result<()> {
     let buf = std::mem::take(out);
-    let mut buf = postcard::to_extend(msg, { let mut b = buf; b.clear(); b }).map_err(invalid)?;
+    let mut buf = postcard::to_extend(msg, {
+        let mut b = buf;
+        b.clear();
+        b
+    })
+    .map_err(invalid)?;
     if buf.len() > MAX_FRAME {
         return Err(invalid(format!("message too large ({} bytes)", buf.len())));
     }
@@ -199,7 +239,14 @@ mod tests {
     #[test]
     fn msg_roundtrip() {
         let msgs = [
-            Msg::Hello { version: VERSION, device_id: "0123456789abcdef".into(), name: "맥".into(), os: Os::MacOS, udp_port: 24800, intent: Intent::Pair },
+            Msg::Hello {
+                version: VERSION,
+                device_id: "0123456789abcdef".into(),
+                name: "맥".into(),
+                os: Os::MacOS,
+                udp_port: 24800,
+                intent: Intent::Pair,
+            },
             Msg::Accepted,
             Msg::SetLayout { edge: Edge::Top },
             Msg::LayoutAck { edge: Edge::Left },

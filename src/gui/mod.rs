@@ -69,7 +69,10 @@ fn next_probe_interval(prev: Duration, window_hidden: bool) -> Duration {
 /// Sends `cmds` in order through `send`, stopping at the first failure. On failure returns
 /// the error and whether prefs were among the commands not delivered (the failed one
 /// included), so they can be written to config.toml instead.
-fn send_all(cmds: Vec<Command>, mut send: impl FnMut(&Command) -> std::io::Result<()>) -> Result<(), (std::io::Error, bool)> {
+fn send_all(
+    cmds: Vec<Command>,
+    mut send: impl FnMut(&Command) -> std::io::Result<()>,
+) -> Result<(), (std::io::Error, bool)> {
     for (i, c) in cmds.iter().enumerate() {
         if let Err(e) = send(c) {
             let prefs = cmds[i..].iter().any(|c| matches!(c, Command::UpdatePrefs { .. }));
@@ -83,7 +86,9 @@ fn send_all(cmds: Vec<Command>, mut send: impl FnMut(&Command) -> std::io::Resul
 enum AfterProbe {
     Nothing,
     /// Start the engine; `advance_guide`: also leave the permissions step.
-    StartEngine { advance_guide: bool },
+    StartEngine {
+        advance_guide: bool,
+    },
 }
 
 /// What a finished re-probe (not one for an engine exit) leads to.
@@ -122,7 +127,8 @@ pub fn run() -> Result<()> {
     };
     // Only here does an unknown result (a slow or failed probe) fall back to a default.
     let perms = sys::probe_permissions().unwrap_or_else(sys::default_permissions);
-    let peer = settings.peer.as_ref().map(|p| PeerSummary { id: p.id.clone(), name: p.name.clone(), os: p.os, edge: p.edge });
+    let peer =
+        settings.peer.as_ref().map(|p| PeerSummary { id: p.id.clone(), name: p.name.clone(), os: p.os, edge: p.edge });
     let mut model = Model::new(Prefs::of(&settings), peer, perms_ok(perms));
     model.error = load_error.clone();
 
@@ -615,16 +621,14 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new(err).small().color(c.warn));
             });
         }
-        egui::CentralPanel::default().show(ui, |ui| {
-            match self.model.screen {
-                Screen::Onboarding(_) => {
-                    actions = onboarding::show(ui, &self.model, lang, self.perms, &mut self.onboarding);
-                }
-                Screen::Settings(_) => {
-                    actions = settings::show(ui, &self.model, lang, &mut self.settings);
-                }
-                Screen::Hidden => {}
+        egui::CentralPanel::default().show(ui, |ui| match self.model.screen {
+            Screen::Onboarding(_) => {
+                actions = onboarding::show(ui, &self.model, lang, self.perms, &mut self.onboarding);
             }
+            Screen::Settings(_) => {
+                actions = settings::show(ui, &self.model, lang, &mut self.settings);
+            }
+            Screen::Hidden => {}
         });
         if let Some(a) = self.confirm_dialog(ui, lang) {
             actions.push(a);
@@ -692,7 +696,11 @@ mod tests {
         let mut n = 0;
         let r = send_all(vec![prefs.clone(), Command::CancelPair], |_| {
             n += 1;
-            if n == 2 { Err(broken()) } else { Ok(()) }
+            if n == 2 {
+                Err(broken())
+            } else {
+                Ok(())
+            }
         });
         assert!(matches!(r, Err((_, false))), "the prefs got through");
         assert!(send_all(vec![prefs], |_| Ok(())).is_ok());

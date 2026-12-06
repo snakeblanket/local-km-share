@@ -99,7 +99,14 @@ mod tests {
     #[test]
     fn no_alloc_size() {
         let mut out = [0u8; 64];
-        let p = MotionPacket { session: u32::MAX, seq: u32::MAX, dx: i32::MIN, dy: i32::MIN, scroll_x: i32::MIN, scroll_y: i32::MIN };
+        let p = MotionPacket {
+            session: u32::MAX,
+            seq: u32::MAX,
+            dx: i32::MIN,
+            dy: i32::MIN,
+            scroll_x: i32::MIN,
+            scroll_y: i32::MIN,
+        };
         assert!(seal(&KEY, u32::MAX, SEQ_LIMIT - 1, &p, &mut out).unwrap() <= 64);
     }
 

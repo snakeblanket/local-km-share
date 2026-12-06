@@ -128,16 +128,18 @@ fn app_icon(size: u32) -> Pixmap {
 
     // Background: rounded square, radius 22%, slate gradient top to bottom.
     let bg = rounded_rect(0.0, 0.0, 1024.0, 1024.0, 1024.0 * 0.22);
-    let mut bg_paint = Paint::default();
-    bg_paint.anti_alias = true;
-    bg_paint.shader = LinearGradient::new(
-        Point::from_xy(0.0, 0.0),
-        Point::from_xy(0.0, 1024.0),
-        vec![GradientStop::new(0.0, rgb(SLATE_TOP)), GradientStop::new(1.0, rgb(SLATE_BOTTOM))],
-        SpreadMode::Pad,
-        Transform::identity(),
-    )
-    .expect("gradient");
+    let bg_paint = Paint {
+        anti_alias: true,
+        shader: LinearGradient::new(
+            Point::from_xy(0.0, 0.0),
+            Point::from_xy(0.0, 1024.0),
+            vec![GradientStop::new(0.0, rgb(SLATE_TOP)), GradientStop::new(1.0, rgb(SLATE_BOTTOM))],
+            SpreadMode::Pad,
+            Transform::identity(),
+        )
+        .expect("gradient"),
+        ..Paint::default()
+    };
     pm.fill_path(&bg, &bg_paint, FillRule::Winding, t, None);
 
     // Two monitors side by side: screen, neck, base. The left one is accent-filled.

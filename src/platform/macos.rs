@@ -9,9 +9,9 @@ use anyhow::{bail, Result};
 use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
-use core_foundation::string::CFStringRef;
-use core_foundation::string::CFString;
 use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
+use core_foundation::string::CFString;
+use core_foundation::string::CFStringRef;
 use core_graphics::geometry::{CGPoint, CGRect};
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -123,7 +123,12 @@ const SCROLL_UNIT_PIXEL: u32 = 0;
 const SCROLL_DIVISOR: i32 = 3;
 
 pub fn permission_status() -> super::PermissionStatus {
-    unsafe { super::PermissionStatus { accessibility: AXIsProcessTrusted(), input_monitoring: CGPreflightListenEventAccess() } }
+    unsafe {
+        super::PermissionStatus {
+            accessibility: AXIsProcessTrusted(),
+            input_monitoring: CGPreflightListenEventAccess(),
+        }
+    }
 }
 
 /// Shows the system prompt for `p` (macOS shows each prompt at most once per app).
@@ -385,8 +390,20 @@ extern "C" fn tap_callback(_proxy: CFRef, kind: u32, ev: CFRef, _user: *mut c_vo
 pub fn run_hook(handler: Arc<dyn HookHandler>) -> Result<()> {
     let _ = HANDLER.set(handler);
     let mask = [
-        LEFT_DOWN, LEFT_UP, RIGHT_DOWN, RIGHT_UP, MOUSE_MOVED, LEFT_DRAGGED, RIGHT_DRAGGED, KEY_DOWN, KEY_UP,
-        FLAGS_CHANGED, SCROLL_WHEEL, OTHER_DOWN, OTHER_UP, OTHER_DRAGGED,
+        LEFT_DOWN,
+        LEFT_UP,
+        RIGHT_DOWN,
+        RIGHT_UP,
+        MOUSE_MOVED,
+        LEFT_DRAGGED,
+        RIGHT_DRAGGED,
+        KEY_DOWN,
+        KEY_UP,
+        FLAGS_CHANGED,
+        SCROLL_WHEEL,
+        OTHER_DOWN,
+        OTHER_UP,
+        OTHER_DRAGGED,
     ]
     .iter()
     .fold(0u64, |m, t| m | (1u64 << t));
@@ -443,7 +460,16 @@ unsafe impl Sync for Injector {}
 impl Injector {
     pub fn new() -> Self {
         init();
-        Injector { state: Mutex::new(InjState { flags: 0, held: 0, last_click: None, click_count: 0, scroll_rem: (0, 0), pos: None }) }
+        Injector {
+            state: Mutex::new(InjState {
+                flags: 0,
+                held: 0,
+                last_click: None,
+                click_count: 0,
+                scroll_rem: (0, 0),
+                pos: None,
+            }),
+        }
     }
 
     pub fn move_to(&self, x: i32, y: i32, dx: i32, dy: i32) {
@@ -522,14 +548,7 @@ impl Injector {
             return;
         }
         unsafe {
-            let ev = CGEventCreateScrollWheelEvent2(
-                null_mut(),
-                SCROLL_UNIT_PIXEL,
-                2,
-                py,
-                px,
-                0,
-            );
+            let ev = CGEventCreateScrollWheelEvent2(null_mut(), SCROLL_UNIT_PIXEL, 2, py, px, 0);
             if ev.is_null() {
                 return;
             }

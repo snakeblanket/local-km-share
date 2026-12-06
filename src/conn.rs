@@ -127,7 +127,9 @@ impl fmt::Display for HelloError {
             HelloError::Version(v) if *v < VERSION => {
                 write!(f, "peer runs an older version (protocol v{v}, this build v{VERSION}); update it")
             }
-            HelloError::Version(v) => write!(f, "peer runs a newer version (protocol v{v}, this build v{VERSION}); update this one"),
+            HelloError::Version(v) => {
+                write!(f, "peer runs a newer version (protocol v{v}, this build v{VERSION}); update this one")
+            }
             HelloError::Io(e) => write!(f, "{e}"),
             HelloError::Bad(s) => f.write_str(s),
         }
@@ -331,7 +333,7 @@ pub fn run(
             Ok(Input::Seen(s)) => core.seen(s),
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {}
         }
-        if last_dial.map_or(true, |t| t.elapsed() >= DIAL_INTERVAL) {
+        if last_dial.is_none_or(|t| t.elapsed() >= DIAL_INTERVAL) {
             if let Some((addr, rec)) = core.dial_target(attempt) {
                 last_dial = Some(Instant::now());
                 attempt += 1;
@@ -372,7 +374,12 @@ impl Core {
             Event::Ready {
                 device_id: self.id.device_id.clone(),
                 device_name: s.device_name.clone(),
-                peer: s.peer.as_ref().map(|p| PeerSummary { id: p.id.clone(), name: p.name.clone(), os: p.os, edge: p.edge }),
+                peer: s.peer.as_ref().map(|p| PeerSummary {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    os: p.os,
+                    edge: p.edge,
+                }),
             }
         };
         self.emit(ev);
@@ -486,7 +493,10 @@ impl Core {
             let mut s = self.settings.lock().unwrap();
             let (old_name, old_clip) = (s.device_name.clone(), s.clipboard);
             prefs.apply(&mut s);
-            ((s.device_name != old_name).then(|| s.device_name.clone()), (s.clipboard != old_clip).then_some(s.clipboard))
+            (
+                (s.device_name != old_name).then(|| s.device_name.clone()),
+                (s.clipboard != old_clip).then_some(s.clipboard),
+            )
         };
         self.save();
         if let Some(name) = name {
@@ -528,7 +538,7 @@ impl Core {
         let found = self.seen.lock().unwrap().get(&rec.id).copied();
         let addr = match (found, rec.last_addr) {
             (Some(a), Some(b)) => {
-                if attempt % 2 == 0 {
+                if attempt.is_multiple_of(2) {
                     a
                 } else {
                     b
@@ -602,7 +612,9 @@ impl Core {
         self.engine.set_edge(rec.edge);
         info!("paired with {} ({})", rec.name, rec.id);
         self.emit(Event::PairResult { ok: true, error: None });
-        self.emit(Event::Paired { peer: PeerSummary { id: rec.id.clone(), name: rec.name.clone(), os: rec.os, edge: rec.edge } });
+        self.emit(Event::Paired {
+            peer: PeerSummary { id: rec.id.clone(), name: rec.name.clone(), os: rec.os, edge: rec.edge },
+        });
         Some(rec)
     }
 
@@ -707,7 +719,11 @@ impl Core {
     }
 
     /// `Ok(None)`: the attempts ran out (each failure was already reported).
-    fn pair_dial_inner(&self, addr: SocketAddr, codes: &Receiver<String>) -> Result<Option<(TcpStream, PeerRecord, SocketAddr)>, &'static str> {
+    fn pair_dial_inner(
+        &self,
+        addr: SocketAddr,
+        codes: &Receiver<String>,
+    ) -> Result<Option<(TcpStream, PeerRecord, SocketAddr)>, &'static str> {
         let mut s = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| {
             warn!("pairing: cannot reach {addr}: {e}");
             "unreachable"
@@ -799,7 +815,13 @@ impl Core {
     }
 
     /// Listener side of pairing: only while the GUI has pairing mode on.
-    fn respond_pairing(self: &Arc<Self>, mut s: TcpStream, h: PeerHello, dest: SocketAddr, guard: Pending) -> Result<()> {
+    fn respond_pairing(
+        self: &Arc<Self>,
+        mut s: TcpStream,
+        h: PeerHello,
+        dest: SocketAddr,
+        guard: Pending,
+    ) -> Result<()> {
         if !self.pairing_mode.load(Ordering::SeqCst) || self.responding.swap(true, Ordering::SeqCst) {
             // Nothing is shown and no event is emitted.
             let _ = write_msg(&mut s, &Msg::PairRejected);
@@ -808,7 +830,8 @@ impl Core {
         }
         *self.responder_stream.lock().unwrap() = s.try_clone().ok();
         // Pairing mode may have been turned off between the check and registering the stream.
-        let r = if self.pairing_mode.load(Ordering::SeqCst) { self.respond_attempts(&mut s, &h.name) } else { Ok(None) };
+        let r =
+            if self.pairing_mode.load(Ordering::SeqCst) { self.respond_attempts(&mut s, &h.name) } else { Ok(None) };
         *self.responder_stream.lock().unwrap() = None;
         self.responding.store(false, Ordering::SeqCst);
         let cancelled = !self.pairing_mode.load(Ordering::SeqCst);
@@ -919,15 +942,29 @@ impl Core {
     }
 
     /// Noise KK with the trusted `rec`, then the session until it ends.
-    fn secure(self: &Arc<Self>, mut s: TcpStream, rec: PeerRecord, dest: SocketAddr, initiator: bool, guard: Pending) -> Result<()> {
+    fn secure(
+        self: &Arc<Self>,
+        mut s: TcpStream,
+        rec: PeerRecord,
+        dest: SocketAddr,
+        initiator: bool,
+        guard: Pending,
+    ) -> Result<()> {
         let keys = match secure::handshake(&mut s, &self.id, &rec.public_key, initiator) {
             Ok(k) => k,
             // Anyone can claim the stored id and send garbage, and a reset can hit any
             // handshake: a failed handshake is only a failed connection, never TrustBroken.
-            Err(HandshakeError::BadPeerKey) => bail!("Noise handshake claiming to be {} failed: the keys do not match", rec.name),
+            Err(HandshakeError::BadPeerKey) => {
+                bail!("Noise handshake claiming to be {} failed: the keys do not match", rec.name)
+            }
             Err(e) => bail!("Noise handshake with {} failed: {e}", rec.name),
         };
-        let session = u32::from_be_bytes([keys.handshake_hash[0], keys.handshake_hash[1], keys.handshake_hash[2], keys.handshake_hash[3]]);
+        let session = u32::from_be_bytes([
+            keys.handshake_hash[0],
+            keys.handshake_hash[1],
+            keys.handshake_hash[2],
+            keys.handshake_hash[3],
+        ]);
         let secure::Keys { tx, mut rx, udp, .. } = keys;
         let (tcp, tcp_rx) = mpsc::channel();
         // Our first encrypted message proves to the peer that we completed the handshake.
@@ -950,7 +987,13 @@ impl Core {
             let mut live = self.live.lock().unwrap();
             // The record may have changed while this connection was being set up (Unpair, or
             // a new pairing): a session with a device that is no longer trusted never goes live.
-            let current = self.settings.lock().unwrap().peer.as_ref().is_some_and(|p| p.id == rec.id && p.public_key == rec.public_key);
+            let current = self
+                .settings
+                .lock()
+                .unwrap()
+                .peer
+                .as_ref()
+                .is_some_and(|p| p.id == rec.id && p.public_key == rec.public_key);
             if !current {
                 drop(live);
                 let _ = s.shutdown(Shutdown::Both);
@@ -961,7 +1004,16 @@ impl Core {
                 let _ = old.stream.shutdown(Shutdown::Both);
                 self.engine.on_disconnected();
             }
-            self.engine.on_connected(SessionInfo { tcp: tcp.clone(), udp: self.udp.clone(), udp_dest: dest, session, keys: udp, peer_os: rec.os, edge, close });
+            self.engine.on_connected(SessionInfo {
+                tcp: tcp.clone(),
+                udp: self.udp.clone(),
+                udp_dest: dest,
+                session,
+                keys: udp,
+                peer_os: rec.os,
+                edge,
+                close,
+            });
             *live = Some(Live { gen, tcp: tcp.clone(), stream: s.try_clone()? });
         }
         drop(guard);
@@ -1225,7 +1277,15 @@ mod tests {
     }
 
     fn record(of: &Identity, addr: Option<SocketAddr>, edge: Edge) -> PeerRecord {
-        PeerRecord { id: of.device_id.clone(), name: format!("dev-{}", &of.device_id[..4]), os: Os::current(), public_key: of.public_key, edge, last_addr: addr, layout_dirty: false }
+        PeerRecord {
+            id: of.device_id.clone(),
+            name: format!("dev-{}", &of.device_id[..4]),
+            os: Os::current(),
+            public_key: of.public_key,
+            edge,
+            last_addr: addr,
+            layout_dirty: false,
+        }
     }
 
     fn connected(e: &Event) -> bool {
@@ -1382,7 +1442,10 @@ mod tests {
         // The request is over: the right code no longer does anything.
         a.cmd(Command::EnterCode { code });
         let late: Vec<Event> = a.collect(2).into_iter().chain(b.collect(0)).collect();
-        assert!(!late.iter().any(|e| matches!(e, Event::Paired { .. } | Event::PairResult { ok: true, .. })), "{late:?}");
+        assert!(
+            !late.iter().any(|e| matches!(e, Event::Paired { .. } | Event::PairResult { ok: true, .. })),
+            "{late:?}"
+        );
         for n in [&a, &b] {
             assert_eq!(n.peer(), None);
             assert_eq!(n.saved_peer(), None);
@@ -1402,7 +1465,14 @@ mod tests {
         // A raw third machine gets PairRejected on the wire too.
         let mut s = TcpStream::connect(b.addr()).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let hello = Msg::Hello { version: VERSION, device_id: "00000000000000ff".into(), name: "x".into(), os: Os::Windows, udp_port: 1, intent: Intent::Pair };
+        let hello = Msg::Hello {
+            version: VERSION,
+            device_id: "00000000000000ff".into(),
+            name: "x".into(),
+            os: Os::Windows,
+            udp_port: 1,
+            intent: Intent::Pair,
+        };
         write_msg(&mut s, &hello).unwrap();
         assert!(matches!(read_msg(&mut s).unwrap(), Msg::Hello { .. }));
         assert_eq!(read_msg(&mut s).unwrap(), Msg::PairRejected);
@@ -1482,7 +1552,14 @@ mod tests {
         let b = start(large.clone(), Some(record(&small, None, Edge::Left)));
         let mut s = TcpStream::connect(b.addr()).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let hello = Msg::Hello { version: VERSION, device_id: small.device_id.clone(), name: "x".into(), os: Os::current(), udp_port: 1, intent: Intent::Resume };
+        let hello = Msg::Hello {
+            version: VERSION,
+            device_id: small.device_id.clone(),
+            name: "x".into(),
+            os: Os::current(),
+            udp_port: 1,
+            intent: Intent::Resume,
+        };
         write_msg(&mut s, &hello).unwrap();
         assert!(matches!(read_msg(&mut s).unwrap(), Msg::Hello { .. }));
         assert_eq!(read_msg(&mut s).unwrap(), Msg::Accepted);
@@ -1495,7 +1572,10 @@ mod tests {
         let a = start(small, Some(record(&large, Some(b.addr()), Edge::Right)));
         assert!(a.wait(10, connected).is_some(), "real peers must still connect");
         let evs: Vec<Event> = b.collect(1);
-        assert!(!evs.iter().any(|e| matches!(e, Event::TrustBroken { .. } | Event::Status { state: State::NeedsRepair })), "{evs:?}");
+        assert!(
+            !evs.iter().any(|e| matches!(e, Event::TrustBroken { .. } | Event::Status { state: State::NeedsRepair })),
+            "{evs:?}"
+        );
         assert_eq!(b.engine.connected.load(Ordering::SeqCst), 1);
     }
 
@@ -1506,7 +1586,14 @@ mod tests {
         let b = start(large.clone(), Some(record(&small, None, Edge::Left)));
         let mut s = TcpStream::connect(b.addr()).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let hello = Msg::Hello { version: VERSION, device_id: small.device_id.clone(), name: "x".into(), os: Os::current(), udp_port: 1, intent: Intent::Resume };
+        let hello = Msg::Hello {
+            version: VERSION,
+            device_id: small.device_id.clone(),
+            name: "x".into(),
+            os: Os::current(),
+            udp_port: 1,
+            intent: Intent::Resume,
+        };
         write_msg(&mut s, &hello).unwrap();
         assert!(matches!(read_msg(&mut s).unwrap(), Msg::Hello { .. }));
         assert_eq!(read_msg(&mut s).unwrap(), Msg::Accepted);
@@ -1568,7 +1655,10 @@ mod tests {
     fn layout_mirrors() {
         let (a, b) = paired_nodes();
         a.cmd(Command::SetEdge { edge: Edge::Bottom });
-        assert_eq!(b.wait(5, |e| matches!(e, Event::LayoutChanged { .. })), Some(Event::LayoutChanged { edge: Edge::Top }));
+        assert_eq!(
+            b.wait(5, |e| matches!(e, Event::LayoutChanged { .. })),
+            Some(Event::LayoutChanged { edge: Edge::Top })
+        );
         assert_eq!(b.peer().unwrap().edge, Edge::Top);
         assert_eq!(b.saved_peer().unwrap().edge, Edge::Top);
         assert_eq!(a.peer().unwrap().edge, Edge::Bottom);
@@ -1596,7 +1686,10 @@ mod tests {
     #[test]
     fn smaller_id_dials() {
         let (small, large) = ordered();
-        let (to_small, to_large) = (TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(), TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        let (to_small, to_large) = (
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+        );
         let _s = start(small.clone(), Some(record(&large, Some(to_large.local_addr().unwrap()), Edge::Left)));
         let _l = start(large.clone(), Some(record(&small, Some(to_small.local_addr().unwrap()), Edge::Right)));
         let accepts = |l: TcpListener, secs: u64| {
@@ -1639,7 +1732,14 @@ mod tests {
         // Replay it to B under small's identity.
         let mut s = TcpStream::connect(b.addr()).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let hello = Msg::Hello { version: VERSION, device_id: small.device_id.clone(), name: "x".into(), os: Os::current(), udp_port: 1, intent: Intent::Resume };
+        let hello = Msg::Hello {
+            version: VERSION,
+            device_id: small.device_id.clone(),
+            name: "x".into(),
+            os: Os::current(),
+            udp_port: 1,
+            intent: Intent::Resume,
+        };
         write_msg(&mut s, &hello).unwrap();
         assert!(matches!(read_msg(&mut s).unwrap(), Msg::Hello { .. }));
         assert_eq!(read_msg(&mut s).unwrap(), Msg::Accepted);
@@ -1666,16 +1766,26 @@ mod tests {
         for i in 0..10 {
             let mut s = TcpStream::connect(b.addr()).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let hello = Msg::Hello { version: VERSION, device_id: "00000000000000ee".into(), name: "x".into(), os: Os::Windows, udp_port: 1, intent: Intent::Pair };
+            let hello = Msg::Hello {
+                version: VERSION,
+                device_id: "00000000000000ee".into(),
+                name: "x".into(),
+                os: Os::Windows,
+                udp_port: 1,
+                intent: Intent::Pair,
+            };
             write_msg(&mut s, &hello).unwrap();
             assert!(matches!(read_msg(&mut s).unwrap(), Msg::Hello { .. }));
             assert_eq!(read_msg(&mut s).unwrap(), Msg::Accepted, "connection {i}");
-            let (_, out) = Spake2::<Ed25519Group>::start_symmetric(&Password::new(b"123456"), &SpakeIdentity::new(b"lkvm-pair-v6"));
+            let (_, out) = Spake2::<Ed25519Group>::start_symmetric(
+                &Password::new(b"123456"),
+                &SpakeIdentity::new(b"lkvm-pair-v6"),
+            );
             write_msg(&mut s, &Msg::PairSpake { msg: out }).unwrap();
             assert!(matches!(read_msg(&mut s).unwrap(), Msg::PairSpake { .. }));
             assert!(matches!(read_msg(&mut s).unwrap(), Msg::PairSealed { .. }));
             drop(s); // test the guess offline, never answer
-            // Wait until the responder is done with this request.
+                     // Wait until the responder is done with this request.
             assert!(b.wait(5, |e| matches!(e, Event::PairResult { .. })).is_some(), "connection {i}");
         }
         assert!(b.wait(5, |e| matches!(e, Event::PairingModeOff { .. })).is_some());
@@ -1693,7 +1803,10 @@ mod tests {
         assert!(b.peer().unwrap().layout_dirty);
         assert!(b.saved_peer().unwrap().layout_dirty, "the pending sync must survive a restart");
         let a = start(small.clone(), Some(record(&large, Some(b.addr()), Edge::Right)));
-        assert_eq!(a.wait(10, |e| matches!(e, Event::LayoutChanged { .. })), Some(Event::LayoutChanged { edge: Edge::Bottom }));
+        assert_eq!(
+            a.wait(10, |e| matches!(e, Event::LayoutChanged { .. })),
+            Some(Event::LayoutChanged { edge: Edge::Bottom })
+        );
         assert_eq!(a.peer().unwrap().edge, Edge::Bottom);
         thread::sleep(Duration::from_millis(500));
         assert_eq!(b.peer().unwrap().edge, Edge::Top);
@@ -1836,8 +1949,12 @@ mod tests {
         s.write_all(&body).unwrap();
         assert!(matches!(read_msg(&mut s).unwrap(), Msg::Hello { version: VERSION, .. }));
         assert!(read_msg(&mut s).is_err(), "connection must close");
-        assert_eq!(read_hello(&mut std::io::Cursor::new([&(body.len() as u32).to_be_bytes()[..], &body].concat())).unwrap_err().to_string(),
-            format!("peer runs an older version (protocol v5, this build v{VERSION}); update it"));
+        assert_eq!(
+            read_hello(&mut std::io::Cursor::new([&(body.len() as u32).to_be_bytes()[..], &body].concat()))
+                .unwrap_err()
+                .to_string(),
+            format!("peer runs an older version (protocol v5, this build v{VERSION}); update it")
+        );
         // Still serving: a pairing request is answered.
         let a = start(ident(), None);
         a.cmd(Command::Pair { id: None, addr: Some(b.addr().to_string()) });

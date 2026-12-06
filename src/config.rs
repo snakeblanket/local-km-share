@@ -316,7 +316,8 @@ mod tests {
         new.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), new);
         assert_eq!(Settings::load(&link).unwrap(), old);
-        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let names: Vec<_> =
+            std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert!(!names.iter().any(|n| n.to_string_lossy().ends_with(".tmp")), "{names:?}");
     }
 

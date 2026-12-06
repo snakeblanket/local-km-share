@@ -14,11 +14,25 @@ pub enum Button {
 /// Raw event reported by the global hook. Key codes are Windows virtual-key codes.
 #[derive(Clone, Copy, Debug)]
 pub enum RawEvent {
-    Move { x: i32, y: i32, dx: i32, dy: i32 },
+    Move {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
     /// Wheel movement in 1/120 notch units (Windows WHEEL_DELTA convention).
-    Scroll { sx: i32, sy: i32 },
-    Button { button: Button, down: bool },
-    Key { vk: u16, down: bool },
+    Scroll {
+        sx: i32,
+        sy: i32,
+    },
+    Button {
+        button: Button,
+        down: bool,
+    },
+    Key {
+        vk: u16,
+        down: bool,
+    },
 }
 
 /// Receives hooked events. Return `true` to swallow the event (block it locally).
@@ -147,13 +161,7 @@ impl Desktop {
             Edge::Top => r.y == b.y,
             Edge::Bottom => r.bottom() == b.bottom(),
         };
-        let s = self
-            .screens
-            .iter()
-            .filter(|r| touches(r))
-            .min_by_key(|r| r.dist2(tx, ty))
-            .copied()
-            .unwrap_or(*b);
+        let s = self.screens.iter().filter(|r| touches(r)).min_by_key(|r| r.dist2(tx, ty)).copied().unwrap_or(*b);
         let (x, y) = s.clamp(tx, ty);
         let inset_x = inset.min(s.w / 2);
         let inset_y = inset.min(s.h / 2);
@@ -172,12 +180,7 @@ impl Desktop {
         if self.screens.iter().any(|r| r.contains(tx, ty)) {
             return (tx, ty);
         }
-        let cur = self
-            .screens
-            .iter()
-            .min_by_key(|r| r.dist2(from.0, from.1))
-            .copied()
-            .unwrap_or(self.bounds);
+        let cur = self.screens.iter().min_by_key(|r| r.dist2(from.0, from.1)).copied().unwrap_or(self.bounds);
         cur.clamp(tx, ty)
     }
 }
@@ -217,10 +220,7 @@ mod tests {
 
     /// MacBook (1680x1050) left of a main 1920x1080 display, like the user's setup.
     fn two_displays() -> Desktop {
-        Desktop::new(vec![
-            Rect { x: 0, y: 0, w: 1920, h: 1080 },
-            Rect { x: -1680, y: 0, w: 1680, h: 1050 },
-        ])
+        Desktop::new(vec![Rect { x: 0, y: 0, w: 1920, h: 1080 }, Rect { x: -1680, y: 0, w: 1680, h: 1050 }])
     }
 
     #[test]

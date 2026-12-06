@@ -5,8 +5,8 @@ use super::theme::{palette, Palette};
 use crate::input::Edge;
 use crate::protocol::Os;
 use eframe::egui::{
-    self, Align2, Button, Color32, CursorIcon, FontFamily, FontId, Frame, Rect, Response,
-    RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2,
+    self, Align2, Button, Color32, CursorIcon, FontFamily, FontId, Frame, Rect, Response, RichText, Sense, Shape,
+    Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2,
 };
 
 fn colors(ui: &Ui) -> Palette {
@@ -104,11 +104,8 @@ pub fn code_boxes(ui: &mut Ui, code: &mut String, enabled: bool) -> Response {
     for i in 0..BOXES {
         let min = rect.min + egui::vec2(i as f32 * (box_w + gap), 0.0);
         let cell = Rect::from_min_size(min, egui::vec2(box_w, box_h));
-        let stroke = if focused && i == caret {
-            Stroke::new(2.0, c.accent)
-        } else {
-            visuals.widgets.noninteractive.bg_stroke
-        };
+        let stroke =
+            if focused && i == caret { Stroke::new(2.0, c.accent) } else { visuals.widgets.noninteractive.bg_stroke };
         painter.rect_filled(cell, 8, visuals.extreme_bg_color);
         painter.rect_stroke(cell, 8, stroke, StrokeKind::Inside);
         if let Some(d) = digits.next() {

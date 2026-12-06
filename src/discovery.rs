@@ -1,4 +1,3 @@
-
 //! LAN discovery over mDNS/DNS-SD (`_lkvm._tcp.local.`). All TXT data from the network is untrusted.
 
 use crate::identity::Identity;
@@ -168,10 +167,24 @@ struct Tracker {
 
 impl Tracker {
     fn new(my_id: &str) -> Tracker {
-        Tracker { my_id: my_id.into(), by_fullname: HashMap::new(), fullnames: HashMap::new(), known: HashMap::new(), seen_at: HashMap::new(), clock: 0, lost_pending: HashSet::new() }
+        Tracker {
+            my_id: my_id.into(),
+            by_fullname: HashMap::new(),
+            fullnames: HashMap::new(),
+            known: HashMap::new(),
+            seen_at: HashMap::new(),
+            clock: 0,
+            lost_pending: HashSet::new(),
+        }
     }
 
-    fn resolved(&mut self, fullname: &str, get: impl Fn(&str) -> Option<String>, addrs: &[IpAddr], port: u16) -> Vec<Seen> {
+    fn resolved(
+        &mut self,
+        fullname: &str,
+        get: impl Fn(&str) -> Option<String>,
+        addrs: &[IpAddr],
+        port: u16,
+    ) -> Vec<Seen> {
         let Some(ip) = pick_addr(addrs) else {
             // Nothing dialable any more: treat as removed.
             return self.removed(fullname);
@@ -225,10 +238,7 @@ impl Tracker {
     /// `Lost` events that were dropped earlier and are still due.
     fn stale(&mut self) -> Vec<Seen> {
         let ids: Vec<String> = self.lost_pending.drain().collect();
-        ids.into_iter()
-            .filter(|id| !self.fullnames.contains_key(id))
-            .map(|id| Seen::Lost { id })
-            .collect()
+        ids.into_iter().filter(|id| !self.fullnames.contains_key(id)).map(|id| Seen::Lost { id }).collect()
     }
 
     /// Undo the bookkeeping of an event that could not be delivered so it is emitted again.
@@ -249,9 +259,24 @@ impl Tracker {
 fn pick_addr(addrs: &[IpAddr]) -> Option<IpAddr> {
     let rank = |a: &IpAddr| -> Option<u8> {
         match a {
-            IpAddr::V4(v) if v.is_loopback() || v.is_unspecified() || v.is_link_local() || v.is_multicast() || v.is_broadcast() => None,
+            IpAddr::V4(v)
+                if v.is_loopback()
+                    || v.is_unspecified()
+                    || v.is_link_local()
+                    || v.is_multicast()
+                    || v.is_broadcast() =>
+            {
+                None
+            }
             IpAddr::V4(v) => Some(if v.is_private() { 0 } else { 1 }),
-            IpAddr::V6(v) if v.is_loopback() || v.is_unspecified() || v.is_multicast() || (v.segments()[0] & 0xffc0) == 0xfe80 => None,
+            IpAddr::V6(v)
+                if v.is_loopback()
+                    || v.is_unspecified()
+                    || v.is_multicast()
+                    || (v.segments()[0] & 0xffc0) == 0xfe80 =>
+            {
+                None
+            }
             IpAddr::V6(_) => Some(2),
         }
     };
@@ -293,12 +318,7 @@ mod tests {
         let ok = parse(&[("v", "6"), ("id", ID), ("name", "Desk"), ("os", "MacOS")]);
         assert_eq!(
             ok,
-            Some(Seen::Found {
-                id: ID.into(),
-                name: "Desk".into(),
-                os: Os::MacOS,
-                addr: SocketAddr::new(IP, 24800)
-            })
+            Some(Seen::Found { id: ID.into(), name: "Desk".into(), os: Os::MacOS, addr: SocketAddr::new(IP, 24800) })
         );
         assert!(parse(&[("v", "6"), ("name", "x"), ("os", "MacOS")]).is_none(), "missing id");
         assert!(parse(&[("v", "5"), ("id", ID), ("os", "MacOS")]).is_none(), "wrong version");

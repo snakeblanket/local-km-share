@@ -5,7 +5,7 @@
 //!
 //! * `LOCAL`       its own input stays here.
 //! * `FORWARDING`  its cursor crossed `edge`: its input goes to the other machine and is
-//!                 swallowed here (cursor locked).
+//!   swallowed here (cursor locked).
 //! * `CONTROLLED`  the other machine's input is injected here.
 //!
 //! ```text
@@ -323,7 +323,8 @@ impl Peer {
             if self.gen.load(Ordering::SeqCst) != gen || self.hook.lock().unwrap().link.is_none() {
                 return; // session over; dropping `tcp` lets its writer finish
             }
-            let silent = self.now_ms().saturating_sub(self.udp_seen.load(Ordering::Relaxed)) > UDP_SILENCE.as_millis() as u64;
+            let silent =
+                self.now_ms().saturating_sub(self.udp_seen.load(Ordering::Relaxed)) > UDP_SILENCE.as_millis() as u64;
             if silent == blocked {
                 continue;
             }

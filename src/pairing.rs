@@ -71,13 +71,12 @@ pub fn initiate<S: Read + Write>(s: &mut S, me: &Introduce, code: &str) -> Resul
 /// Ordering (identical on both sides, so neither waits on the other before writing):
 /// 1. both send `PairSpake`, then both read the peer's;
 /// 2. both send `PairSealed`, then both read the peer's.
+///
 /// Each message is small, so the writes complete into the TCP buffers without a reader.
 /// Never put the code or derived keys into an error.
 fn exchange<S: Read + Write>(s: &mut S, me: &Introduce, code: &str, initiator: bool) -> Result<Introduce, PairError> {
-    let (spake, out) = Spake2::<Ed25519Group>::start_symmetric(
-        &Password::new(code.as_bytes()),
-        &SpakeIdentity::new(SPAKE_ID),
-    );
+    let (spake, out) =
+        Spake2::<Ed25519Group>::start_symmetric(&Password::new(code.as_bytes()), &SpakeIdentity::new(SPAKE_ID));
     write_msg(s, &Msg::PairSpake { msg: out })?;
     let theirs = match read_msg(s)? {
         Msg::PairSpake { msg } => msg,
@@ -91,13 +90,20 @@ fn exchange<S: Read + Write>(s: &mut S, me: &Introduce, code: &str, initiator: b
 }
 
 /// Everything after the peer's `PairSpake` was received.
-fn finish<S: Read + Write>(s: &mut S, me: &Introduce, spake: Spake2<Ed25519Group>, theirs: &[u8], initiator: bool) -> Result<Introduce, PairError> {
+fn finish<S: Read + Write>(
+    s: &mut S,
+    me: &Introduce,
+    spake: Spake2<Ed25519Group>,
+    theirs: &[u8],
+    initiator: bool,
+) -> Result<Introduce, PairError> {
     let shared = spake.finish(theirs).map_err(|_| PairError::Protocol("invalid SPAKE2 message".into()))?;
     // One key per direction, so a reflected message (our own sealed Introduce echoed back)
     // does not decrypt.
     let hk = Hkdf::<Sha256>::new(None, &shared);
     let (mut k_i2r, mut k_r2i) = ([0u8; 32], [0u8; 32]);
-    hk.expand(SEAL_I2R, &mut k_i2r).and_then(|_| hk.expand(SEAL_R2I, &mut k_r2i))
+    hk.expand(SEAL_I2R, &mut k_i2r)
+        .and_then(|_| hk.expand(SEAL_R2I, &mut k_r2i))
         .map_err(|_| PairError::Protocol("key derivation failed".into()))?;
     let (send_key, recv_key) = if initiator { (k_i2r, k_r2i) } else { (k_r2i, k_i2r) };
     let seal = ChaCha20Poly1305::new(Key::from_slice(&send_key));
@@ -152,7 +158,12 @@ mod tests {
     }
 
     fn intro(n: u8) -> Introduce {
-        Introduce { device_id: format!("dev{n}"), name: format!("name{n}"), os: if n == 0 { Os::Windows } else { Os::MacOS }, public_key: [n; 32] }
+        Introduce {
+            device_id: format!("dev{n}"),
+            name: format!("name{n}"),
+            os: if n == 0 { Os::Windows } else { Os::MacOS },
+            public_key: [n; 32],
+        }
     }
 
     fn run(code_a: &'static str, code_b: &'static str) -> (Result<Introduce, PairError>, Result<Introduce, PairError>) {
@@ -253,7 +264,14 @@ mod tests {
             let first_is_spake = matches!(first, Msg::PairSpake { .. });
             let mut s = scripted(&[first]);
             let r = respond(&mut s, &intro(1), "123456");
-            assert!(if first_is_spake { matches!(r, Err(PairError::AfterSpake(_))) } else { matches!(r, Err(PairError::Protocol(_))) }, "{r:?}");
+            assert!(
+                if first_is_spake {
+                    matches!(r, Err(PairError::AfterSpake(_)))
+                } else {
+                    matches!(r, Err(PairError::Protocol(_)))
+                },
+                "{r:?}"
+            );
         }
         // Garbage that is not even a frame.
         let mut s = Echo(vec![0xff; 16].into());
