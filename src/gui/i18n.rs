@@ -189,6 +189,7 @@ tr! {
     RestartEngine => ("엔진 다시 시작", "Restart engine"),
     FirewallFix => ("방화벽 자동 설정", "Set up firewall"),
     FirewallDone => ("방화벽 규칙을 추가했어요", "Firewall rule added"),
+    FirewallFailed => ("방화벽 규칙을 추가하지 못했어요", "Couldn't add the firewall rule"),
     OpenPermissions => ("권한 설정 열기", "Open permission settings"),
     DeviceId => ("기기 ID", "Device ID"),
     EngineFailed => ("엔진이 계속 멈춰요. 아래 로그를 확인하세요.", "The engine keeps stopping. Check the log below."),

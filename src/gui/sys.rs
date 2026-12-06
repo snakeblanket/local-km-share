@@ -20,13 +20,18 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// How long a permission probe may take before it is killed and counts as failed.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// What to assume about permissions when nothing better is known (only for the very
+/// first startup decision): all false on macOS, all true elsewhere.
+pub fn default_permissions() -> PermissionStatus {
+    let granted = !cfg!(target_os = "macos");
+    PermissionStatus { accessibility: granted, input_monitoring: granted }
+}
+
 /// Runs `<exe> --check-permissions` in a fresh process (macOS only reports
 /// Input Monitoring grants to new processes), killed after `PROBE_TIMEOUT`.
-/// Failure: all false on macOS, all true elsewhere.
-pub fn probe_permissions() -> PermissionStatus {
-    let fallback = !cfg!(target_os = "macos");
-    let fail = PermissionStatus { accessibility: fallback, input_monitoring: fallback };
-    let Ok(exe) = std::env::current_exe() else { return fail };
+/// `None` (unknown) when it fails, times out or prints no status.
+pub fn probe_permissions() -> Option<PermissionStatus> {
+    let exe = std::env::current_exe().ok()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--check-permissions");
     #[cfg(windows)]
@@ -34,11 +39,16 @@ pub fn probe_permissions() -> PermissionStatus {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let Some(out) = run_bounded(cmd, PROBE_TIMEOUT) else {
+    let out = run_bounded(cmd, PROBE_TIMEOUT);
+    if out.is_none() {
         log::warn!("permission probe failed or took longer than {PROBE_TIMEOUT:?}");
-        return fail;
-    };
-    out.lines().rev().find_map(|l| serde_json::from_str::<PermissionStatus>(l.trim()).ok()).unwrap_or(fail)
+    }
+    parse_probe(out.as_deref())
+}
+
+/// The status in a probe's output (its last JSON line); `None` when there is none.
+fn parse_probe(out: Option<&str>) -> Option<PermissionStatus> {
+    out?.lines().rev().find_map(|l| serde_json::from_str::<PermissionStatus>(l.trim()).ok())
 }
 
 /// Runs `cmd` and returns its stdout, or `None` when it cannot start or is still running
@@ -173,21 +183,50 @@ pub fn set_autostart(on: bool) -> Result<()> {
     }
 }
 
-/// Windows: re-adds the inbound firewall rule elevated (UAC prompt).
+/// Windows: re-adds the inbound firewall rule elevated (UAC prompt) and waits for it,
+/// so call it off the UI thread. Fails when the prompt is declined or netsh fails.
 pub fn fix_firewall() -> Result<()> {
     #[cfg(windows)]
     {
         use windows::core::{w, PCWSTR};
-        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+        use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+        use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
         use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
         let exe = std::env::current_exe()?;
         let params: Vec<u16> = format!("/c {}", firewall_cmdline(&exe)).encode_utf16().chain(Some(0)).collect();
-        let h = unsafe {
-            ShellExecuteW(None, w!("runas"), w!("cmd.exe"), PCWSTR(params.as_ptr()), PCWSTR::null(), SW_HIDE)
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb: w!("runas"),
+            lpFile: w!("cmd.exe"),
+            lpParameters: PCWSTR(params.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
         };
-        // Per the ShellExecute contract, values > 32 mean success.
-        if (h.0 as isize) <= 32 {
-            anyhow::bail!("firewall elevation was cancelled or failed (code {})", h.0 as isize);
+        // ShellExecuteEx may hand off to shell extensions, which need COM on this thread.
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let launched = unsafe { ShellExecuteExW(&mut info) };
+        if com.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        // A declined UAC prompt fails here (ERROR_CANCELLED).
+        launched.map_err(|e| anyhow::anyhow!("firewall elevation was cancelled or failed: {e}"))?;
+        let process = info.hProcess;
+        if process.is_invalid() {
+            anyhow::bail!("firewall command started without a process handle");
+        }
+        let mut code = 0u32;
+        let waited = unsafe {
+            WaitForSingleObject(process, INFINITE);
+            let r = GetExitCodeProcess(process, &mut code);
+            let _ = CloseHandle(process);
+            r
+        };
+        waited.map_err(|e| anyhow::anyhow!("reading the firewall command's result: {e}"))?;
+        if code != 0 {
+            anyhow::bail!("netsh failed (exit code {code})");
         }
     }
     Ok(())
@@ -375,6 +414,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         assert!(freed, "lock released");
+    }
+
+    /// A probe that fails or prints no status is unknown, not "no permissions".
+    #[test]
+    fn probe_output_parsing() {
+        assert_eq!(parse_probe(None), None);
+        assert_eq!(parse_probe(Some("")), None);
+        assert_eq!(parse_probe(Some("garbage\n")), None);
+        assert_eq!(
+            parse_probe(Some("log line\n{\"accessibility\":true,\"input_monitoring\":false}\n")),
+            Some(PermissionStatus { accessibility: true, input_monitoring: false })
+        );
     }
 
     /// I-6: a permission probe that hangs is killed and counts as failed.

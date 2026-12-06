@@ -27,14 +27,26 @@ pub fn parse_line(line: &str) -> Incoming {
     }
 }
 
+/// A line tagged with the generation of the engine process it came from.
+pub type Tagged = (u64, Incoming);
+
+/// Whether a line from engine generation `gen` still counts while `live` is the running
+/// engine's generation (`None`: none runs). Events from an older (or stopped) engine are
+/// dropped, so they cannot change the state of a newer one; log lines are always kept.
+pub fn is_current(live: Option<u64>, gen: u64, msg: &Incoming) -> bool {
+    matches!(msg, Incoming::Line(_)) || live == Some(gen)
+}
+
 pub struct EngineProcess {
     child: Child,
     stdin: Option<ChildStdin>,
+    generation: u64,
 }
 
-/// Forwards each line of `r` (lossy UTF-8, trailing newline removed) until EOF. `events`
-/// parses JSON events; otherwise every line is a log line. Calls `wake` after each line.
-fn pump(r: impl Read + Send + 'static, events: bool, tx: Sender<Incoming>, wake: Arc<dyn Fn() + Send + Sync>) {
+/// Forwards each line of `r` (lossy UTF-8, trailing newline removed), tagged with `gen`,
+/// until EOF. `events` parses JSON events; otherwise every line is a log line. Calls
+/// `wake` after each line.
+fn pump(r: impl Read + Send + 'static, events: bool, gen: u64, tx: Sender<Tagged>, wake: Arc<dyn Fn() + Send + Sync>) {
     let _ = thread::Builder::new().name("engine-pipe".into()).spawn(move || {
         let mut r = BufReader::new(r);
         let mut buf = Vec::new();
@@ -50,7 +62,7 @@ fn pump(r: impl Read + Send + 'static, events: bool, tx: Sender<Incoming>, wake:
                 continue;
             }
             let msg = if events { parse_line(line) } else { Incoming::Line(line.to_string()) };
-            if tx.send(msg).is_err() {
+            if tx.send((gen, msg)).is_err() {
                 break;
             }
             wake();
@@ -59,9 +71,14 @@ fn pump(r: impl Read + Send + 'static, events: bool, tx: Sender<Incoming>, wake:
 }
 
 impl EngineProcess {
-    /// Starts the engine with `config`. Its lines arrive on `tx`; `wake` runs after each
-    /// one (e.g. to repaint the GUI).
-    pub fn spawn(config: &Path, tx: Sender<Incoming>, wake: impl Fn() + Send + Sync + 'static) -> Result<EngineProcess> {
+    /// Starts the engine with `config` as generation `generation`. Its lines arrive on
+    /// `tx` tagged with it; `wake` runs after each one (e.g. to repaint the GUI).
+    pub fn spawn(
+        config: &Path,
+        generation: u64,
+        tx: Sender<Tagged>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<EngineProcess> {
         let exe = std::env::current_exe().context("locating own executable")?;
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--config").arg(config).arg("--supervised");
@@ -75,12 +92,17 @@ impl EngineProcess {
         let stdin = child.stdin.take();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         if let Some(out) = child.stdout.take() {
-            pump(out, true, tx.clone(), wake.clone());
+            pump(out, true, generation, tx.clone(), wake.clone());
         }
         if let Some(err) = child.stderr.take() {
-            pump(err, false, tx, wake);
+            pump(err, false, generation, tx, wake);
         }
-        Ok(EngineProcess { child, stdin })
+        Ok(EngineProcess { child, stdin, generation })
+    }
+
+    /// The generation this process was started as.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Writes one command line.
@@ -148,6 +170,24 @@ mod tests {
         assert!(matches!(parse_line(r#"{"type":"Unpaired"}"#), Incoming::Event(Event::Unpaired)));
         assert!(matches!(parse_line("INFO conn: hello"), Incoming::Line(l) if l == "INFO conn: hello"));
         assert!(matches!(parse_line(r#"{"type":"Nope"}"#), Incoming::Line(_)));
+    }
+
+    /// M-1: lines carry their engine's generation, and events from an older engine (or
+    /// one already stopped) are dropped while its log lines are kept.
+    #[test]
+    fn stale_engine_events_are_dropped() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = "{\"type\":\"Unpaired\"}\nhello\n";
+        pump(std::io::Cursor::new(out), true, 7, tx, Arc::new(|| {}));
+        let got: Vec<Tagged> = rx.iter().collect(); // the pump drops `tx` at EOF
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|(g, _)| *g == 7));
+        let (old_ev, old_line) = (&got[0].1, &got[1].1);
+        assert!(matches!(old_ev, Incoming::Event(Event::Unpaired)));
+        assert!(is_current(Some(7), 7, old_ev));
+        assert!(!is_current(Some(8), 7, old_ev), "an event from before the restart");
+        assert!(!is_current(None, 7, old_ev), "an event after the engine was marked down");
+        assert!(is_current(Some(8), 7, old_line), "log lines are kept");
     }
 
     #[test]

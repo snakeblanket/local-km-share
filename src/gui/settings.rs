@@ -10,6 +10,7 @@ use crate::config::{Language, Prefs};
 use crate::keymap::{LangKey, MacMod, ModMap};
 use crate::protocol::Os;
 use eframe::egui::{self, Align, Layout, RichText, ScrollArea, TextEdit, Ui};
+use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
 const SIDEBAR_WIDTH: f32 = 150.0;
@@ -31,6 +32,8 @@ pub struct SettingsUi {
     autostart_error: Option<String>,
     /// The last [Set up firewall] result.
     firewall: Option<Result<(), String>>,
+    /// A [Set up firewall] still running (waiting for UAC and netsh) on its own thread.
+    firewall_job: Option<Receiver<Result<(), String>>>,
     /// [Restart engine] was clicked; taken by the shell.
     restart: bool,
     /// The edge margin while it is being dragged or typed; sent when that ends.
@@ -354,19 +357,40 @@ fn troubleshoot(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi) {
         if secondary(ui, T::RestartEngine.s(lang)).clicked() {
             st.restart = true;
         }
-        if cfg!(windows) && secondary(ui, T::FirewallFix.s(lang)).clicked() {
-            st.firewall = Some(sys::fix_firewall().map_err(|e| format!("{e:#}")));
+        let fixing = st.firewall_job.is_some();
+        if cfg!(windows) && ui.add_enabled_ui(!fixing, |ui| secondary(ui, T::FirewallFix.s(lang))).inner.clicked() {
+            let (tx, rx) = mpsc::channel();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(sys::fix_firewall().map_err(|e| format!("{e:#}")));
+                ctx.request_repaint();
+            });
+            st.firewall = None;
+            st.firewall_job = Some(rx);
         }
         if cfg!(target_os = "macos") && secondary(ui, T::OpenPermissions.s(lang)).clicked() {
             crate::platform::open_permission_settings(crate::platform::Perm::Accessibility);
         }
     });
+    if let Some(rx) = &st.firewall_job {
+        match rx.try_recv() {
+            Ok(r) => {
+                st.firewall = Some(r);
+                st.firewall_job = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                st.firewall = Some(Err("firewall command ended without a result".into()));
+                st.firewall_job = None;
+            }
+        }
+    }
     match &st.firewall {
         Some(Ok(())) => {
             ui.label(RichText::new(T::FirewallDone.s(lang)).color(c.ok));
         }
         Some(Err(e)) => {
-            ui.label(RichText::new(e).color(c.danger));
+            ui.label(RichText::new(T::FirewallFailed.s(lang)).color(c.danger)).on_hover_text(e);
         }
         None => {}
     }

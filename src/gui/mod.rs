@@ -17,7 +17,7 @@ use crate::ipc::{Command, PeerSummary};
 use crate::platform::PermissionStatus;
 use anyhow::{anyhow, Result};
 use eframe::egui;
-use engine::{EngineProcess, Incoming, RestartPolicy};
+use engine::{is_current, EngineProcess, Incoming, RestartPolicy, Tagged};
 use i18n::{fill, Lang, T};
 use model::{Action, Confirm, Model, Screen};
 use onboarding::OnboardingUi;
@@ -29,8 +29,10 @@ use tray::{tray_view, Tray, TrayItem};
 
 const ONBOARDING_SIZE: [f32; 2] = [520.0, 460.0];
 const SETTINGS_SIZE: [f32; 2] = [680.0, 480.0];
-/// How often permissions are re-checked while the permissions step is shown.
+/// How often permissions are re-checked while they are missing and the window is shown.
 const PROBE_EVERY: Duration = Duration::from_millis(1500);
+/// The longest wait between re-checks while the window is hidden.
+const PROBE_MAX: Duration = Duration::from_secs(30);
 
 fn config_path() -> PathBuf {
     config::config_dir().join("config.toml")
@@ -47,10 +49,33 @@ fn window_size(s: Screen) -> [f32; 2] {
     }
 }
 
-/// Permissions are re-checked (every `PROBE_EVERY`) while they are missing and no engine
+/// Permissions are re-checked (see `next_probe_interval`) while they are missing and no engine
 /// runs, whether or not the guide is shown.
 fn needs_reprobe(perms: PermissionStatus, engine_running: bool) -> bool {
     !perms_ok(perms) && !engine_running
+}
+
+/// The wait before the next re-probe, after one that waited `prev`: `PROBE_EVERY` while
+/// the window is shown; while it is hidden, doubling up to `PROBE_MAX`.
+fn next_probe_interval(prev: Duration, window_hidden: bool) -> Duration {
+    if window_hidden {
+        (prev * 2).clamp(PROBE_EVERY, PROBE_MAX)
+    } else {
+        PROBE_EVERY
+    }
+}
+
+/// Sends `cmds` in order through `send`, stopping at the first failure. On failure returns
+/// the error and whether prefs were among the commands not delivered (the failed one
+/// included), so they can be written to config.toml instead.
+fn send_all(cmds: Vec<Command>, mut send: impl FnMut(&Command) -> std::io::Result<()>) -> Result<(), (std::io::Error, bool)> {
+    for (i, c) in cmds.iter().enumerate() {
+        if let Err(e) = send(c) {
+            let prefs = cmds[i..].iter().any(|c| matches!(c, Command::UpdatePrefs { .. }));
+            return Err((e, prefs));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -94,7 +119,8 @@ pub fn run() -> Result<()> {
             (Settings::default(), Some(format!("{} ({e:#})", path.display())))
         }
     };
-    let perms = sys::probe_permissions();
+    // Only here does an unknown result (a slow or failed probe) fall back to a default.
+    let perms = sys::probe_permissions().unwrap_or_else(sys::default_permissions);
     let peer = settings.peer.as_ref().map(|p| PeerSummary { id: p.id.clone(), name: p.name.clone(), os: p.os, edge: p.edge });
     let mut model = Model::new(Prefs::of(&settings), peer, perms_ok(perms));
     model.error = load_error.clone();
@@ -125,14 +151,18 @@ struct App {
     /// config.toml was read; false means it is broken: no engine, and nothing is written.
     config_ok: bool,
     perms: PermissionStatus,
-    /// A permission probe running on a background thread.
-    probe: Option<Receiver<PermissionStatus>>,
+    /// A permission probe running on a background thread (`None` from it: unknown).
+    probe: Option<Receiver<Option<PermissionStatus>>>,
     last_probe: Instant,
+    /// The wait between re-probes; grows while the window is hidden.
+    probe_every: Duration,
     /// The engine exited by itself; handled once the permission probe returns.
     exit_pending: bool,
     engine: Option<EngineProcess>,
-    engine_tx: Sender<Incoming>,
-    engine_rx: Receiver<Incoming>,
+    /// The generation of the last engine started; lines are tagged with theirs.
+    engine_gen: u64,
+    engine_tx: Sender<Tagged>,
+    engine_rx: Receiver<Tagged>,
     restarts: RestartPolicy,
     instance: Receiver<()>,
     tray: Option<Tray>,
@@ -172,8 +202,10 @@ impl App {
             perms,
             probe: None,
             last_probe: Instant::now(),
+            probe_every: PROBE_EVERY,
             exit_pending: false,
             engine: None,
+            engine_gen: 0,
             engine_tx,
             engine_rx,
             restarts: RestartPolicy::default(),
@@ -201,7 +233,8 @@ impl App {
             return;
         }
         let ctx = self.ctx.clone();
-        match EngineProcess::spawn(&self.path, self.engine_tx.clone(), move || ctx.request_repaint()) {
+        self.engine_gen += 1;
+        match EngineProcess::spawn(&self.path, self.engine_gen, self.engine_tx.clone(), move || ctx.request_repaint()) {
             Ok(e) => {
                 self.engine = Some(e);
                 self.model.error = None; // a fresh start clears an earlier spawn or restart failure
@@ -223,9 +256,13 @@ impl App {
             }
             return;
         };
-        for c in cmds {
-            if let Err(e) = engine.send(&c) {
-                log::warn!("sending {c:?} to the engine: {e}");
+        if let Err((e, prefs_unsent)) = send_all(cmds, |c| engine.send(c)) {
+            // It died before `poll_engine` noticed: down at once, so nothing more is lost.
+            log::warn!("sending to the engine: {e}");
+            self.engine_down(format!("engine stopped taking commands ({e})"));
+            if prefs_unsent {
+                let p = self.model.prefs.clone();
+                self.save_prefs(&p); // no engine now: written directly
             }
         }
     }
@@ -285,6 +322,11 @@ impl App {
             }
         };
         self.probe = None;
+        let Some(result) = result else {
+            // Unknown (slow or failed probe): keep the current state and screen; the next
+            // re-probe tries again (also for a pending engine exit).
+            return;
+        };
         self.perms = result;
         let ok = perms_ok(result);
         if self.exit_pending {
@@ -338,10 +380,18 @@ impl App {
     /// An engine that exited by itself: re-check permissions, then restart or ask for them.
     fn poll_engine(&mut self) {
         let Some(status) = self.engine.as_mut().and_then(|e| e.exited()) else { return };
-        self.engine = None;
-        self.model.push_log(format!("engine exited ({status})"));
-        // Down at once: nothing is shown as connected, and prefs set before the probe
-        // returns are written directly.
+        self.engine_down(format!("engine exited ({status})"));
+    }
+
+    /// The engine is gone (it exited, or its stdin broke): re-check permissions, then
+    /// restart it or ask for them.
+    fn engine_down(&mut self, why: String) {
+        if let Some(e) = self.engine.take() {
+            e.stop(); // returns at once when it has exited
+        }
+        self.model.push_log(why);
+        // Down at once: nothing is shown as connected, its late events are dropped, and
+        // prefs set before the probe returns are written directly.
         self.model.act(Action::EngineExited { permissions_ok: true }, Instant::now());
         self.exit_pending = true;
         self.probe = None; // a probe started before the exit may be stale
@@ -367,11 +417,22 @@ impl App {
     }
 
     fn quit(&mut self) {
+        self.shut_down();
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Before quitting: stops the engine, then writes edits still pending in the settings
+    /// (a name being typed, an edge margin being dragged) to config.toml directly, since
+    /// the stopped engine can no longer persist them.
+    fn shut_down(&mut self) {
         self.quitting = true;
+        let pending = self.settings.commit_pending(&self.model);
         if let Some(e) = self.engine.take() {
             e.stop();
         }
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if let Some(a) = pending {
+            self.act(a); // no engine: `save_prefs`
+        }
     }
 
     /// Shows, hides and sizes the window to match the model's screen.
@@ -434,7 +495,12 @@ impl eframe::App for App {
     /// events are handled.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
-        while let Ok(msg) = self.engine_rx.try_recv() {
+        let live = self.engine.as_ref().map(EngineProcess::generation);
+        while let Ok((gen, msg)) = self.engine_rx.try_recv() {
+            if !is_current(live, gen, &msg) {
+                log::debug!("dropped an event from an earlier engine: {msg:?}");
+                continue;
+            }
             match msg {
                 Incoming::Event(ev) => self.model.apply(ev, now),
                 Incoming::Line(line) => self.model.push_log(line),
@@ -453,25 +519,27 @@ impl eframe::App for App {
         }
         self.poll_engine();
         self.poll_probe();
-        if !self.exit_pending
-            && needs_reprobe(self.perms, self.engine.is_some())
-            && self.last_probe.elapsed() >= PROBE_EVERY
+        let hidden = self.model.screen == Screen::Hidden;
+        if !hidden {
+            self.probe_every = PROBE_EVERY;
+        }
+        if (self.exit_pending || needs_reprobe(self.perms, self.engine.is_some()))
+            && self.probe.is_none()
+            && self.last_probe.elapsed() >= self.probe_every
         {
+            self.probe_every = next_probe_interval(self.probe_every, hidden);
             self.start_probe();
         }
 
         // Red X: hide to the tray; quitting happens only from the tray menu. Without a
         // tray icon there is nothing to quit (or reopen) from, so closing quits.
         if ctx.input(|i| i.viewport().close_requested()) {
+            if self.tray.is_none() {
+                self.shut_down();
+                return;
+            }
             if let Some(a) = self.settings.commit_pending(&self.model) {
                 self.act(a); // a device name still being typed
-            }
-            if self.tray.is_none() {
-                self.quitting = true;
-                if let Some(e) = self.engine.take() {
-                    e.stop();
-                }
-                return;
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.act(Action::CloseWindow);
@@ -543,6 +611,42 @@ mod tests {
         assert!(needs_reprobe(PART, false));
         assert!(!needs_reprobe(ALL, false));
         assert!(!needs_reprobe(PART, true));
+    }
+
+    /// M-4: re-probes back off toward 30 s while the window is hidden, and are every
+    /// 1.5 s again once it is shown.
+    #[test]
+    fn probe_interval_backs_off_while_hidden() {
+        let mut d = PROBE_EVERY;
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            d = next_probe_interval(d, true);
+            seen.push(d.as_millis());
+        }
+        assert_eq!(seen, [3000, 6000, 12000, 24000, 30000, 30000, 30000, 30000]);
+        assert_eq!(next_probe_interval(PROBE_MAX, false), PROBE_EVERY);
+        assert_eq!(next_probe_interval(PROBE_EVERY, false), PROBE_EVERY);
+    }
+
+    /// A write to a dead engine stops at once and reports prefs that did not get through.
+    #[test]
+    fn send_all_reports_unsent_prefs() {
+        let prefs = Command::UpdatePrefs { prefs: Prefs::of(&Settings::default()) };
+        let broken = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        let mut sent = 0;
+        let r = send_all(vec![Command::CancelPair, prefs.clone()], |_| {
+            sent += 1;
+            Err(broken())
+        });
+        assert!(matches!(r, Err((_, true))));
+        assert_eq!(sent, 1, "nothing more is written after a failure");
+        let mut n = 0;
+        let r = send_all(vec![prefs.clone(), Command::CancelPair], |_| {
+            n += 1;
+            if n == 2 { Err(broken()) } else { Ok(()) }
+        });
+        assert!(matches!(r, Err((_, false))), "the prefs got through");
+        assert!(send_all(vec![prefs], |_| Ok(())).is_ok());
     }
 
     #[test]
