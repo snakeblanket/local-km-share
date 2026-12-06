@@ -37,11 +37,11 @@ pub struct TrayView {
     pub items: Vec<TrayItem>,
 }
 
-/// What the tray shows for `m`.
-pub fn tray_view(m: &Model, lang: Lang) -> TrayView {
+/// The status line: "{peer} · {status}", or "no device connected". Also shown in the
+/// settings' troubleshooting tab.
+pub fn header_text(m: &Model, lang: Lang) -> String {
     let repair = m.needs_repair();
-    let mut items = Vec::new();
-    let header = match &m.peer {
+    match &m.peer {
         None => T::StSearching.s(lang).to_string(),
         Some(p) => {
             let status = if !m.engine_running {
@@ -60,7 +60,14 @@ pub fn tray_view(m: &Model, lang: Lang) -> TrayView {
             };
             format!("{} · {}", p.name, fill(status.s(lang), &p.name))
         }
-    };
+    }
+}
+
+/// What the tray shows for `m`.
+pub fn tray_view(m: &Model, lang: Lang) -> TrayView {
+    let repair = m.needs_repair();
+    let mut items = Vec::new();
+    let header = header_text(m, lang);
     items.push(TrayItem::Header(header.clone()));
     if repair {
         items.push(TrayItem::Repair);

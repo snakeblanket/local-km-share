@@ -1,17 +1,15 @@
-//! The app shell: the window (onboarding guide, later settings), the tray icon, and the
+//! The app shell: the window (onboarding guide, settings), the tray icon, and the
 //! engine child process (this same binary run as `--config <file> --supervised`).
 
 mod engine;
-#[allow(dead_code)] // texts and `T::ALL` used by the settings window (Task 6) and tests
+#[allow(dead_code)] // `T::ALL` is for tests; `StepOf` and `Back` are not used yet
 mod i18n;
-#[allow(dead_code)] // settings tabs, NewDevice and AskUnpair are for the settings window (Task 6)
 mod model;
 mod onboarding;
-#[allow(dead_code)] // autostart, firewall and clipboard helpers are for Task 6
+mod settings;
 mod sys;
 mod theme;
 mod tray;
-#[allow(dead_code)] // `toggle` is for the settings window (Task 6)
 mod widgets;
 
 use crate::config::{self, Prefs, Settings};
@@ -23,7 +21,8 @@ use engine::{EngineProcess, Incoming, RestartPolicy};
 use i18n::{fill, Lang, T};
 use model::{Action, Confirm, Model, Screen};
 use onboarding::OnboardingUi;
-use std::path::PathBuf;
+use settings::SettingsUi;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use tray::{tray_view, Tray, TrayItem};
@@ -67,6 +66,13 @@ fn after_probe(perms: PermissionStatus, screen: Screen) -> AfterProbe {
         return AfterProbe::Nothing;
     }
     AfterProbe::StartEngine { advance_guide: screen == Screen::Onboarding(model::Step::Permissions) }
+}
+
+/// Writes `p` into the config file at `path`, keeping its peer record.
+fn write_prefs(path: &Path, p: &Prefs) -> Result<()> {
+    let mut s = Settings::load(path)?;
+    p.apply(&mut s);
+    s.save(path)
 }
 
 pub fn run() -> Result<()> {
@@ -136,6 +142,7 @@ struct App {
     instance: Receiver<()>,
     tray: Option<Tray>,
     onboarding: OnboardingUi,
+    settings: SettingsUi,
     /// The screen the window was last set up for (`None`: not yet).
     shown: Option<Screen>,
     /// Bring the window to the front on the next frame even if the screen is unchanged.
@@ -178,6 +185,7 @@ impl App {
             instance,
             tray,
             onboarding: OnboardingUi::default(),
+            settings: SettingsUi::default(),
             raise: false,
             quitting: false,
         };
@@ -237,11 +245,7 @@ impl App {
         if !self.config_ok {
             return; // never overwrite a file we could not read
         }
-        let result = Settings::load(&self.path).and_then(|mut s| {
-            p.apply(&mut s);
-            s.save(&self.path)
-        });
-        if let Err(e) = result {
+        if let Err(e) = write_prefs(&self.path, p) {
             let msg = format!("{e:#}");
             self.model.push_log(msg.clone());
             self.model.error = Some(msg);
@@ -298,8 +302,28 @@ impl App {
     /// guide or the settings when it was hidden.
     fn show_window(&mut self) {
         let permissions_ok = perms_ok(self.perms) || self.engine.is_some();
+        let was_hidden = self.model.screen == Screen::Hidden;
         self.act(Action::Reopen { permissions_ok });
+        if was_hidden && matches!(self.model.screen, Screen::Settings(_)) {
+            self.act(Action::OpenSettings(settings::tab_for_open(&self.model)));
+        }
         self.raise = true;
+    }
+
+    /// [Restart engine]: stop the engine (if running) and start a fresh one with a clean
+    /// restart budget.
+    fn restart_engine(&mut self) {
+        if let Some(e) = self.engine.take() {
+            e.stop();
+            self.model.push_log("engine stopped for restart".to_string());
+        }
+        // Also covers an exit still being handled (`exit_pending`), which this restart supersedes.
+        if self.model.engine_running {
+            self.model.act(Action::EngineExited { permissions_ok: true }, Instant::now());
+        }
+        self.exit_pending = false;
+        self.restarts = RestartPolicy::default();
+        self.start_engine();
     }
 
     /// An engine that exited by itself: re-check permissions, then restart or ask for them.
@@ -343,6 +367,9 @@ impl App {
         let screen = self.model.screen;
         if self.shown == Some(screen) && !self.raise {
             return;
+        }
+        if matches!(screen, Screen::Settings(_)) && !matches!(self.shown, Some(Screen::Settings(_))) {
+            self.settings.reset(); // just opened: re-read cached state
         }
         if screen == Screen::Hidden {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -423,6 +450,9 @@ impl eframe::App for App {
         // Red X: hide to the tray; quitting happens only from the tray menu.
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if let Some(a) = self.settings.commit_pending(&self.model) {
+                self.act(a); // a device name still being typed
+            }
             self.act(Action::CloseWindow);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.shown = Some(Screen::Hidden);
@@ -439,7 +469,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let lang = self.lang();
         let mut actions = Vec::new();
-        if let Some(err) = &self.model.error {
+        // In the settings the error is shown on the troubleshooting tab instead.
+        let settings_open = matches!(self.model.screen, Screen::Settings(_));
+        if let (Some(err), false) = (&self.model.error, settings_open) {
             let c = theme::palette(ui.visuals().dark_mode);
             egui::Panel::bottom("error").show(ui, |ui| {
                 ui.label(egui::RichText::new(err).small().color(c.warn));
@@ -451,8 +483,7 @@ impl eframe::App for App {
                     actions = onboarding::show(ui, &self.model, lang, self.perms, &mut self.onboarding);
                 }
                 Screen::Settings(_) => {
-                    ui.heading(T::MenuSettings.s(lang));
-                    ui.label("Task 6");
+                    actions = settings::show(ui, &self.model, lang, &mut self.settings);
                 }
                 Screen::Hidden => {}
             }
@@ -462,6 +493,9 @@ impl eframe::App for App {
         }
         for a in actions {
             self.act(a);
+        }
+        if self.settings.take_restart() {
+            self.restart_engine();
         }
     }
 

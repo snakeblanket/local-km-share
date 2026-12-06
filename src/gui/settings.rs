@@ -1,0 +1,451 @@
+//! The settings window: layout, keyboard and mouse, general, and troubleshooting tabs.
+
+use super::i18n::{fill, Lang, T};
+use super::model::{short_id, Action, Model, Screen, Tab};
+use super::theme::palette;
+use super::tray::header_text;
+use super::widgets::{danger, layout_canvas, primary, secondary, toggle};
+use super::sys;
+use crate::config::{Language, Prefs};
+use crate::keymap::{LangKey, MacMod, ModMap};
+use crate::protocol::Os;
+use eframe::egui::{self, Align, Layout, RichText, ScrollArea, TextEdit, Ui};
+
+const SIDEBAR_WIDTH: f32 = 150.0;
+const TABS: [(Tab, T); 4] = [
+    (Tab::Layout, T::TabLayout),
+    (Tab::Keyboard, T::TabKeyboard),
+    (Tab::General, T::TabGeneral),
+    (Tab::Troubleshoot, T::TabTrouble),
+];
+
+/// What the settings window keeps between frames. `reset` when the window opens.
+#[derive(Default)]
+pub struct SettingsUi {
+    /// The device-name field; follows the saved name while not `editing`.
+    name: String,
+    editing: bool,
+    /// Whether launch-at-login is on; read once per opening (`None`: not read yet).
+    autostart: Option<bool>,
+    autostart_error: Option<String>,
+    /// The last [Set up firewall] result.
+    firewall: Option<Result<(), String>>,
+    /// [Restart engine] was clicked; taken by the shell.
+    restart: bool,
+}
+
+impl SettingsUi {
+    /// Forgets cached state, so the next frame re-reads it (the window was just opened).
+    pub fn reset(&mut self) {
+        *self = SettingsUi::default();
+    }
+
+    /// Ends an edit of the name field once it no longer has focus (`focused` is false also
+    /// when the field is not drawn: another tab, or the window closing). Returns the
+    /// renamed prefs to send, if the typed name is non-empty and new; either way the field
+    /// then follows the saved name again.
+    fn end_edit(&mut self, p: &Prefs, focused: bool) -> Option<Prefs> {
+        if !self.editing || focused {
+            return None;
+        }
+        self.editing = false;
+        rename_prefs(p, &self.name)
+    }
+
+    /// For the shell before the window hides: commits a name still being typed.
+    pub fn commit_pending(&mut self, m: &Model) -> Option<Action> {
+        self.end_edit(&m.prefs, false).map(Action::SetPrefs)
+    }
+
+    /// Whether [Restart engine] was clicked since the last call.
+    pub fn take_restart(&mut self) -> bool {
+        std::mem::take(&mut self.restart)
+    }
+}
+
+/// `p` with the device name set to `typed` trimmed; `None` when that is empty or unchanged.
+fn rename_prefs(p: &Prefs, typed: &str) -> Option<Prefs> {
+    let name = typed.trim();
+    if name.is_empty() || name == p.device_name {
+        return None;
+    }
+    Some(Prefs { device_name: name.to_string(), ..p.clone() })
+}
+
+/// The tab the settings open on: troubleshooting when something went wrong.
+pub fn tab_for_open(m: &Model) -> Tab {
+    if m.error.is_some() {
+        Tab::Troubleshoot
+    } else {
+        Tab::Layout
+    }
+}
+
+/// The log as copied by [Copy log].
+fn log_text(m: &Model) -> String {
+    m.log.iter().map(String::as_str).collect::<Vec<_>>().join("\n")
+}
+
+fn os_name(os: Os) -> &'static str {
+    match os {
+        Os::Windows => "Windows",
+        Os::MacOS => "macOS",
+    }
+}
+
+fn muted(ui: &Ui, text: &str) -> RichText {
+    RichText::new(text).color(palette(ui.visuals().dark_mode).muted)
+}
+
+/// Draws the settings window (sidebar of tabs, the active tab on the right); returns what the user did.
+pub fn show(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi) -> Vec<Action> {
+    let mut out = Vec::new();
+    let Screen::Settings(tab) = m.screen else { return out };
+    if tab != Tab::General {
+        // The name field is not drawn, so egui never reports its focus loss.
+        out.extend(st.commit_pending(m));
+    }
+    let height = ui.available_height();
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(egui::vec2(SIDEBAR_WIDTH, height), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(SIDEBAR_WIDTH);
+            sidebar(ui, height, tab, lang, &mut out);
+        });
+        ui.separator();
+        ui.vertical(|ui| {
+            ui.set_min_height(height);
+            match tab {
+                Tab::Layout => layout(ui, m, lang, &mut out),
+                Tab::Keyboard => keyboard(ui, m, lang, &mut out),
+                Tab::General => general(ui, m, lang, st, &mut out),
+                Tab::Troubleshoot => troubleshoot(ui, m, lang, st),
+            }
+        });
+    });
+    out
+}
+
+fn sidebar(ui: &mut Ui, height: f32, active: Tab, lang: Lang, out: &mut Vec<Action>) {
+    let c = palette(ui.visuals().dark_mode);
+    let margin = 6.0;
+    egui::Frame::NONE.fill(c.card).corner_radius(8).inner_margin(margin).show(ui, |ui| {
+        ui.set_min_size(egui::vec2(SIDEBAR_WIDTH, height) - egui::Vec2::splat(2.0 * margin));
+        for (tab, label) in TABS {
+            let text = RichText::new(label.s(lang));
+            let text = if tab == active { text.color(c.accent).strong() } else { text };
+            let size = egui::vec2(SIDEBAR_WIDTH - 2.0 * margin, 30.0);
+            let button = egui::Button::new(text).frame(false).min_size(size);
+            if ui.add(button).clicked() && tab != active {
+                out.push(Action::OpenSettings(tab));
+            }
+        }
+    });
+}
+
+fn layout(ui: &mut Ui, m: &Model, lang: Lang, out: &mut Vec<Action>) {
+    ui.heading(T::TabLayout.s(lang));
+    ui.add_space(8.0);
+    let Some(peer) = &m.peer else {
+        ui.label(muted(ui, T::StSearching.s(lang)));
+        ui.add_space(8.0);
+        if primary(ui, T::NewDevice.s(lang)).clicked() {
+            out.push(Action::NewDevice);
+        }
+        return;
+    };
+    let me = m.me.as_ref().map_or(m.prefs.device_name.as_str(), |(_, n)| n.as_str());
+    ui.vertical_centered(|ui| {
+        if let Some(edge) = layout_canvas(ui, me, &peer.name, peer.edge, true) {
+            out.push(Action::SetEdge(edge));
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(muted(ui, &format!("{} · {} · ID {}", peer.name, os_name(peer.os), short_id(&peer.id))));
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        if secondary(ui, T::OtherDevice.s(lang)).clicked() {
+            out.push(Action::NewDevice);
+        }
+        if danger(ui, T::Unpair.s(lang)).clicked() {
+            out.push(Action::AskUnpair);
+        }
+    });
+}
+
+fn keyboard(ui: &mut Ui, m: &Model, lang: Lang, out: &mut Vec<Action>) {
+    let mut p = m.prefs.clone();
+    ScrollArea::vertical().show(ui, |ui| {
+        ui.heading(T::ModKeys.s(lang));
+        ui.label(muted(ui, T::ModKeysSub.s(lang)));
+        ui.add_space(4.0);
+        egui::Grid::new("keymap").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            let k = &mut p.keymap;
+            for (id, side, key, slot) in [
+                ("lctrl", T::ModLeft, "Ctrl", &mut k.lctrl),
+                ("rctrl", T::ModRight, "Ctrl", &mut k.rctrl),
+                ("lalt", T::ModLeft, "Alt", &mut k.lalt),
+                ("ralt", T::ModRight, "Alt", &mut k.ralt),
+                ("lwin", T::ModLeft, "Win", &mut k.lwin),
+                ("rwin", T::ModRight, "Win", &mut k.rwin),
+            ] {
+                ui.label(format!("{} → Mac", fill(side.s(lang), key)));
+                egui::ComboBox::from_id_salt(id).selected_text(slot.name()).show_ui(ui, |ui| {
+                    for mm in MacMod::ALL {
+                        ui.selectable_value(slot, mm, mm.name());
+                    }
+                });
+                ui.end_row();
+            }
+            ui.label(format!("{} → Mac", T::HangulKey.s(lang)));
+            egui::ComboBox::from_id_salt("hangul").selected_text(k.hangul.name()).show_ui(ui, |ui| {
+                for l in LangKey::ALL {
+                    ui.selectable_value(&mut k.hangul, l, l.name());
+                }
+            });
+            ui.end_row();
+        });
+        if secondary(ui, T::ResetDefaults.s(lang)).clicked() {
+            p.keymap = ModMap::default();
+        }
+
+        ui.add_space(12.0);
+        egui::Grid::new("mouse").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label(T::InvertScroll.s(lang));
+            ui.horizontal(|ui| {
+                toggle(ui, &mut p.invert_scroll_x);
+                ui.label(T::ScrollHorizontal.s(lang));
+                ui.add_space(8.0);
+                toggle(ui, &mut p.invert_scroll_y);
+                ui.label(T::ScrollVertical.s(lang));
+            });
+            ui.end_row();
+            ui.label(T::EdgeInset.s(lang));
+            ui.add(egui::DragValue::new(&mut p.edge_inset).range(2..=200));
+            ui.end_row();
+        });
+    });
+    if p != m.prefs {
+        out.push(Action::SetPrefs(p));
+    }
+}
+
+fn general(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi, out: &mut Vec<Action>) {
+    let c = palette(ui.visuals().dark_mode);
+    let autostart = *st.autostart.get_or_insert_with(sys::autostart_enabled);
+    let mut p = m.prefs.clone();
+    ui.heading(T::TabGeneral.s(lang));
+    ui.add_space(8.0);
+    egui::Grid::new("general").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
+        ui.label(T::DeviceName.s(lang));
+        if !st.editing {
+            st.name.clone_from(&m.prefs.device_name);
+        }
+        let r = ui.add(TextEdit::singleline(&mut st.name).desired_width(200.0));
+        if r.has_focus() {
+            st.editing = true;
+        }
+        // Enter or focus loss; an empty or unchanged name is dropped and the field reverts.
+        if let Some(renamed) = st.end_edit(&m.prefs, r.has_focus()) {
+            p = renamed;
+        }
+        ui.end_row();
+
+        ui.label(T::LaunchAtLogin.s(lang));
+        ui.vertical(|ui| {
+            let mut on = autostart;
+            if toggle(ui, &mut on).changed() {
+                match sys::set_autostart(on) {
+                    Ok(()) => {
+                        st.autostart = Some(on);
+                        st.autostart_error = None;
+                    }
+                    Err(e) => st.autostart_error = Some(format!("{e:#}")),
+                }
+            }
+            if let Some(e) = &st.autostart_error {
+                ui.label(RichText::new(e).small().color(c.danger));
+            }
+        });
+        ui.end_row();
+
+        ui.label(T::Language.s(lang));
+        let name = |l: Language| match l {
+            Language::System => T::LangSystem.s(lang),
+            Language::Ko => "한국어",
+            Language::En => "English",
+        };
+        egui::ComboBox::from_id_salt("language").selected_text(name(p.language)).show_ui(ui, |ui| {
+            for l in [Language::System, Language::Ko, Language::En] {
+                ui.selectable_value(&mut p.language, l, name(l));
+            }
+        });
+        ui.end_row();
+
+        ui.label(T::MenuClipboard.s(lang));
+        toggle(ui, &mut p.clipboard);
+        ui.end_row();
+    });
+    if p != m.prefs {
+        out.push(Action::SetPrefs(p));
+    }
+}
+
+fn troubleshoot(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi) {
+    let c = palette(ui.visuals().dark_mode);
+    ui.heading(T::TabTrouble.s(lang));
+    ui.add_space(4.0);
+    ui.label(header_text(m, lang));
+    if let Some((id, _)) = &m.me {
+        ui.horizontal(|ui| {
+            ui.label(muted(ui, T::DeviceId.s(lang)));
+            ui.add(egui::Label::new(RichText::new(id).monospace()).selectable(true));
+        });
+    }
+    if let Some(e) = &m.error {
+        ui.label(RichText::new(e).color(c.danger));
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if secondary(ui, T::LogCopy.s(lang)).clicked() {
+            sys::copy_to_clipboard(&log_text(m));
+        }
+        if secondary(ui, T::RestartEngine.s(lang)).clicked() {
+            st.restart = true;
+        }
+        if cfg!(windows) && secondary(ui, T::FirewallFix.s(lang)).clicked() {
+            st.firewall = Some(sys::fix_firewall().map_err(|e| format!("{e:#}")));
+        }
+        if cfg!(target_os = "macos") && secondary(ui, T::OpenPermissions.s(lang)).clicked() {
+            crate::platform::open_permission_settings(crate::platform::Perm::Accessibility);
+        }
+    });
+    match &st.firewall {
+        Some(Ok(())) => {
+            ui.label(RichText::new(T::FirewallDone.s(lang)).color(c.ok));
+        }
+        Some(Err(e)) => {
+            ui.label(RichText::new(e).color(c.danger));
+        }
+        None => {}
+    }
+    ui.add_space(4.0);
+    egui::Frame::NONE.fill(c.card).corner_radius(6).inner_margin(8).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+            for line in &m.log {
+                ui.label(RichText::new(line).monospace().small());
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Prefs, Settings};
+    use crate::gui::model::{Action, Model, Screen, Tab};
+
+    fn prefs() -> Prefs {
+        let mut p = Prefs::of(&Settings::default());
+        p.device_name = "맥북".into();
+        p
+    }
+
+    #[test]
+    fn rename_trims_and_rejects_empty_or_unchanged() {
+        let p = prefs();
+        let r = rename_prefs(&p, "  거실 맥북 ").expect("renamed");
+        assert_eq!(r.device_name, "거실 맥북");
+        assert_eq!(Prefs { device_name: p.device_name.clone(), ..r }, p, "only the name changes");
+        assert_eq!(rename_prefs(&p, "   "), None);
+        assert_eq!(rename_prefs(&p, &p.device_name), None);
+        assert_eq!(rename_prefs(&p, " 맥북 "), None, "unchanged after trimming");
+    }
+
+    /// The no-engine path: what the General tab produces lands in config.toml, peer kept.
+    #[test]
+    fn rename_and_clipboard_written_to_config() {
+        use crate::config::PeerRecord;
+        use crate::input::Edge;
+        use crate::protocol::Os;
+        let dir = std::env::temp_dir().join(format!("lkvm-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let peer = PeerRecord {
+            id: "0123456789abcdef".into(),
+            name: "회사 PC".into(),
+            os: Os::Windows,
+            public_key: [7; 32],
+            edge: Edge::Right,
+            last_addr: None,
+            layout_dirty: false,
+        };
+        Settings { device_name: "맥북".into(), clipboard: true, peer: Some(peer.clone()), ..Settings::default() }
+            .save(&path)
+            .unwrap();
+
+        let loaded = Prefs::of(&Settings::load(&path).unwrap());
+        let mut p = rename_prefs(&loaded, " 거실 맥북 ").unwrap();
+        p.clipboard = false;
+        crate::gui::write_prefs(&path, &p).unwrap();
+
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(s.device_name, "거실 맥북");
+        assert!(!s.clipboard);
+        assert_eq!(s.peer, Some(peer));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("device_name = \"거실 맥북\""), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_copied_one_line_each() {
+        let mut m = Model::new(prefs(), None, true);
+        assert_eq!(log_text(&m), "");
+        m.push_log("a".into());
+        m.push_log("b".into());
+        assert_eq!(log_text(&m), "a\nb");
+    }
+
+    #[test]
+    fn name_edit_committed_when_focus_leaves() {
+        let p = prefs();
+        let mut st = SettingsUi { name: " 거실 맥북 ".into(), editing: true, ..SettingsUi::default() };
+        assert_eq!(st.end_edit(&p, true), None, "still typing");
+        assert!(st.editing);
+        let r = st.end_edit(&p, false).expect("committed");
+        assert_eq!(r.device_name, "거실 맥북");
+        assert!(!st.editing, "the field follows the saved name again");
+        assert_eq!(st.end_edit(&p, false), None, "committed once");
+    }
+
+    #[test]
+    fn empty_name_edit_ends_without_rename() {
+        let p = prefs();
+        let mut st = SettingsUi { name: "  ".into(), editing: true, ..SettingsUi::default() };
+        assert_eq!(st.end_edit(&p, false), None);
+        assert!(!st.editing);
+    }
+
+    #[test]
+    fn name_committed_on_tab_change_and_close() {
+        let mut m = Model::new(prefs(), None, true);
+        m.screen = Screen::Settings(Tab::General);
+        let mut st = SettingsUi { name: "새 이름".into(), editing: true, ..SettingsUi::default() };
+        match st.commit_pending(&m) {
+            Some(Action::SetPrefs(p)) => assert_eq!(p.device_name, "새 이름"),
+            other => panic!("{other:?}"),
+        }
+        assert!(st.commit_pending(&m).is_none());
+        let mut idle = SettingsUi::default();
+        assert!(idle.commit_pending(&m).is_none(), "nothing typed: nothing sent");
+    }
+
+    #[test]
+    fn opens_on_troubleshooting_when_there_is_an_error() {
+        let mut m = Model::new(prefs(), None, true);
+        assert_eq!(tab_for_open(&m), Tab::Layout);
+        m.error = Some("boom".into());
+        assert_eq!(tab_for_open(&m), Tab::Troubleshoot);
+    }
+}

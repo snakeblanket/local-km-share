@@ -8,7 +8,9 @@ use std::path::Path;
 use std::sync::mpsc::{channel, Receiver};
 
 pub const INSTANCE_PORT: u16 = 24801;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used on macOS and in tests
 const LABEL: &str = "kr.bainble.lkvm";
+#[cfg_attr(not(windows), allow(dead_code))] // used on Windows and in tests
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -34,10 +36,12 @@ pub fn probe_permissions() -> PermissionStatus {
         .unwrap_or(fail)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn launch_agent_plist(exe: &Path) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -57,6 +61,7 @@ pub fn launch_agent_plist(exe: &Path) -> String {
     )
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn reg_run_args(exe: &Path, on: bool) -> Vec<String> {
     let mut v: Vec<String> = if on {
         vec!["add".into(), RUN_KEY.into(), "/v".into(), "LocalKVM".into(), "/t".into(), "REG_SZ".into(), "/d".into(), format!("\"{}\"", exe.display())]
@@ -67,6 +72,7 @@ pub fn reg_run_args(exe: &Path, on: bool) -> Vec<String> {
     v
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn firewall_cmdline(exe: &Path) -> String {
     format!(
         "netsh advfirewall firewall delete rule name=\"Local KVM\" & netsh advfirewall firewall add rule name=\"Local KVM\" dir=in action=allow program=\"{}\" enable=yes profile=private",
