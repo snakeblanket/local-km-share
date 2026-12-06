@@ -31,13 +31,17 @@ Releases are built on GitHub: pushing a version tag starts the **Release** workf
    ```
 
 3. Wait for the **Release** workflow (Actions tab, about 15 minutes; Apple's notarization takes most of it). The draft release then holds `LocalKVM-<version>.dmg`, `LocalKVM-<version>-windows-x64-setup.exe` and `LocalKVM-<version>-windows-x64.exe`.
-4. Write the notes and publish:
+4. The draft already has notes generated from the merged pull requests, grouped by label (`.github/release.yml`). Edit them in the draft on GitHub, or replace them, then publish:
 
    ```bash
    gh release edit v0.3.0 --notes-file notes.md --draft=false
    ```
 
    Publishing starts the **Release checksums** workflow, which attaches `SHA256SUMS` with the SHA-256 of every file of the release. If a file is replaced after publishing, run it again by hand (Actions > Release checksums > Run workflow).
+
+Each file also gets a signed build provenance attestation. Anyone can check one with `gh attestation verify <file> --repo snakeblanket/local-km-share`.
+
+Creating, moving or deleting a `v*` tag is limited to repository admins by a ruleset (Settings > Rules > Rulesets > "Protect release tags"), because a `v*` tag is what lets the workflow use the signing secrets.
 
 If a job fails, fix the cause and run the workflow again for the same tag (Actions > Release > Run workflow, with the tag); files already uploaded are replaced.
 

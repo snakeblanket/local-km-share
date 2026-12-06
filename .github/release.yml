@@ -1,0 +1,11 @@
+# Groups the merged PR titles of a release into sections of its auto-generated notes.
+changelog:
+  categories:
+    - title: Features
+      labels: [enhancement, feature]
+    - title: Fixes
+      labels: [bug]
+    - title: Dependencies
+      labels: [dependencies]
+    - title: Other changes
+      labels: ['*']

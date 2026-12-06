@@ -2,7 +2,8 @@ name: Release
 
 # On a version tag, builds the macOS DMG (signed and notarized) and the Windows app and installer,
 # and attaches them to the GitHub release of that tag, created as a draft if it does not exist
-# yet. Publishing the release (by hand, after writing the notes) attaches SHA256SUMS
+# yet, with notes drafted from the merged PRs (.github/release.yml). Publishing the release (by
+# hand, after editing the notes) attaches SHA256SUMS
 # (checksums.yml). Setup and secrets: docs/RELEASE.md.
 #
 # Run by hand without a tag for a trial run: builds, signs and notarizes the branch it is run on
@@ -36,7 +37,7 @@ jobs:
         run: |
           gh release view "$TAG" > /dev/null 2>&1 ||
             gh release create "$TAG" --verify-tag --draft --title "LocalKVM ${TAG#v}" \
-              --notes "Draft: add notes before publishing."
+              --generate-notes
 
   macos:
     name: macOS (sign, notarize)
@@ -44,6 +45,10 @@ jobs:
     runs-on: macos-latest
     # The signing secrets live in this environment, which only tag runs and main may use.
     environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -103,6 +108,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" dist/LocalKVM-*.dmg --clobber
+      - name: Attest where the DMG was built
+        if: env.TAG != ''
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/LocalKVM-*.dmg
       - name: Keep as an artifact (trial run)
         if: env.TAG == ''
         uses: actions/upload-artifact@v4
@@ -120,6 +130,10 @@ jobs:
     name: Windows
     needs: draft
     runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -142,6 +156,11 @@ jobs:
           $files = Get-ChildItem dist\LocalKVM-*-windows-x64*.exe | ForEach-Object FullName
           gh release upload $env:TAG @files --clobber
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Attest where the files were built
+        if: env.TAG != ''
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/LocalKVM-*-windows-x64*.exe
       - name: Keep as an artifact (trial run)
         if: env.TAG == ''
         uses: actions/upload-artifact@v4
