@@ -7,6 +7,8 @@ mod engine;
 mod i18n;
 #[allow(dead_code)]
 mod model;
+#[allow(dead_code)]
+mod sys;
 
 use crate::config::{self, Settings};
 use crate::ipc;
