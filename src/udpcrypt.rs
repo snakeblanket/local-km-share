@@ -3,7 +3,7 @@
 //! Replay protection stays with the caller (`seq_newer`).
 
 use crate::protocol::{decode_motion, encode_motion_into, MotionPacket};
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 
 const HEADER: usize = 8;
@@ -29,8 +29,8 @@ pub fn seal(key: &[u8; 32], session: u32, seq: u32, m: &MotionPacket, out: &mut 
     // A MotionPacket encodes to at most 30 bytes, so this always fits.
     let n = encode_motion_into(m, &mut out[HEADER..HEADER + 32]).expect("motion packet fits");
     let (aad, body) = out.split_at_mut(HEADER);
-    let tag = ChaCha20Poly1305::new(Key::from_slice(key))
-        .encrypt_in_place_detached(&nonce(seq), aad, &mut body[..n])
+    let tag = ChaCha20Poly1305::new(&Key::from(*key))
+        .encrypt_inout_detached(&nonce(seq), aad, (&mut body[..n]).into())
         .expect("encrypting a short buffer cannot fail");
     body[n..n + TAG].copy_from_slice(&tag);
     Some(HEADER + n + TAG)
@@ -46,9 +46,9 @@ pub fn open(key: &[u8; 32], session: u32, buf: &[u8]) -> Option<MotionPacket> {
     let mut tmp = [0u8; 64];
     let n = buf.len() - HEADER - TAG;
     tmp[..n].copy_from_slice(&buf[HEADER..HEADER + n]);
-    let tag = Tag::from_slice(&buf[HEADER + n..]);
-    ChaCha20Poly1305::new(Key::from_slice(key))
-        .decrypt_in_place_detached(&nonce(seq), &buf[..HEADER], &mut tmp[..n], tag)
+    let tag = Tag::try_from(&buf[HEADER + n..]).ok()?;
+    ChaCha20Poly1305::new(&Key::from(*key))
+        .decrypt_inout_detached(&nonce(seq), &buf[..HEADER], (&mut tmp[..n]).into(), &tag)
         .ok()?;
     let p = decode_motion(&tmp[..n])?;
     (p.session == session && p.seq == seq).then_some(p)
