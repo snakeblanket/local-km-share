@@ -190,6 +190,13 @@ tr! {
     FirewallFix => ("방화벽 자동 설정", "Set up firewall"),
     FirewallDone => ("방화벽 규칙을 추가했어요", "Firewall rule added"),
     CheckUpdates => ("업데이트 확인", "Check for updates"),
+    CheckNow => ("지금 확인", "Check now"),
+    CheckingUpdate => ("확인하는 중…", "Checking…"),
+    UpToDate => ("최신 버전이에요 ({name})", "You have the latest version ({name})"),
+    CheckFailed => (
+        "확인하지 못했어요. 인터넷 연결을 확인해 보세요",
+        "Could not check. Check your internet connection"
+    ),
     EdgeCrossing => ("가장자리로 넘기기", "Switch at the screen edge"),
     EdgeCrossingHint => (
         "끄면 화면 끝으로 밀어도 넘어가지 않아요. 전환 단축키로만 넘어가요.",

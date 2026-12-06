@@ -168,7 +168,9 @@ struct App {
     /// When the last update check began.
     last_update_check: Option<Instant>,
     /// An update check running on a background thread.
-    update_check: Option<Receiver<Option<update::Release>>>,
+    update_check: Option<Receiver<update::Outcome>>,
+    /// [Check now] was clicked: check at once, and report the result in the settings window.
+    manual_update_check: bool,
     /// The engine exited by itself; handled once the permission probe returns.
     exit_pending: bool,
     engine: Option<EngineProcess>,
@@ -219,6 +221,7 @@ impl App {
             started: Instant::now(),
             last_update_check: None,
             update_check: None,
+            manual_update_check: false,
             exit_pending: false,
             engine: None,
             engine_gen: 0,
@@ -370,23 +373,38 @@ impl App {
     fn poll_update(&mut self, now: Instant) {
         if !self.model.prefs.check_updates {
             self.update_check = None;
+            self.manual_update_check = false;
             self.model.update = None;
+            self.model.update_check = update::CheckState::Idle;
             return;
         }
         if let Some(rx) = &self.update_check {
             match rx.try_recv() {
-                Ok(found) => {
+                Ok(outcome) => {
                     self.update_check = None;
-                    if found.is_some() {
-                        self.model.update = found;
+                    let manual = std::mem::take(&mut self.manual_update_check);
+                    match outcome {
+                        update::Outcome::Newer(r) => {
+                            self.model.update = Some(r);
+                            self.model.update_check = update::CheckState::Idle;
+                        }
+                        update::Outcome::Current if manual => self.model.update_check = update::CheckState::Current,
+                        update::Outcome::Failed if manual => self.model.update_check = update::CheckState::Failed,
+                        _ => {}
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => self.update_check = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_check = None;
+                    if std::mem::take(&mut self.manual_update_check) {
+                        self.model.update_check = update::CheckState::Failed;
+                    }
+                }
             }
             return;
         }
-        if update::check_due(self.model.prefs.check_updates, self.started, self.last_update_check, now) {
+        let due = update::check_due(self.model.prefs.check_updates, self.started, self.last_update_check, now);
+        if due || self.manual_update_check {
             self.last_update_check = Some(now);
             let (tx, rx) = mpsc::channel();
             let ctx = self.ctx.clone();
@@ -396,6 +414,13 @@ impl App {
             });
             self.update_check = Some(rx);
         }
+    }
+
+    /// [Check now]: check at once instead of waiting for the daily check; a check already
+    /// running is reported to the window when it ends.
+    fn check_updates_now(&mut self) {
+        self.manual_update_check = true;
+        self.model.update_check = update::CheckState::Checking;
     }
 
     /// Second launch or tray "Settings…": show the window, reopening it on the unfinished
@@ -635,6 +660,9 @@ impl eframe::App for App {
         }
         for a in actions {
             self.act(a);
+        }
+        if self.settings.take_check_now() {
+            self.check_updates_now();
         }
         if self.settings.take_restart() {
             self.restart_engine();
