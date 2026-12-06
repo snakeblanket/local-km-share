@@ -48,6 +48,8 @@ use std::time::{Duration, Instant};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a pairing waits for a person to type the code (no read timeout meanwhile).
 const CODE_WAIT: Duration = Duration::from_secs(120);
+/// How often the dialer checks for a hang-up while waiting for the code.
+const CODE_POLL: Duration = Duration::from_millis(250);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Reconnect attempts to the stored peer, at most one per interval.
 const DIAL_INTERVAL: Duration = Duration::from_secs(2);
@@ -740,12 +742,7 @@ impl Core {
         let me = self.me_intro();
         let dest = SocketAddr::new(addr.ip(), h.udp_port);
         for attempt in 1..=MAX_PAIR_ATTEMPTS {
-            // Waiting on the person: no read is pending on the stream meanwhile.
-            let code = match codes.recv_timeout(CODE_WAIT) {
-                Ok(c) => c,
-                Err(RecvTimeoutError::Timeout) => return Err("timeout"),
-                Err(RecvTimeoutError::Disconnected) => return Err("cancelled"),
-            };
+            let code = wait_for_code(&s, codes)?;
             match pairing::initiate(&mut s, &me, code.trim()) {
                 Ok(them) => {
                     let rec = self.store_peer(them, addr, true).ok_or("failed")?;
@@ -847,7 +844,12 @@ impl Core {
             // until their first pairing message arrives.
             s.set_read_timeout(Some(CODE_WAIT))?;
             if s.peek(&mut [0u8; 1]).context("waiting for the code")? == 0 {
-                bail!("the other device gave up pairing");
+                if !self.pairing_mode.load(Ordering::SeqCst) {
+                    bail!("cancelled"); // our own PairingMode{on:false} cut the stream
+                }
+                info!("pairing: the other device cancelled the request");
+                self.emit(Event::PairResult { ok: false, error: Some("cancelled".into()) });
+                return Ok(None);
             }
             s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
             match pairing::respond(s, &me, &code) {
@@ -1030,6 +1032,43 @@ impl Core {
             }
             m = rx.read_msg(s)?;
         }
+    }
+}
+
+/// Dialer side: waits up to `CODE_WAIT` for the person to type the code, watching the
+/// stream meanwhile so a responder that hangs up (cancel, window closed) ends the wait
+/// at once with "cancelled".
+fn wait_for_code(s: &TcpStream, codes: &Receiver<String>) -> Result<String, &'static str> {
+    let deadline = Instant::now() + CODE_WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("timeout");
+        }
+        match codes.recv_timeout(left.min(CODE_POLL)) {
+            Ok(c) => return Ok(c),
+            Err(RecvTimeoutError::Disconnected) => return Err("cancelled"),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if peer_hung_up(s) {
+            info!("pairing: the other device ended the request");
+            return Err("cancelled");
+        }
+    }
+}
+
+/// A non-blocking look at the stream: true on EOF or a broken connection.
+fn peer_hung_up(s: &TcpStream) -> bool {
+    if s.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let r = s.peek(&mut [0u8; 1]);
+    let gone = s.set_nonblocking(false).is_err();
+    match r {
+        Ok(0) => true,
+        Ok(_) => gone, // unexpected data: left for the pairing exchange to reject
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => gone,
+        Err(_) => true,
     }
 }
 
@@ -1729,6 +1768,34 @@ mod tests {
         let code = pair_code(&b);
         a.cmd(Command::EnterCode { code });
         assert!(a.wait(10, |e| matches!(e, Event::Paired { .. })).is_some());
+    }
+
+    /// I-1: the responder leaving the code screen reaches the requester at once, not after CODE_WAIT.
+    #[test]
+    fn responder_cancel_reaches_requester_quickly() {
+        let (a, b) = (start(ident(), None), start(ident(), None));
+        b.cmd(Command::PairingMode { on: true });
+        a.cmd(Command::Pair { id: None, addr: Some(b.addr().to_string()) });
+        assert!(a.wait(10, |e| matches!(e, Event::PairNeedsCode { .. })).is_some());
+        let _ = pair_code(&b);
+        let t = Instant::now();
+        b.cmd(Command::PairingMode { on: false });
+        let r = a.wait(3, |e| matches!(e, Event::PairResult { .. }));
+        assert_eq!(r, Some(Event::PairResult { ok: false, error: Some("cancelled".into()) }));
+        assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
+    }
+
+    /// M-6: the requester cancelling before it sent a code shows "cancelled" on the responder.
+    #[test]
+    fn requester_cancel_reports_cancelled_on_responder() {
+        let (a, b) = (start(ident(), None), start(ident(), None));
+        b.cmd(Command::PairingMode { on: true });
+        a.cmd(Command::Pair { id: None, addr: Some(b.addr().to_string()) });
+        assert!(a.wait(10, |e| matches!(e, Event::PairNeedsCode { .. })).is_some());
+        let _ = pair_code(&b);
+        a.cmd(Command::CancelPair);
+        let r = b.wait(5, |e| matches!(e, Event::PairResult { .. }));
+        assert_eq!(r, Some(Event::PairResult { ok: false, error: Some("cancelled".into()) }));
     }
 
     /// M1: an over-long device name is clamped before it goes on the wire (a Hello over
