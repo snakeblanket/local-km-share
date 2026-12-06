@@ -4,20 +4,24 @@ name: Release
 # and attaches them to the GitHub release of that tag, created as a draft if it does not exist
 # yet. Publishing the release (by hand, after writing the notes) attaches SHA256SUMS
 # (checksums.yml). Setup and secrets: docs/RELEASE.md.
+#
+# Run by hand without a tag for a trial run: builds, signs and notarizes the branch it is run on
+# and keeps the files as the run's artifacts, without touching any release.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag to build (e.g. v0.2.0)
-        required: true
+        description: Existing tag to build and upload (e.g. v0.3.0). Empty for a trial run.
+        required: false
 
 permissions:
   contents: write
 
 env:
-  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  # Empty on a trial run.
+  TAG: ${{ github.event.inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
   GH_REPO: ${{ github.repository }}
 
 jobs:
@@ -26,6 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Create the release if it does not exist
+        if: env.TAG != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -42,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.TAG || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
@@ -94,9 +99,17 @@ jobs:
           xcrun stapler validate dist/LocalKVM-*.dmg
           shasum -a 256 dist/LocalKVM-*.dmg
       - name: Upload to the release
+        if: env.TAG != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" dist/LocalKVM-*.dmg --clobber
+      - name: Keep as an artifact (trial run)
+        if: env.TAG == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/LocalKVM-*.dmg
+          if-no-files-found: error
       - name: Remove the keychain and key
         if: always()
         run: |
@@ -110,7 +123,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.TAG || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo build --release --locked
@@ -121,6 +134,7 @@ jobs:
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: ./scripts/windows-package.ps1
       - name: Upload to the release
+        if: env.TAG != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -128,3 +142,10 @@ jobs:
           $files = Get-ChildItem dist\LocalKVM-*-windows-x64*.exe | ForEach-Object FullName
           gh release upload $env:TAG @files --clobber
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Keep as an artifact (trial run)
+        if: env.TAG == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/LocalKVM-*-windows-x64*.exe
+          if-no-files-found: error

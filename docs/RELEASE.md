@@ -101,7 +101,7 @@ gh secret set MACOS_NOTARY_ISSUER --env release
 | `MACOS_NOTARY_KEY_ID` | the API key's Key ID |
 | `MACOS_NOTARY_ISSUER` | the Issuer ID |
 
-To test the setup without a new version, run the workflow by hand for the current tag (Actions > Release > Run workflow): it rebuilds that release's files and replaces them.
+To test the setup without a new version, run the workflow by hand with the tag left empty (Actions > Release > Run workflow, branch `main`). This trial run builds, signs and notarizes `main` and keeps the files as the run's artifacts (**macos**, **windows**) without touching any release. A tag built before this workflow existed cannot be rebuilt by it: its `bundle-macos.sh` does not know the API key.
 
 The same API key also works on a Mac: set `NOTARY_KEY` (path to the `.p8`), `NOTARY_KEY_ID` and `NOTARY_ISSUER` instead of `NOTARY_PROFILE`.
 
