@@ -194,7 +194,7 @@ fn grouped(code: &str) -> String {
 }
 
 fn show_code(ui: &mut Ui, m: &Model, lang: Lang, out: &mut Vec<Action>) {
-    let Pairing::ShowingCode { code, name } = &m.pairing else { return };
+    let Pairing::ShowingCode { code, name, notice } = &m.pairing else { return };
     step_header(ui, 3, T::StepCode.s(lang));
     ui.heading(fill(T::ShowCodeTitle.s(lang), name));
     ui.add_space(16.0);
@@ -208,6 +208,9 @@ fn show_code(ui: &mut Ui, m: &Model, lang: Lang, out: &mut Vec<Action>) {
     });
     ui.add_space(12.0);
     ui.label(muted(ui, T::CodeSub.s(lang)));
+    if let Some(n) = notice {
+        ui.label(warn(ui, &fill(n.s(lang), name)));
+    }
     buttons(ui, |ui| {
         if secondary(ui, T::Cancel.s(lang)).clicked() {
             out.push(Action::CancelPairing);

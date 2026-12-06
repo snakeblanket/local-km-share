@@ -49,7 +49,8 @@ pub enum Pairing {
     /// `name` shows a code; `submitted` until its `PairResult` arrives.
     NeedsCode { name: String, error: Option<T>, submitted: bool },
     /// Another device asked us; `name` must enter `code`.
-    ShowingCode { code: String, name: String },
+    /// `notice`: the other side typed a wrong code (the same code stays valid).
+    ShowingCode { code: String, name: String, notice: Option<T> },
     Failed { error: T, name: String },
 }
 
@@ -237,7 +238,7 @@ impl Model {
             Event::PairCode { code, peer_name } => {
                 // The engine is in pairing mode only while the list is shown.
                 if self.screen == Screen::Onboarding(Step::FindDevice) {
-                    self.pairing = Pairing::ShowingCode { code, name: peer_name };
+                    self.pairing = Pairing::ShowingCode { code, name: peer_name, notice: None };
                     let cmds = self.go(Screen::Onboarding(Step::ShowCode), now);
                     self.outbox.extend(cmds);
                 }
@@ -252,11 +253,19 @@ impl Model {
             Event::PairResult { ok: true, .. } => {} // `Paired` follows.
             Event::PairResult { ok: false, error } => {
                 let error = error.unwrap_or_else(|| "failed".into());
-                if let Pairing::NeedsCode { error: e, submitted, .. } = &mut self.pairing {
-                    if error == "wrong_code" {
-                        *e = Some(T::ErrWrongCode);
-                        *submitted = false;
-                        return;
+                if error == "wrong_code" {
+                    match &mut self.pairing {
+                        Pairing::NeedsCode { error: e, submitted, .. } => {
+                            *e = Some(T::ErrWrongCode);
+                            *submitted = false;
+                            return;
+                        }
+                        // The responder keeps waiting with the same code.
+                        Pairing::ShowingCode { notice, .. } => {
+                            *notice = Some(T::PeerWrongCode);
+                            return;
+                        }
+                        _ => {}
                     }
                 }
                 // Idle: the user already cancelled (or closed) this pairing; its result is stale.
@@ -690,11 +699,30 @@ mod tests {
         let mut m = running(None, t0);
         m.apply(E::PairCode { code: "012345".into(), peer_name: "맥북".into() }, t0);
         assert_eq!(m.screen, Screen::Onboarding(Step::ShowCode));
-        assert_eq!(m.pairing, Pairing::ShowingCode { code: "012345".into(), name: "맥북".into() });
+        assert_eq!(m.pairing, Pairing::ShowingCode { code: "012345".into(), name: "맥북".into(), notice: None });
         assert_eq!(m.take_commands(), vec![]);
         m.apply(E::Paired { peer: peer(B, "맥북") }, t0);
         assert_eq!(m.screen, Screen::Onboarding(Step::Layout));
         assert_eq!(m.take_commands(), vec![C::PairingMode { on: false }]);
+    }
+
+    /// I-2: a wrong code typed on the other computer is only a note on the responder: the
+    /// same code stays up; too many attempts still end the screen.
+    #[test]
+    fn responder_wrong_code_keeps_code() {
+        let t0 = Instant::now();
+        let mut m = running(None, t0);
+        m.apply(E::PairCode { code: "012345".into(), peer_name: "맥북".into() }, t0);
+        m.apply(E::PairResult { ok: false, error: Some("wrong_code".into()) }, t0);
+        assert_eq!(m.screen, Screen::Onboarding(Step::ShowCode));
+        assert_eq!(
+            m.pairing,
+            Pairing::ShowingCode { code: "012345".into(), name: "맥북".into(), notice: Some(T::PeerWrongCode) }
+        );
+        assert_eq!(m.take_commands(), vec![]);
+        m.apply(E::PairResult { ok: false, error: Some("too_many_attempts".into()) }, t0);
+        assert_eq!(m.screen, Screen::Onboarding(Step::FindDevice));
+        assert_eq!(m.pairing, Pairing::Failed { error: T::ErrTooMany, name: "맥북".into() });
     }
 
     #[test]

@@ -118,6 +118,7 @@ tr! {
         "Now push the mouse past that screen edge. Open settings any time from the menu bar icon."
     ),
     ErrWrongCode => ("코드가 맞지 않아요. 다시 입력하세요.", "That code is wrong. Enter it again."),
+    PeerWrongCode => ("상대 컴퓨터에서 코드를 잘못 입력했어요", "The other computer entered a wrong code"),
     ErrTooMany => (
         "코드를 여러 번 틀려서 요청이 끝났어요. 다시 시도하세요.",
         "Too many wrong codes ended the request. Try again."
