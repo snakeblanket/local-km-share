@@ -7,11 +7,13 @@ use super::theme::palette;
 use super::tray::header_text;
 use super::widgets::{danger, layout_canvas, primary, secondary, toggle};
 use crate::config::{Language, Prefs};
+use crate::input::{Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT};
 use crate::keymap::{LangKey, MacMod, ModMap};
+use crate::peer::HOTKEY_RECORDING_SECS;
 use crate::protocol::Os;
 use eframe::egui::{self, Align, Layout, RichText, ScrollArea, TextEdit, Ui};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const SIDEBAR_WIDTH: f32 = 150.0;
 const TABS: [(Tab, T); 4] = [
@@ -38,6 +40,10 @@ pub struct SettingsUi {
     restart: bool,
     /// The edge margin while it is being dragged or typed; sent when that ends.
     inset: Option<i32>,
+    /// Since when the switch hotkey is being recorded (`None`: not recording).
+    recording: Option<Instant>,
+    /// Why the last recorded key combination was refused.
+    hotkey_error: Option<T>,
 }
 
 impl SettingsUi {
@@ -273,10 +279,68 @@ fn keyboard(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi, out: &mut V
     }
 }
 
+/// What the key presses of one frame say while a switch hotkey is being recorded.
+#[derive(Debug, PartialEq)]
+enum Captured {
+    Nothing,
+    Cancel,
+    Refused(T),
+    Got(Hotkey),
+}
+
+/// The egui key as the Windows virtual-key code the engine matches on, for the keys a hotkey
+/// may use (`a`-`z`, `0`-`9`, `f1`-`f12`).
+fn vk_of(key: egui::Key) -> Option<u16> {
+    Hotkey::parse(&format!("ctrl+{}", key.name())).map(|h| h.vk)
+}
+
+/// Reads the first key press of this frame as a hotkey: Esc alone cancels; Ctrl, Alt and/or
+/// Shift (never the Mac Command key) plus a letter, digit or F1 to F12 is a hotkey.
+fn capture(events: &[egui::Event]) -> Captured {
+    for e in events {
+        let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = e else { continue };
+        let mut mods = 0;
+        for (on, bit) in [(modifiers.ctrl, MOD_CTRL), (modifiers.alt, MOD_ALT), (modifiers.shift, MOD_SHIFT)] {
+            if on {
+                mods |= bit;
+            }
+        }
+        if *key == egui::Key::Escape && mods == 0 && !modifiers.mac_cmd {
+            return Captured::Cancel;
+        }
+        if mods == 0 || modifiers.mac_cmd {
+            return Captured::Refused(T::HotkeyNeedsModifier);
+        }
+        return match vk_of(*key) {
+            Some(vk) => Captured::Got(Hotkey { mods, vk }),
+            None => Captured::Refused(T::HotkeyBadKey),
+        };
+    }
+    Captured::Nothing
+}
+
 fn general(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi, out: &mut Vec<Action>) {
     let c = palette(ui.visuals().dark_mode);
     let autostart = *st.autostart.get_or_insert_with(sys::autostart_enabled);
     let mut p = m.prefs.clone();
+    if let Some(since) = st.recording {
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        let timed_out = since.elapsed() >= Duration::from_secs(HOTKEY_RECORDING_SECS);
+        match if timed_out { Captured::Cancel } else { ui.input(|i| capture(&i.events)) } {
+            Captured::Nothing => {}
+            Captured::Refused(why) => st.hotkey_error = Some(why),
+            Captured::Cancel => {
+                st.recording = None;
+                out.push(Action::RecordHotkey(false));
+            }
+            Captured::Got(h) => {
+                st.recording = None;
+                st.hotkey_error = None;
+                p.switch_hotkey = Some(h);
+                out.push(Action::RecordHotkey(false));
+            }
+        }
+    }
     ui.heading(T::TabGeneral.s(lang));
     ui.add_space(8.0);
     egui::Grid::new("general").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
@@ -336,7 +400,38 @@ fn general(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi, out: &mut Ve
         ui.label(T::EdgeCrossing.s(lang));
         toggle(ui, &mut p.edge_crossing);
         ui.end_row();
+
+        ui.label(T::SwitchHotkey.s(lang));
+        ui.horizontal(|ui| {
+            if st.recording.is_some() {
+                ui.label(RichText::new(T::HotkeyPress.s(lang)).color(c.accent));
+                if secondary(ui, T::HotkeyCancel.s(lang)).clicked() {
+                    st.recording = None;
+                    out.push(Action::RecordHotkey(false));
+                }
+            } else {
+                let text = match p.switch_hotkey {
+                    Some(h) => h.label(cfg!(target_os = "macos")),
+                    None => T::HotkeyOff.s(lang).to_string(),
+                };
+                if secondary(ui, &text).clicked() {
+                    st.recording = Some(Instant::now());
+                    st.hotkey_error = None;
+                    out.push(Action::RecordHotkey(true));
+                }
+                if p.switch_hotkey.is_some() && secondary(ui, T::HotkeyTurnOff.s(lang)).clicked() {
+                    p.switch_hotkey = None;
+                }
+                if p.switch_hotkey != Some(Hotkey::SWITCH) && secondary(ui, T::HotkeyDefault.s(lang)).clicked() {
+                    p.switch_hotkey = Some(Hotkey::SWITCH);
+                }
+            }
+        });
+        ui.end_row();
     });
+    if let (Some(why), true) = (st.hotkey_error, st.recording.is_some()) {
+        ui.label(RichText::new(why.s(lang)).small().color(c.danger));
+    }
     if !p.edge_crossing {
         ui.label(RichText::new(T::EdgeCrossingHint.s(lang)).small().color(ui.visuals().weak_text_color()));
     }
@@ -435,6 +530,44 @@ mod tests {
         let mut p = Prefs::of(&Settings::default());
         p.device_name = "맥북".into();
         p
+    }
+
+    fn key(key: egui::Key, ctrl: bool, alt: bool, shift: bool, mac_cmd: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers { alt, ctrl, shift, mac_cmd, command: ctrl },
+        }
+    }
+
+    #[test]
+    fn egui_keys_map_to_hotkey_keys() {
+        assert_eq!(vk_of(egui::Key::K), Some(0x4B));
+        assert_eq!(vk_of(egui::Key::Num5), Some(0x35));
+        assert_eq!(vk_of(egui::Key::F9), Some(0x78));
+        for k in [egui::Key::Space, egui::Key::Escape, egui::Key::ArrowLeft, egui::Key::F13, egui::Key::Tab] {
+            assert_eq!(vk_of(k), None, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn recording_takes_a_chord_and_refuses_the_rest() {
+        let k = egui::Key::K;
+        assert_eq!(capture(&[]), Captured::Nothing);
+        assert_eq!(capture(&[key(k, true, true, false, false)]), Captured::Got(Hotkey::SWITCH));
+        assert_eq!(
+            capture(&[key(egui::Key::F9, false, true, true, false)]),
+            Captured::Got(Hotkey { mods: MOD_ALT | MOD_SHIFT, vk: 0x78 })
+        );
+        assert_eq!(capture(&[key(egui::Key::Escape, false, false, false, false)]), Captured::Cancel);
+        assert_eq!(capture(&[key(k, false, false, false, false)]), Captured::Refused(T::HotkeyNeedsModifier));
+        assert_eq!(capture(&[key(k, false, false, false, true)]), Captured::Refused(T::HotkeyNeedsModifier));
+        assert_eq!(capture(&[key(k, true, false, false, true)]), Captured::Refused(T::HotkeyNeedsModifier));
+        assert_eq!(capture(&[key(egui::Key::Space, true, true, false, false)]), Captured::Refused(T::HotkeyBadKey));
+        // Ctrl+Esc is not a cancel.
+        assert_eq!(capture(&[key(egui::Key::Escape, true, false, false, false)]), Captured::Refused(T::HotkeyBadKey));
     }
 
     #[test]

@@ -258,6 +258,21 @@ impl Hotkey {
         (mods != 0).then_some(Hotkey { mods, vk: vk? })
     }
 
+    /// For display: "Ctrl+Alt+K", or "Control+Option+K" with `mac`.
+    pub fn label(&self, mac: bool) -> String {
+        let mut out = String::new();
+        for (bit, win, apple) in
+            [(MOD_CTRL, "Ctrl", "Control"), (MOD_ALT, "Alt", "Option"), (MOD_SHIFT, "Shift", "Shift")]
+        {
+            if self.mods & bit != 0 {
+                out.push_str(if mac { apple } else { win });
+                out.push('+');
+            }
+        }
+        out.push_str(&self.to_string().rsplit('+').next().unwrap_or("?").to_ascii_uppercase());
+        out
+    }
+
     /// Whether this key-down completes the chord (exactly these modifiers held).
     pub fn pressed(&self, mods: u8, vk: u16, down: bool) -> bool {
         down && vk == self.vk && mods == self.mods
@@ -330,6 +345,13 @@ mod tests {
         for h in ["ctrl+alt+k", "ctrl+alt+shift+f1", "shift+9"] {
             assert_eq!(Hotkey::parse(h).unwrap().to_string(), h);
         }
+    }
+
+    #[test]
+    fn hotkey_label() {
+        assert_eq!(Hotkey::SWITCH.label(false), "Ctrl+Alt+K");
+        assert_eq!(Hotkey::SWITCH.label(true), "Control+Option+K");
+        assert_eq!(Hotkey::parse("shift+alt+f9").unwrap().label(false), "Alt+Shift+F9");
     }
 
     #[test]

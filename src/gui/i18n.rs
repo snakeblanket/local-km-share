@@ -192,8 +192,22 @@ tr! {
     CheckUpdates => ("업데이트 확인", "Check for updates"),
     EdgeCrossing => ("가장자리로 넘기기", "Switch at the screen edge"),
     EdgeCrossingHint => (
-        "끄면 화면 끝으로 밀어도 넘어가지 않아요. 전환 단축키(기본 Ctrl+Alt+K)로만 넘어가요.",
-        "When off, pushing the cursor to the edge does nothing; only the switch hotkey (default Ctrl+Alt+K) moves control."
+        "끄면 화면 끝으로 밀어도 넘어가지 않아요. 전환 단축키로만 넘어가요.",
+        "When off, pushing the cursor to the edge does nothing; only the switch hotkey moves control."
+    ),
+    SwitchHotkey => ("전환 단축키", "Switch hotkey"),
+    HotkeyPress => ("바꿀 키 조합을 누르세요 (Esc: 취소)", "Press the new key combination (Esc: cancel)"),
+    HotkeyOff => ("사용 안 함", "Off"),
+    HotkeyTurnOff => ("끄기", "Turn off"),
+    HotkeyDefault => ("기본값", "Default"),
+    HotkeyCancel => ("취소", "Cancel"),
+    HotkeyNeedsModifier => (
+        "Ctrl, Alt, Shift 중 하나 이상과 함께 누르세요",
+        "Hold Ctrl, Alt or Shift together with the key"
+    ),
+    HotkeyBadKey => (
+        "A–Z, 0–9, F1–F12 중에서 고르세요",
+        "Use a letter, a digit or F1 to F12"
     ),
     UpdateAvailable => ("새 버전이 있어요: {name}", "A new version is available: {name}"),
     Download => ("다운로드", "Download"),

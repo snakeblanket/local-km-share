@@ -114,6 +114,12 @@ pub enum Command {
     /// Ends this side's outbound pairing in progress (it reports `PairResult` "cancelled");
     /// nothing happens when none is in progress.
     CancelPair,
+    /// The settings window is capturing a new switch hotkey (`on`) or stopped: while it is,
+    /// the engine lets the hotkey through to the window instead of acting on it. It resumes
+    /// by itself after `HOTKEY_RECORDING_SECS` if the window never says it stopped.
+    RecordingHotkey {
+        on: bool,
+    },
     /// Replaces every setting except the peer record, saves them and applies them live.
     UpdatePrefs {
         prefs: Prefs,

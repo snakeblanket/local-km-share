@@ -25,7 +25,7 @@ edge_crossing = true
 # Hotkey that hands control to the other computer, takes it back, or takes it from the other
 # computer (press it on whichever keyboard you are using). Modifiers ctrl, alt, shift (Control and
 # Option on a Mac), plus one key: a-z, 0-9 or f1-f12, e.g. "ctrl+alt+k". "off" disables it.
-# Works whether or not edge_crossing is on. Needs a restart to change.
+# Works whether or not edge_crossing is on. Also set in Settings > General (applies at once).
 switch_hotkey = "ctrl+alt+k"
 
 # Check GitHub once a day for a newer release (GUI only; when off, no request is made)
