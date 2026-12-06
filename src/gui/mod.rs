@@ -76,12 +76,6 @@ fn write_prefs(path: &Path, p: &Prefs) -> Result<()> {
 }
 
 pub fn run() -> Result<()> {
-    #[cfg(windows)]
-    unsafe {
-        // Launched by double-click: drop the console window that comes with a console-subsystem exe.
-        let _ = ::windows::Win32::System::Console::FreeConsole();
-    }
-
     let instance = match sys::single_instance(sys::INSTANCE_PORT) {
         sys::Instance::Primary(rx) => rx,
         sys::Instance::Secondary => {

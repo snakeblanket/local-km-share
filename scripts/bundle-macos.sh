@@ -54,6 +54,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>LSUIElement</key><true/>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>NSLocalNetworkUsageDescription</key><string>다른 컴퓨터를 찾고 마우스·키보드를 공유하려면 로컬 네트워크 접근이 필요합니다.</string>
   <key>NSBonjourServices</key><array><string>_lkvm._tcp</string></array>
 </dict></plist>
@@ -61,6 +63,16 @@ PLIST
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+
+# App icon: AppIcon.icns built from the 1024 px master.
+ICONSET="$TMP/AppIcon.iconset"
+mkdir "$ICONSET"
+for s in 16 32 128 256 512; do
+    sips -z "$s" "$s" assets/icons/app-1024.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+    sips -z "$((s * 2))" "$((s * 2))" assets/icons/app-1024.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+done
+mkdir -p "$APP/Contents/Resources"
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
 # Submits $1 for notarization and waits; on rejection prints Apple's log and stops.
 notarize() {

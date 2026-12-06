@@ -28,6 +28,9 @@ mdns-sd = "0.22.1"
 flume = { version = "0.12.0", default-features = false }
 sys-locale = "0.3"
 
+[build-dependencies]
+embed-resource = "3"
+
 [dev-dependencies]
 tiny-skia = "0.11" # examples/make_icons.rs only
 

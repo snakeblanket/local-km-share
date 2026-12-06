@@ -1,6 +1,9 @@
 # 이 파일은 GUI가 관리하는 config.toml(자동 생성)의 예시입니다. 엔진은 `local-kvm --supervised --config <경로>`로만 실행됩니다.
 # 역할(master/client), 주소, 방향 플래그는 없습니다. 상대 컴퓨터는 페어링으로 등록되며 [peer] 항목은 엔진/GUI가 기록합니다.
 
+# 화면 언어: system(운영체제 설정 따름) | ko | en
+language = "system"
+
 device_name = "My Computer"     # 상대에게 보이는 이 컴퓨터 이름
 edge_inset = 16                 # 전환 후 커서를 가장자리에서 안쪽으로 둘 픽셀 수 (핑퐁 방지)
 
