@@ -20,7 +20,6 @@ pub struct PermissionStatus {
 
 /// A permission the GUI can ask for or open the settings page of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // for the GUI (next tasks)
 pub enum Perm {
     Accessibility,
     InputMonitoring,

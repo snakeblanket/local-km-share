@@ -75,6 +75,9 @@ macro_rules! tr {
 
 tr! {
     StepOf => ("{name} / 4", "{name} / 4"),
+    StepPermissions => ("권한", "Permissions"),
+    StepFind => ("기기 찾기", "Find device"),
+    StepCode => ("연결 코드", "Connection code"),
     PermTitle => ("입력 권한 켜기", "Turn on input permissions"),
     PermAccessibility => ("손쉬운 사용", "Accessibility"),
     PermInput => ("입력 모니터링", "Input Monitoring"),

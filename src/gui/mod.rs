@@ -1,36 +1,73 @@
-//! Settings window + tray icon. The engine runs as a child process (this same binary,
-//! launched with `--config <file> --supervised`), so Start/Stop is a clean process lifecycle.
+//! The app shell: the window (onboarding guide, later settings), the tray icon, and the
+//! engine child process (this same binary run as `--config <file> --supervised`).
 
-#[allow(dead_code)] // used by the new shell (Task 5)
 mod engine;
-#[allow(dead_code)]
+#[allow(dead_code)] // texts and `T::ALL` used by the settings window (Task 6) and tests
 mod i18n;
-#[allow(dead_code)]
+#[allow(dead_code)] // settings tabs, NewDevice and AskUnpair are for the settings window (Task 6)
 mod model;
-#[allow(dead_code)]
+mod onboarding;
+#[allow(dead_code)] // autostart, firewall and clipboard helpers are for Task 6
 mod sys;
-#[allow(dead_code)]
 mod theme;
-#[allow(dead_code)]
+mod tray;
+#[allow(dead_code)] // `toggle` is for the settings window (Task 6)
 mod widgets;
 
-use crate::config::{self, Settings};
-use crate::ipc;
-use crate::keymap::{LangKey, MacMod, ModMap};
-use anyhow::{anyhow, Context as _, Result};
+use crate::config::{self, Prefs, Settings};
+use crate::ipc::{Command, PeerSummary};
+use crate::platform::PermissionStatus;
+use anyhow::{anyhow, Result};
 use eframe::egui;
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use engine::{EngineProcess, Incoming, RestartPolicy};
+use i18n::{fill, Lang, T};
+use model::{Action, Confirm, Model, Screen};
+use onboarding::OnboardingUi;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray::{tray_view, Tray, TrayItem};
 
-const MAX_LOG_LINES: usize = 500;
+const ONBOARDING_SIZE: [f32; 2] = [520.0, 460.0];
+const SETTINGS_SIZE: [f32; 2] = [680.0, 480.0];
+/// How often permissions are re-checked while the permissions step is shown.
+const PROBE_EVERY: Duration = Duration::from_millis(1500);
+
+fn config_path() -> PathBuf {
+    config::config_dir().join("config.toml")
+}
+
+fn perms_ok(p: PermissionStatus) -> bool {
+    p.accessibility && p.input_monitoring
+}
+
+fn window_size(s: Screen) -> [f32; 2] {
+    match s {
+        Screen::Settings(_) => SETTINGS_SIZE,
+        _ => ONBOARDING_SIZE,
+    }
+}
+
+/// Permissions are re-checked (every `PROBE_EVERY`) while they are missing and no engine
+/// runs, whether or not the guide is shown.
+fn needs_reprobe(perms: PermissionStatus, engine_running: bool) -> bool {
+    !perms_ok(perms) && !engine_running
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AfterProbe {
+    Nothing,
+    /// Start the engine; `advance_guide`: also leave the permissions step.
+    StartEngine { advance_guide: bool },
+}
+
+/// What a finished re-probe (not one for an engine exit) leads to.
+fn after_probe(perms: PermissionStatus, screen: Screen) -> AfterProbe {
+    if !perms_ok(perms) {
+        return AfterProbe::Nothing;
+    }
+    AfterProbe::StartEngine { advance_guide: screen == Screen::Onboarding(model::Step::Permissions) }
+}
 
 pub fn run() -> Result<()> {
     #[cfg(windows)]
@@ -39,423 +76,428 @@ pub fn run() -> Result<()> {
         let _ = ::windows::Win32::System::Console::FreeConsole();
     }
 
+    let instance = match sys::single_instance(sys::INSTANCE_PORT) {
+        sys::Instance::Primary(rx) => rx,
+        sys::Instance::Secondary => {
+            log::info!("Local KVM is already running; asked it to show its window");
+            return Ok(());
+        }
+    };
+
+    let path = config_path();
+    // Read-only here: the engine owns the file. A broken file is never overwritten.
+    let (settings, load_error) = match Settings::load(&path) {
+        Ok(s) => (s, None),
+        Err(e) => {
+            log::error!("{e:#}");
+            (Settings::default(), Some(format!("{} ({e:#})", path.display())))
+        }
+    };
+    let perms = sys::probe_permissions();
+    let peer = settings.peer.as_ref().map(|p| PeerSummary { id: p.id.clone(), name: p.name.clone(), os: p.os, edge: p.edge });
+    let mut model = Model::new(Prefs::of(&settings), peer, perms_ok(perms));
+    model.error = load_error.clone();
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([460.0, 640.0]).with_min_inner_size([420.0, 480.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Local KVM")
+            .with_inner_size(window_size(model.screen))
+            .with_resizable(false)
+            .with_visible(model.screen != Screen::Hidden),
         ..Default::default()
     };
-    eframe::run_native("local-kvm", options, Box::new(|cc| Ok(Box::new({
-        theme::install_korean_font(&cc.egui_ctx);
-        App::new(&cc.egui_ctx)
-    }))))
-        .map_err(|e| anyhow!("GUI failed: {e}"))
+    eframe::run_native(
+        "Local KVM",
+        options,
+        Box::new(move |cc| {
+            theme::install(&cc.egui_ctx);
+            Ok(Box::new(App::new(&cc.egui_ctx, model, path, load_error.is_none(), perms, instance)))
+        }),
+    )
+    .map_err(|e| anyhow!("GUI failed: {e}"))
 }
-
-// ---------------------------------------------------------------- settings
-// Placeholder form until the GUI rewrite: pairing and the peer record live in the engine.
-
-fn config_path() -> PathBuf {
-    config::config_dir().join("config.toml")
-}
-
-// ---------------------------------------------------------------- engine process
-
-#[derive(Default)]
-struct Shared {
-    log: Mutex<VecDeque<String>>,
-    state: Mutex<String>, // "", waiting, connected, remote, controlled
-}
-
-impl Shared {
-    fn push_log(&self, line: String) {
-        let mut l = self.log.lock().unwrap();
-        if l.len() >= MAX_LOG_LINES {
-            l.pop_front();
-        }
-        l.push_back(line);
-    }
-}
-
-struct Engine {
-    child: Child,
-    stdin: Option<ChildStdin>,
-}
-
-fn pump(reader: impl std::io::Read + Send + 'static, shared: Arc<Shared>, ctx: egui::Context) {
-    thread::spawn(move || {
-        for line in BufReader::new(reader).lines().map_while(|l| l.ok()) {
-            match serde_json::from_str::<ipc::Event>(&line) {
-                Ok(ipc::Event::Status { state }) => {
-                    *shared.state.lock().unwrap() = match state {
-                        ipc::State::Connected => "connected",
-                        ipc::State::Forwarding => "remote",
-                        ipc::State::Controlled => "controlled",
-                        _ => "waiting",
-                    }
-                    .to_string()
-                }
-                Ok(ipc::Event::Log { line }) => shared.push_log(line),
-                Ok(_) => {}
-                Err(_) => shared.push_log(line),
-            }
-            ctx.request_repaint();
-        }
-    });
-}
-
-fn spawn_engine(cfg: &PathBuf, shared: &Arc<Shared>, ctx: &egui::Context) -> Result<Engine> {
-    let exe = std::env::current_exe().context("locating own executable")?;
-    let mut cmd = Command::new(exe);
-    cmd.arg("--config").arg(cfg).arg("--supervised");
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = cmd.spawn().context("starting engine")?;
-    let stdin = child.stdin.take();
-    pump(child.stdout.take().unwrap(), shared.clone(), ctx.clone());
-    pump(child.stderr.take().unwrap(), shared.clone(), ctx.clone());
-    Ok(Engine { child, stdin })
-}
-
-impl Engine {
-    /// Closing stdin tells the engine to release keys/buttons and exit; kill if it does not.
-    fn stop(mut self) {
-        drop(self.stdin.take());
-        let deadline = Instant::now() + Duration::from_millis(1500);
-        while Instant::now() < deadline {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(30));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-// ---------------------------------------------------------------- tray
-
-struct Tray {
-    icon: TrayIcon,
-    toggle: MenuItem,
-    show_id: MenuId,
-    toggle_id: MenuId,
-    quit_id: MenuId,
-    events: Receiver<MenuId>,
-}
-
-fn make_icon() -> Icon {
-    const N: u32 = 32;
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            let d = (dx * dx + dy * dy).sqrt();
-            let px: [u8; 4] = if d <= 6.0 {
-                [255, 255, 255, 255]
-            } else if d <= 14.5 {
-                [48, 120, 240, 255]
-            } else {
-                [0, 0, 0, 0]
-            };
-            rgba.extend_from_slice(&px);
-        }
-    }
-    Icon::from_rgba(rgba, N, N).expect("valid icon")
-}
-
-fn make_tray(ctx: &egui::Context) -> Option<Tray> {
-    let menu = Menu::new();
-    let show = MenuItem::new("Show window", true, None);
-    let toggle = MenuItem::new("Start", true, None);
-    let quit = MenuItem::new("Quit", true, None);
-    menu.append_items(&[&show, &toggle, &PredefinedMenuItem::separator(), &quit]).ok()?;
-    let icon = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("local-kvm: stopped")
-        .with_icon(make_icon())
-        .build()
-        .ok()?;
-
-    let (tx, rx) = mpsc::channel();
-    let ctx = ctx.clone();
-    MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
-        let _ = tx.send(ev.id);
-        ctx.request_repaint();
-    })));
-    Some(Tray {
-        icon,
-        show_id: show.id().clone(),
-        toggle_id: toggle.id().clone(),
-        quit_id: quit.id().clone(),
-        toggle,
-        events: rx,
-    })
-}
-
-// ---------------------------------------------------------------- app
 
 struct App {
-    settings: Settings,
+    ctx: egui::Context,
+    model: Model,
     path: PathBuf,
-    shared: Arc<Shared>,
-    engine: Option<Engine>,
-    error: Option<String>,
-    /// Set when config.toml exists but could not be read; saving would overwrite it, so Start is refused.
-    load_error: Option<String>,
+    /// config.toml was read; false means it is broken: no engine, and nothing is written.
+    config_ok: bool,
+    perms: PermissionStatus,
+    /// A permission probe running on a background thread.
+    probe: Option<Receiver<PermissionStatus>>,
+    last_probe: Instant,
+    /// The engine exited by itself; handled once the permission probe returns.
+    exit_pending: bool,
+    engine: Option<EngineProcess>,
+    engine_tx: Sender<Incoming>,
+    engine_rx: Receiver<Incoming>,
+    restarts: RestartPolicy,
+    instance: Receiver<()>,
     tray: Option<Tray>,
-    last_title: String,
+    onboarding: OnboardingUi,
+    /// The screen the window was last set up for (`None`: not yet).
+    shown: Option<Screen>,
+    /// Bring the window to the front on the next frame even if the screen is unchanged.
+    raise: bool,
     quitting: bool,
 }
 
 impl App {
-    fn new(ctx: &egui::Context) -> Self {
-        let path = config_path();
-        let (settings, load_error) = match Settings::load(&path) {
-            Ok(s) => (s, None),
+    fn new(
+        ctx: &egui::Context,
+        model: Model,
+        path: PathBuf,
+        config_ok: bool,
+        perms: PermissionStatus,
+        instance: Receiver<()>,
+    ) -> App {
+        let lang = i18n::current(model.prefs.language);
+        let tray = match Tray::new(ctx, &tray_view(&model, lang), lang) {
+            Ok(t) => Some(t),
             Err(e) => {
-                log::error!("{e:#}");
-                (Settings::default(), Some(format!("{e:#}")))
+                log::error!("tray icon: {e:#}");
+                None
             }
         };
-        App {
-            settings,
-            error: load_error.clone(),
-            load_error,
-            tray: make_tray(ctx),
+        let (engine_tx, engine_rx) = mpsc::channel();
+        let mut app = App {
+            ctx: ctx.clone(),
+            shown: Some(model.screen), // the window was created for it
+            model,
             path,
-            shared: Arc::new(Shared::default()),
+            config_ok,
+            perms,
+            probe: None,
+            last_probe: Instant::now(),
+            exit_pending: false,
             engine: None,
-            last_title: String::new(),
+            engine_tx,
+            engine_rx,
+            restarts: RestartPolicy::default(),
+            instance,
+            tray,
+            onboarding: OnboardingUi::default(),
+            raise: false,
             quitting: false,
-        }
+        };
+        app.start_engine();
+        app
     }
 
-    fn running(&self) -> bool {
-        self.engine.is_some()
+    fn lang(&self) -> Lang {
+        i18n::current(self.model.prefs.language)
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
-        if let Some(e) = &self.load_error {
-            self.error = Some(format!("config.toml was not loaded, so it will not be overwritten: {e}"));
+    /// Starts the engine if it can run: config readable, permissions granted, not running.
+    fn start_engine(&mut self) {
+        if !self.config_ok || !perms_ok(self.perms) || self.engine.is_some() {
             return;
         }
-        self.error = None;
-        // The engine owns the paired-device record (pairing, layout, unpair write it):
-        // never overwrite it with the copy this window loaded at startup.
-        match Settings::load(&self.path) {
-            Ok(disk) => self.settings.peer = disk.peer,
+        let ctx = self.ctx.clone();
+        match EngineProcess::spawn(&self.path, self.engine_tx.clone(), move || ctx.request_repaint()) {
+            Ok(e) => {
+                self.engine = Some(e);
+                self.model.error = None; // a fresh start clears an earlier spawn or restart failure
+                let cmds = self.model.act(Action::EngineStarted, Instant::now());
+                self.send(cmds);
+            }
             Err(e) => {
-                // Writing back would replace the engine's record with this window's stale copy.
-                let msg = format!("config.toml could not be re-read, not starting (nothing was written): {e:#}");
-                self.shared.push_log(msg.clone());
-                self.error = Some(msg);
-                return;
+                let msg = format!("{e:#}");
+                self.model.push_log(msg.clone());
+                self.model.error = Some(msg);
             }
         }
-        let write = || self.settings.save(&self.path);
-        if let Err(e) = write() {
-            self.error = Some(format!("Cannot save config: {e}"));
-            return;
-        }
-        self.shared.log.lock().unwrap().clear();
-        *self.shared.state.lock().unwrap() = "waiting".into();
-        match spawn_engine(&self.path, &self.shared, ctx) {
-            Ok(e) => self.engine = Some(e),
-            Err(e) => self.error = Some(format!("{e:#}")),
+    }
+
+    fn send(&mut self, cmds: Vec<Command>) {
+        let Some(engine) = &mut self.engine else { return };
+        for c in cmds {
+            if let Err(e) = engine.send(&c) {
+                log::warn!("sending {c:?} to the engine: {e}");
+            }
         }
     }
 
-    fn stop(&mut self) {
+    /// Applies a user action and sends what it produces.
+    fn act(&mut self, a: Action) {
+        let prefs = match &a {
+            Action::SetPrefs(p) => Some(p.clone()),
+            _ => None,
+        };
+        let cmds = self.model.act(a, Instant::now());
+        if let (Some(p), true) = (prefs, cmds.is_empty()) {
+            self.save_prefs(&p); // no engine to persist them
+        }
+        self.send(cmds);
+    }
+
+    /// Writes `p` into config.toml directly (the engine is not running), keeping the peer record.
+    fn save_prefs(&mut self, p: &Prefs) {
+        if !self.config_ok {
+            return; // never overwrite a file we could not read
+        }
+        let result = Settings::load(&self.path).and_then(|mut s| {
+            p.apply(&mut s);
+            s.save(&self.path)
+        });
+        if let Err(e) = result {
+            let msg = format!("{e:#}");
+            self.model.push_log(msg.clone());
+            self.model.error = Some(msg);
+        }
+    }
+
+    fn start_probe(&mut self) {
+        if self.probe.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(sys::probe_permissions());
+            ctx.request_repaint();
+        });
+        self.probe = Some(rx);
+        self.last_probe = Instant::now();
+    }
+
+    fn poll_probe(&mut self) {
+        let Some(rx) = &self.probe else { return };
+        let result = match rx.try_recv() {
+            Ok(p) => p,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.probe = None;
+                return;
+            }
+        };
+        self.probe = None;
+        self.perms = result;
+        let ok = perms_ok(result);
+        if self.exit_pending {
+            self.exit_pending = false;
+            self.model.act(Action::EngineExited { permissions_ok: ok }, Instant::now());
+            if ok {
+                if self.restarts.on_exit(Instant::now()) {
+                    self.start_engine();
+                } else {
+                    self.model.error = Some(T::EngineFailed.s(self.lang()).to_string());
+                }
+            }
+        } else if let AfterProbe::StartEngine { advance_guide } = after_probe(result, self.model.screen) {
+            // Granted while the guide was closed too: the engine starts either way.
+            if advance_guide {
+                self.act(Action::PermissionsOk);
+            }
+            self.start_engine();
+        }
+    }
+
+    /// Second launch or tray "Settings…": show the window, reopening it on the unfinished
+    /// guide or the settings when it was hidden.
+    fn show_window(&mut self) {
+        let permissions_ok = perms_ok(self.perms) || self.engine.is_some();
+        self.act(Action::Reopen { permissions_ok });
+        self.raise = true;
+    }
+
+    /// An engine that exited by itself: re-check permissions, then restart or ask for them.
+    fn poll_engine(&mut self) {
+        let Some(status) = self.engine.as_mut().and_then(|e| e.exited()) else { return };
+        self.engine = None;
+        self.model.push_log(format!("engine exited ({status})"));
+        self.exit_pending = true;
+        self.probe = None; // a probe started before the exit may be stale
+        self.start_probe();
+    }
+
+    fn handle_tray(&mut self) {
+        let Some(tray) = &mut self.tray else { return };
+        for item in tray.events() {
+            match item {
+                TrayItem::Repair => self.act(Action::Repair),
+                TrayItem::Sharing(on) => self.act(Action::SetSharing(on)),
+                TrayItem::Clipboard(on) => {
+                    let mut p = self.model.prefs.clone();
+                    p.clipboard = on;
+                    self.act(Action::SetPrefs(p));
+                }
+                TrayItem::Settings => self.show_window(),
+                TrayItem::Quit => self.quit(),
+                TrayItem::Header(_) | TrayItem::Separator => {}
+            }
+        }
+    }
+
+    fn quit(&mut self) {
+        self.quitting = true;
         if let Some(e) = self.engine.take() {
             e.stop();
         }
-        self.shared.state.lock().unwrap().clear();
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    fn toggle(&mut self, ctx: &egui::Context) {
-        if self.running() {
-            self.stop();
-        } else {
-            self.start(ctx);
-        }
-    }
-
-    /// Detects an engine that exited on its own (bad config, missing permission, port in use...).
-    fn poll_engine(&mut self) {
-        let exited = match &mut self.engine {
-            Some(e) => e.child.try_wait().ok().flatten(),
-            None => None,
-        };
-        if let Some(status) = exited {
-            self.engine = None;
-            self.shared.state.lock().unwrap().clear();
-            self.error = Some(format!("Engine stopped ({status}). See the log below."));
-        }
-    }
-
-    fn status_text(&self) -> (&'static str, egui::Color32) {
-        if !self.running() {
-            return ("Stopped", egui::Color32::GRAY);
-        }
-        match self.shared.state.lock().unwrap().as_str() {
-            "connected" => ("Connected", egui::Color32::from_rgb(60, 180, 90)),
-            "remote" => ("Controlling the other machine", egui::Color32::from_rgb(70, 140, 250)),
-            "controlled" => ("Controlled by the other machine", egui::Color32::from_rgb(170, 110, 240)),
-            _ => ("Waiting for the other machine...", egui::Color32::from_rgb(230, 170, 40)),
-        }
-    }
-
-    fn handle_tray(&mut self, ctx: &egui::Context) {
-        let ids: Vec<MenuId> = match &self.tray {
-            Some(t) => t.events.try_iter().collect(),
-            None => return,
-        };
-        for id in ids {
-            let (show, toggle, quit) = {
-                let t = self.tray.as_ref().unwrap();
-                (id == t.show_id, id == t.toggle_id, id == t.quit_id)
-            };
-            if show {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            } else if toggle {
-                self.toggle(ctx);
-            } else if quit {
-                self.quitting = true;
-                self.stop();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-    }
-
-    fn refresh_tray(&mut self) {
-        let (text, _) = self.status_text();
-        let title = format!("local-kvm: {text}");
-        if title == self.last_title {
+    /// Shows, hides and sizes the window to match the model's screen.
+    fn sync_window(&mut self) {
+        let screen = self.model.screen;
+        if self.shown == Some(screen) && !self.raise {
             return;
         }
-        if let Some(t) = &self.tray {
-            let _ = t.icon.set_tooltip(Some(&title));
-            t.toggle.set_text(if self.running() { "Stop" } else { "Start" });
+        if screen == Screen::Hidden {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            let [w, h] = window_size(screen);
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        self.last_title = title;
+        self.shown = Some(screen);
+        self.raise = false;
+    }
+
+    fn confirm_dialog(&mut self, ui: &mut egui::Ui, lang: Lang) -> Option<Action> {
+        let confirm = self.model.confirm.clone()?;
+        let name = self.model.peer.as_ref().map_or(String::new(), |p| p.name.clone());
+        let (text, yes) = match confirm {
+            Confirm::Replace { .. } => (fill(T::ConfirmReplace.s(lang), &name), T::Connect),
+            Confirm::Unpair => (fill(T::ConfirmUnpair.s(lang), &name), T::Unpair),
+        };
+        let mut picked = None;
+        let modal = egui::Modal::new(egui::Id::unique("confirm")).show(ui.ctx(), |ui| {
+            ui.set_max_width(360.0);
+            ui.label(text);
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let clicked = if confirm == Confirm::Unpair {
+                    widgets::danger(ui, yes.s(lang)).clicked()
+                } else {
+                    widgets::primary(ui, yes.s(lang)).clicked()
+                };
+                if clicked {
+                    picked = Some(Action::ConfirmYes);
+                }
+                if widgets::secondary(ui, T::Cancel.s(lang)).clicked() {
+                    picked = Some(Action::ConfirmNo);
+                }
+            });
+        });
+        if picked.is_none() && modal.should_close() {
+            picked = Some(Action::ConfirmNo);
+        }
+        picked
     }
 }
 
 impl eframe::App for App {
-    /// Runs even while the window is hidden, so tray actions and engine exits are still handled.
+    /// Runs every frame, also while the window is hidden, so tray clicks and engine
+    /// events are handled.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.handle_tray(ctx);
+        let now = Instant::now();
+        while let Ok(msg) = self.engine_rx.try_recv() {
+            match msg {
+                Incoming::Event(ev) => self.model.apply(ev, now),
+                Incoming::Line(line) => self.model.push_log(line),
+            }
+        }
+        let cmds = self.model.take_commands();
+        self.send(cmds);
+
+        while self.instance.try_recv().is_ok() {
+            self.show_window();
+        }
+
+        self.handle_tray();
+        if self.quitting {
+            return;
+        }
         self.poll_engine();
-        self.refresh_tray();
-        ctx.request_repaint_after(Duration::from_millis(500));
+        self.poll_probe();
+        if !self.exit_pending
+            && needs_reprobe(self.perms, self.engine.is_some())
+            && self.last_probe.elapsed() >= PROBE_EVERY
+        {
+            self.start_probe();
+        }
+
+        // Red X: hide to the tray; quitting happens only from the tray menu.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.act(Action::CloseWindow);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.shown = Some(Screen::Hidden);
+        }
+        self.sync_window();
+
+        let lang = self.lang();
+        if let Some(tray) = &mut self.tray {
+            tray.update(&tray_view(&self.model, lang), lang);
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-
-        // Close button hides to the tray (if there is one) instead of quitting.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            if self.tray.is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            } else {
-                self.stop();
-            }
+        let lang = self.lang();
+        let mut actions = Vec::new();
+        if let Some(err) = &self.model.error {
+            let c = theme::palette(ui.visuals().dark_mode);
+            egui::Panel::bottom("error").show(ui, |ui| {
+                ui.label(egui::RichText::new(err).small().color(c.warn));
+            });
         }
-
         egui::CentralPanel::default().show(ui, |ui| {
-            let (text, color) = self.status_text();
-            ui.horizontal(|ui| {
-                ui.heading("local-kvm");
-                ui.colored_label(color, text);
-            });
-            ui.add_space(6.0);
-
-            let running = self.running();
-            let label = if running { "Stop" } else { "Start" };
-            if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(label)).clicked() {
-                self.toggle(&ctx);
-            }
-            if let Some(err) = &self.error {
-                ui.colored_label(egui::Color32::from_rgb(230, 80, 80), err);
-            }
-            ui.add_space(8.0);
-            ui.separator();
-
-            ui.add_enabled_ui(!running, |ui| self.settings_form(ui));
-
-            ui.separator();
-            ui.label("Log");
-            egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                for line in self.shared.log.lock().unwrap().iter() {
-                    ui.monospace(line);
+            match self.model.screen {
+                Screen::Onboarding(_) => {
+                    actions = onboarding::show(ui, &self.model, lang, self.perms, &mut self.onboarding);
                 }
-            });
+                Screen::Settings(_) => {
+                    ui.heading(T::MenuSettings.s(lang));
+                    ui.label("Task 6");
+                }
+                Screen::Hidden => {}
+            }
         });
+        if let Some(a) = self.confirm_dialog(ui, lang) {
+            actions.push(a);
+        }
+        for a in actions {
+            self.act(a);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.quitting = true;
-        self.stop();
+        if let Some(e) = self.engine.take() {
+            e.stop();
+        }
     }
 }
 
-impl App {
-    fn settings_form(&mut self, ui: &mut egui::Ui) {
-        let s = &mut self.settings;
-        egui::Grid::new("settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label("Edge inset (px)");
-            ui.add(egui::DragValue::new(&mut s.edge_inset).range(2..=200));
-            ui.end_row();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::{Step, Tab};
 
-            ui.label("Invert scroll");
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut s.invert_scroll_x, "horizontal");
-                ui.checkbox(&mut s.invert_scroll_y, "vertical");
-            });
-            ui.end_row();
+    const NONE: PermissionStatus = PermissionStatus { accessibility: false, input_monitoring: false };
+    const PART: PermissionStatus = PermissionStatus { accessibility: true, input_monitoring: false };
+    const ALL: PermissionStatus = PermissionStatus { accessibility: true, input_monitoring: true };
 
-            ui.label("Clipboard");
-            ui.checkbox(&mut s.clipboard, "Share text when the cursor moves across");
-            ui.end_row();
-        });
+    #[test]
+    fn reprobe_while_missing_and_stopped() {
+        assert!(needs_reprobe(NONE, false));
+        assert!(needs_reprobe(PART, false));
+        assert!(!needs_reprobe(ALL, false));
+        assert!(!needs_reprobe(PART, true));
+    }
 
-        ui.add_space(4.0);
-        ui.collapsing("Modifier keys (Windows <-> Mac)", |ui| {
-            ui.label("Used only when the two machines run different OSes.");
-            egui::Grid::new("keymap").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                let k = &mut s.keymap;
-                for (label, slot) in [
-                    ("Left Ctrl = Mac", &mut k.lctrl),
-                    ("Right Ctrl = Mac", &mut k.rctrl),
-                    ("Left Alt = Mac", &mut k.lalt),
-                    ("Right Alt = Mac", &mut k.ralt),
-                    ("Left Win = Mac", &mut k.lwin),
-                    ("Right Win = Mac", &mut k.rwin),
-                ] {
-                    ui.label(label);
-                    egui::ComboBox::from_id_salt(label).selected_text(slot.name()).show_ui(ui, |ui| {
-                        for m in MacMod::ALL {
-                            ui.selectable_value(slot, m, m.name());
-                        }
-                    });
-                    ui.end_row();
-                }
-                ui.label("Korean 한/영 key = Mac");
-                egui::ComboBox::from_id_salt("hangul").selected_text(k.hangul.name()).show_ui(ui, |ui| {
-                    for l in LangKey::ALL {
-                        ui.selectable_value(&mut k.hangul, l, l.name());
-                    }
-                });
-                ui.end_row();
-            });
-            if ui.button("Reset to defaults").clicked() {
-                s.keymap = ModMap::default();
-            }
-        });
+    #[test]
+    fn permissions_granted_while_hidden_starts_engine() {
+        assert_eq!(after_probe(ALL, Screen::Hidden), AfterProbe::StartEngine { advance_guide: false });
+        assert_eq!(after_probe(ALL, Screen::Settings(Tab::Layout)), AfterProbe::StartEngine { advance_guide: false });
+        assert_eq!(
+            after_probe(ALL, Screen::Onboarding(Step::Permissions)),
+            AfterProbe::StartEngine { advance_guide: true }
+        );
+        assert_eq!(after_probe(PART, Screen::Hidden), AfterProbe::Nothing);
     }
 }

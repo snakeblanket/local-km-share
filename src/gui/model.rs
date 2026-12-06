@@ -89,6 +89,8 @@ pub enum Action {
     SetPrefs(Prefs),
     EngineStarted,
     EngineExited { permissions_ok: bool },
+    /// Show the hidden window (second launch, tray "Settings…") on `reopen_screen`'s choice.
+    Reopen { permissions_ok: bool },
 }
 
 pub struct Model {
@@ -455,6 +457,15 @@ impl Model {
                 }
                 out
             }
+            Action::Reopen { permissions_ok } => {
+                if self.screen != Screen::Hidden {
+                    return Vec::new();
+                }
+                match reopen_screen(permissions_ok, self.peer.is_some()) {
+                    Screen::Onboarding(Step::FindDevice) => self.act_inner(Action::NewDevice, now),
+                    to => self.go(to, now),
+                }
+            }
             Action::EngineExited { permissions_ok } => {
                 self.engine_running = false;
                 self.state = None;
@@ -501,6 +512,18 @@ impl Model {
             self.log.pop_front();
         }
         self.log.push_back(line);
+    }
+}
+
+/// Where a hidden window reopens: the unfinished guide (permissions, then finding a
+/// device), otherwise the settings.
+pub fn reopen_screen(permissions_ok: bool, has_peer: bool) -> Screen {
+    if !permissions_ok {
+        Screen::Onboarding(Step::Permissions)
+    } else if !has_peer {
+        Screen::Onboarding(Step::FindDevice)
+    } else {
+        Screen::Settings(Tab::Layout)
     }
 }
 
@@ -561,6 +584,37 @@ mod tests {
         m.act(Action::PickDevice(A.into()), t0);
         m.apply(E::PairNeedsCode { peer_name: "회사 PC".into() }, t0);
         m
+    }
+
+    #[test]
+    fn reopen_screen_cases() {
+        assert_eq!(reopen_screen(false, true), Screen::Onboarding(Step::Permissions));
+        assert_eq!(reopen_screen(false, false), Screen::Onboarding(Step::Permissions));
+        assert_eq!(reopen_screen(true, false), Screen::Onboarding(Step::FindDevice));
+        assert_eq!(reopen_screen(true, true), Screen::Settings(Tab::Layout));
+    }
+
+    #[test]
+    fn reopen_from_hidden() {
+        let t0 = Instant::now();
+        // Guide closed on step 1: back to it.
+        let mut m = Model::new(prefs(), None, false);
+        m.act(Action::CloseWindow, t0);
+        m.act(Action::Reopen { permissions_ok: false }, t0);
+        assert_eq!(m.screen, Screen::Onboarding(Step::Permissions));
+        // No peer yet: the device list, with pairing mode on.
+        let mut m = running(None, t0);
+        m.act(Action::CloseWindow, t0);
+        assert_eq!(m.act(Action::Reopen { permissions_ok: true }, t0), vec![C::PairingMode { on: true }]);
+        assert_eq!(m.screen, Screen::Onboarding(Step::FindDevice));
+        // Paired: the settings.
+        let mut m = running(Some(peer(B, "맥북")), t0);
+        assert_eq!(m.act(Action::Reopen { permissions_ok: true }, t0), vec![]);
+        assert_eq!(m.screen, Screen::Settings(Tab::Layout));
+        // Already shown: unchanged.
+        let mut m = running(None, t0);
+        assert_eq!(m.act(Action::Reopen { permissions_ok: true }, t0), vec![]);
+        assert_eq!(m.screen, Screen::Onboarding(Step::FindDevice));
     }
 
     #[test]

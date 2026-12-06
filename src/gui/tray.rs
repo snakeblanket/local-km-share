@@ -1,0 +1,290 @@
+//! Menu-bar (macOS) / notification-area (Windows) icon and its menu.
+
+use super::i18n::{fill, Lang, T};
+use super::model::Model;
+use crate::ipc::State;
+use anyhow::Result;
+use eframe::egui;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrayIconKind {
+    Connected,
+    Connecting,
+    Paused,
+    Attention,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TrayItem {
+    /// Disabled first line: "{peer} · {status}".
+    Header(String),
+    Repair,
+    Sharing(bool),
+    Clipboard(bool),
+    Settings,
+    Quit,
+    Separator,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TrayView {
+    pub icon: TrayIconKind,
+    pub tooltip: String,
+    pub items: Vec<TrayItem>,
+}
+
+/// What the tray shows for `m`.
+pub fn tray_view(m: &Model, lang: Lang) -> TrayView {
+    let repair = m.needs_repair();
+    let mut items = Vec::new();
+    let header = match &m.peer {
+        None => T::StSearching.s(lang).to_string(),
+        Some(p) => {
+            let status = if !m.engine_running {
+                T::StStopped
+            } else if repair {
+                T::StNeedsRepair
+            } else {
+                match m.state {
+                    None | Some(State::Searching | State::Connecting) => T::StConnecting,
+                    Some(State::Connected) => T::StConnected,
+                    Some(State::Forwarding) => T::StForwarding,
+                    Some(State::Controlled) => T::StControlled,
+                    Some(State::Paused) => T::StPaused,
+                    Some(State::NeedsRepair) => T::StNeedsRepair,
+                }
+            };
+            format!("{} · {}", p.name, fill(status.s(lang), &p.name))
+        }
+    };
+    items.push(TrayItem::Header(header.clone()));
+    if repair {
+        items.push(TrayItem::Repair);
+    }
+    if m.peer.is_some() {
+        items.push(TrayItem::Sharing(m.sharing));
+        items.push(TrayItem::Clipboard(m.prefs.clipboard));
+    }
+    items.push(TrayItem::Settings);
+    items.push(TrayItem::Separator);
+    items.push(TrayItem::Quit);
+
+    let icon = if repair || !m.engine_running || m.error.is_some() {
+        TrayIconKind::Attention
+    } else {
+        match m.state {
+            Some(State::Paused) => TrayIconKind::Paused,
+            Some(State::Connected | State::Forwarding | State::Controlled) => TrayIconKind::Connected,
+            _ => TrayIconKind::Connecting,
+        }
+    };
+    TrayView { icon, tooltip: format!("Local KVM · {header}"), items }
+}
+
+#[cfg(target_os = "macos")]
+fn icon_image(kind: TrayIconKind) -> Icon {
+    let rgba: &[u8] = match kind {
+        TrayIconKind::Connected => include_bytes!("../../assets/icons/tray-mac-connected.rgba"),
+        TrayIconKind::Connecting => include_bytes!("../../assets/icons/tray-mac-connecting.rgba"),
+        TrayIconKind::Paused => include_bytes!("../../assets/icons/tray-mac-paused.rgba"),
+        TrayIconKind::Attention => include_bytes!("../../assets/icons/tray-mac-attention.rgba"),
+    };
+    Icon::from_rgba(rgba.to_vec(), 44, 44).expect("44x44 RGBA icon")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn icon_image(kind: TrayIconKind) -> Icon {
+    let rgba: &[u8] = match kind {
+        TrayIconKind::Connected => include_bytes!("../../assets/icons/tray-win-connected.rgba"),
+        TrayIconKind::Connecting => include_bytes!("../../assets/icons/tray-win-connecting.rgba"),
+        TrayIconKind::Paused => include_bytes!("../../assets/icons/tray-win-paused.rgba"),
+        TrayIconKind::Attention => include_bytes!("../../assets/icons/tray-win-attention.rgba"),
+    };
+    Icon::from_rgba(rgba.to_vec(), 32, 32).expect("32x32 RGBA icon")
+}
+
+const ID_HEADER: &str = "header";
+const ID_REPAIR: &str = "repair";
+const ID_SHARING: &str = "sharing";
+const ID_CLIPBOARD: &str = "clipboard";
+const ID_SETTINGS: &str = "settings";
+const ID_QUIT: &str = "quit";
+
+fn build_menu(items: &[TrayItem], lang: Lang) -> Menu {
+    let menu = Menu::new();
+    for item in items {
+        let entry: Box<dyn IsMenuItem> = match item {
+            TrayItem::Header(text) => Box::new(MenuItem::with_id(ID_HEADER, text, false, None)),
+            TrayItem::Repair => Box::new(MenuItem::with_id(ID_REPAIR, T::Repair.s(lang), true, None)),
+            TrayItem::Sharing(on) => {
+                Box::new(CheckMenuItem::with_id(ID_SHARING, T::MenuSharing.s(lang), true, *on, None))
+            }
+            TrayItem::Clipboard(on) => {
+                Box::new(CheckMenuItem::with_id(ID_CLIPBOARD, T::MenuClipboard.s(lang), true, *on, None))
+            }
+            TrayItem::Settings => Box::new(MenuItem::with_id(ID_SETTINGS, T::MenuSettings.s(lang), true, None)),
+            TrayItem::Quit => Box::new(MenuItem::with_id(ID_QUIT, T::MenuQuit.s(lang), true, None)),
+            TrayItem::Separator => Box::new(PredefinedMenuItem::separator()),
+        };
+        if let Err(e) = menu.append(entry.as_ref()) {
+            log::warn!("tray menu: {e}");
+        }
+    }
+    menu
+}
+
+/// The live tray icon. Rebuilds the menu only when the items (or language) change and
+/// swaps the image only when the icon kind changes.
+pub struct Tray {
+    icon: TrayIcon,
+    view: TrayView,
+    lang: Lang,
+    events: Receiver<MenuEvent>,
+}
+
+impl Tray {
+    /// Creates the icon showing `v`; menu clicks repaint `ctx` so `events` is polled promptly.
+    pub fn new(ctx: &egui::Context, v: &TrayView, lang: Lang) -> Result<Tray> {
+        let builder = TrayIconBuilder::new()
+            .with_menu(Box::new(build_menu(&v.items, lang)))
+            .with_tooltip(&v.tooltip)
+            .with_menu_on_left_click(true);
+        // A template image: macOS recolours it for light and dark menu bars.
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_icon_templated(icon_image(v.icon));
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_icon(icon_image(v.icon));
+        let icon = builder.build()?;
+
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
+            let _ = tx.send(ev);
+            ctx.request_repaint();
+        })));
+        Ok(Tray { icon, view: v.clone(), lang, events: rx })
+    }
+
+    pub fn update(&mut self, v: &TrayView, lang: Lang) {
+        if v.items != self.view.items || lang != self.lang {
+            self.icon.set_menu(Some(Box::new(build_menu(&v.items, lang))));
+        }
+        if v.icon != self.view.icon {
+            #[cfg(target_os = "macos")]
+            let r = self.icon.set_icon_templated(Some(icon_image(v.icon)));
+            #[cfg(not(target_os = "macos"))]
+            let r = self.icon.set_icon(Some(icon_image(v.icon)));
+            if let Err(e) = r {
+                log::warn!("tray icon: {e}");
+            }
+        }
+        if v.tooltip != self.view.tooltip {
+            let _ = self.icon.set_tooltip(Some(&v.tooltip));
+        }
+        self.view = v.clone();
+        self.lang = lang;
+    }
+
+    /// Items clicked since the last call. Check items carry the value they were switched
+    /// to (the opposite of what was shown). The disabled header is never reported.
+    pub fn events(&mut self) -> Vec<TrayItem> {
+        let mut out = Vec::new();
+        for ev in self.events.try_iter() {
+            let item = match ev.id.as_ref() {
+                ID_REPAIR => TrayItem::Repair,
+                ID_SETTINGS => TrayItem::Settings,
+                ID_QUIT => TrayItem::Quit,
+                ID_SHARING | ID_CLIPBOARD => {
+                    let shown = self.view.items.iter().find_map(|i| match (i, ev.id.as_ref()) {
+                        (TrayItem::Sharing(on), ID_SHARING) | (TrayItem::Clipboard(on), ID_CLIPBOARD) => Some(*on),
+                        _ => None,
+                    });
+                    let Some(on) = shown else { continue };
+                    // The native check mark already flipped; force a rebuild next `update` so
+                    // it matches the model even if the click changes nothing.
+                    self.view.items.clear();
+                    if ev.id.as_ref() == ID_SHARING {
+                        TrayItem::Sharing(!on)
+                    } else {
+                        TrayItem::Clipboard(!on)
+                    }
+                }
+                _ => continue,
+            };
+            out.push(item);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Prefs, Settings};
+    use crate::gui::i18n::Lang::Ko;
+    use crate::gui::model::{Action, Model};
+    use crate::input::Edge;
+    use crate::ipc::{Event, PeerSummary, State};
+    use crate::protocol::Os;
+    use std::time::Instant;
+
+    fn prefs() -> Prefs {
+        Prefs::of(&Settings::default())
+    }
+    fn running(peer: Option<PeerSummary>) -> Model {
+        let mut m = Model::new(prefs(), peer, true);
+        m.act(Action::EngineStarted, Instant::now());
+        m
+    }
+    fn office() -> Option<PeerSummary> {
+        Some(PeerSummary { id: "aaaaaaaaaaaaaaaa".into(), name: "회사 PC".into(), os: Os::Windows, edge: Edge::Right })
+    }
+
+    #[test]
+    fn tray_without_peer() {
+        let v = tray_view(&running(None), Ko);
+        assert_eq!(v.items, vec![TrayItem::Header("연결된 기기 없음".into()), TrayItem::Settings, TrayItem::Separator, TrayItem::Quit]);
+        assert_eq!(v.icon, TrayIconKind::Connecting);
+    }
+
+    #[test]
+    fn tray_connected() {
+        let mut m = running(office());
+        m.apply(Event::Status { state: State::Connected }, Instant::now());
+        let v = tray_view(&m, Ko);
+        assert_eq!(v.items[0], TrayItem::Header("회사 PC · 연결됨 · 암호화".into()));
+        assert!(v.items.contains(&TrayItem::Sharing(true)));
+        assert!(v.items.contains(&TrayItem::Clipboard(true)));
+        assert_eq!(v.icon, TrayIconKind::Connected);
+    }
+
+    #[test]
+    fn tray_repair() {
+        let mut m = running(office());
+        m.apply(Event::TrustBroken { peer_id: "aaaaaaaaaaaaaaaa".into() }, Instant::now());
+        let v = tray_view(&m, Ko);
+        assert!(v.items.contains(&TrayItem::Repair));
+        assert_eq!(v.icon, TrayIconKind::Attention);
+    }
+
+    #[test]
+    fn tray_paused() {
+        let mut m = running(office());
+        m.act(Action::SetSharing(false), Instant::now());
+        m.apply(Event::Status { state: State::Paused }, Instant::now());
+        let v = tray_view(&m, Ko);
+        assert_eq!(v.icon, TrayIconKind::Paused);
+        assert!(v.items.contains(&TrayItem::Sharing(false)));
+    }
+
+    #[test]
+    fn tray_engine_down() {
+        let mut m = running(office());
+        m.act(Action::EngineExited { permissions_ok: true }, Instant::now());
+        assert_eq!(tray_view(&m, Ko).icon, TrayIconKind::Attention);
+    }
+}

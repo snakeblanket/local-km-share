@@ -127,7 +127,6 @@ pub fn permission_status() -> super::PermissionStatus {
 }
 
 /// Shows the system prompt for `p` (macOS shows each prompt at most once per app).
-#[allow(dead_code)] // for the GUI (next tasks)
 pub fn request_permission(p: super::Perm) {
     match p {
         super::Perm::Accessibility => {
@@ -142,7 +141,6 @@ pub fn request_permission(p: super::Perm) {
 }
 
 /// Opens System Settings at the privacy pane for `p`.
-#[allow(dead_code)] // for the GUI (next tasks)
 pub fn open_permission_settings(p: super::Perm) {
     let pane = match p {
         super::Perm::Accessibility => "Privacy_Accessibility",

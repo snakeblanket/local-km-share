@@ -95,7 +95,6 @@ pub struct Prefs {
 }
 
 impl Prefs {
-    #[allow(dead_code)] // for the GUI (next tasks)
     pub fn of(s: &Settings) -> Prefs {
         Prefs {
             device_name: s.device_name.clone(),
