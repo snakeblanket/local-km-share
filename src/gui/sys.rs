@@ -362,7 +362,19 @@ mod tests {
         // The lock, not the port, decides: a second launch is still secondary.
         assert!(matches!(single_instance(&path, port), Instance::Secondary));
         drop(first);
-        assert!(matches!(single_instance(&path, port), Instance::Primary { .. }), "lock released");
+        // Another test forking a child can hold a duplicate of the descriptor for an
+        // instant (until the child's exec closes it), so allow a moment.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let freed = loop {
+            if lock_file(&path).unwrap().is_some() {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(freed, "lock released");
     }
 
     /// I-6: a permission probe that hangs is killed and counts as failed.
