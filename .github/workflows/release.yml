@@ -45,7 +45,7 @@ jobs:
     # The signing secrets live in this environment, which only tag runs and main may use.
     environment: release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
@@ -105,7 +105,7 @@ jobs:
         run: gh release upload "$TAG" dist/LocalKVM-*.dmg --clobber
       - name: Keep as an artifact (trial run)
         if: env.TAG == ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos
           path: dist/LocalKVM-*.dmg
@@ -121,7 +121,7 @@ jobs:
     needs: draft
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
@@ -144,7 +144,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Keep as an artifact (trial run)
         if: env.TAG == ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows
           path: dist/LocalKVM-*-windows-x64*.exe
