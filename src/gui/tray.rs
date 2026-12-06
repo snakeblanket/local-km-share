@@ -26,6 +26,8 @@ pub enum TrayItem {
     Repair,
     Sharing(bool),
     Clipboard(bool),
+    /// "Update available: {version}…": opens the release page.
+    Update(String),
     Settings,
     Quit,
     Separator,
@@ -77,6 +79,9 @@ pub fn tray_view(m: &Model, lang: Lang, now: Instant) -> TrayView {
         items.push(TrayItem::Sharing(m.sharing));
         items.push(TrayItem::Clipboard(m.prefs.clipboard));
     }
+    if let Some(u) = &m.update {
+        items.push(TrayItem::Update(u.version.clone()));
+    }
     items.push(TrayItem::Settings);
     items.push(TrayItem::Separator);
     items.push(TrayItem::Quit);
@@ -124,6 +129,7 @@ const ID_HEADER: &str = "header";
 const ID_REPAIR: &str = "repair";
 const ID_SHARING: &str = "sharing";
 const ID_CLIPBOARD: &str = "clipboard";
+const ID_UPDATE: &str = "update";
 const ID_SETTINGS: &str = "settings";
 const ID_QUIT: &str = "quit";
 
@@ -138,6 +144,9 @@ fn build_menu(items: &[TrayItem], lang: Lang) -> Menu {
             }
             TrayItem::Clipboard(on) => {
                 Box::new(CheckMenuItem::with_id(ID_CLIPBOARD, T::MenuClipboard.s(lang), true, *on, None))
+            }
+            TrayItem::Update(version) => {
+                Box::new(MenuItem::with_id(ID_UPDATE, fill(T::MenuUpdate.s(lang), version), true, None))
             }
             TrayItem::Settings => Box::new(MenuItem::with_id(ID_SETTINGS, T::MenuSettings.s(lang), true, None)),
             TrayItem::Quit => Box::new(MenuItem::with_id(ID_QUIT, T::MenuQuit.s(lang), true, None)),
@@ -210,6 +219,14 @@ impl Tray {
             let item = match ev.id.as_ref() {
                 ID_REPAIR => TrayItem::Repair,
                 ID_SETTINGS => TrayItem::Settings,
+                ID_UPDATE => {
+                    let shown = self.view.items.iter().find_map(|i| match i {
+                        TrayItem::Update(v) => Some(v.clone()),
+                        _ => None,
+                    });
+                    let Some(v) = shown else { continue };
+                    TrayItem::Update(v)
+                }
                 ID_QUIT => TrayItem::Quit,
                 ID_SHARING | ID_CLIPBOARD => {
                     let shown = self.view.items.iter().find_map(|i| match (i, ev.id.as_ref()) {
@@ -299,6 +316,28 @@ mod tests {
         let mut m = running(office());
         m.act(Action::EngineExited { permissions_ok: true }, Instant::now());
         assert_eq!(tray_view(&m, Ko, Instant::now()).icon, TrayIconKind::Attention);
+    }
+
+    #[test]
+    fn tray_update_available() {
+        let mut m = running(None);
+        assert!(!tray_view(&m, Ko, Instant::now()).items.iter().any(|i| matches!(i, TrayItem::Update(_))));
+        m.update = Some(crate::gui::update::Release {
+            version: "v0.3.0".into(),
+            url: "https://github.com/snakeblanket/local-km-share/releases/tag/v0.3.0".into(),
+        });
+        let v = tray_view(&m, Ko, Instant::now());
+        assert_eq!(
+            v.items,
+            vec![
+                TrayItem::Header("연결된 기기 없음".into()),
+                TrayItem::Update("v0.3.0".into()),
+                TrayItem::Settings,
+                TrayItem::Separator,
+                TrayItem::Quit
+            ]
+        );
+        assert_eq!(fill(crate::gui::i18n::T::MenuUpdate.s(crate::gui::i18n::Lang::En), "v0.3.0"), "Update available: v0.3.0…");
     }
 
     /// I-4: a connection that takes long puts the hint in the tooltip.

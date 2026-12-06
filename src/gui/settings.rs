@@ -328,7 +328,20 @@ fn general(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi, out: &mut Ve
         ui.label(T::MenuClipboard.s(lang));
         toggle(ui, &mut p.clipboard);
         ui.end_row();
+
+        ui.label(T::CheckUpdates.s(lang));
+        toggle(ui, &mut p.check_updates);
+        ui.end_row();
     });
+    if let Some(u) = &m.update {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(fill(T::UpdateAvailable.s(lang), &u.version)).color(c.ok));
+            if primary(ui, T::Download.s(lang)).clicked() {
+                sys::open_url(&u.url);
+            }
+        });
+    }
     if p != m.prefs {
         out.push(Action::SetPrefs(p));
     }

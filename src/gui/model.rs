@@ -107,6 +107,8 @@ pub struct Model {
     pub prefs: Prefs,
     pub engine_running: bool,
     pub error: Option<String>,
+    /// A newer release found by the update check (set by the shell).
+    pub update: Option<super::update::Release>,
     pub log: VecDeque<String>,
     repair: bool,
     find_since: Option<Instant>,
@@ -144,6 +146,7 @@ impl Model {
             prefs,
             engine_running: false,
             error: None,
+            update: None,
             log: VecDeque::new(),
             repair: false,
             find_since: None,

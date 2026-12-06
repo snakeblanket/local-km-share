@@ -10,6 +10,7 @@ mod settings;
 mod sys;
 mod theme;
 mod tray;
+mod update;
 mod widgets;
 
 use crate::config::{self, Prefs, Settings};
@@ -156,6 +157,12 @@ struct App {
     last_probe: Instant,
     /// The wait between re-probes; grows while the window is hidden.
     probe_every: Duration,
+    /// When the app started (the first update check waits `update::FIRST_CHECK_AFTER`).
+    started: Instant,
+    /// When the last update check began.
+    last_update_check: Option<Instant>,
+    /// An update check running on a background thread.
+    update_check: Option<Receiver<Option<update::Release>>>,
     /// The engine exited by itself; handled once the permission probe returns.
     exit_pending: bool,
     engine: Option<EngineProcess>,
@@ -203,6 +210,9 @@ impl App {
             probe: None,
             last_probe: Instant::now(),
             probe_every: PROBE_EVERY,
+            started: Instant::now(),
+            last_update_check: None,
+            update_check: None,
             exit_pending: false,
             engine: None,
             engine_gen: 0,
@@ -349,6 +359,39 @@ impl App {
         }
     }
 
+    /// Starts an update check when one is due, and takes the result of a finished one.
+    /// Checks off: no requests, and an update found earlier is no longer shown.
+    fn poll_update(&mut self, now: Instant) {
+        if !self.model.prefs.check_updates {
+            self.update_check = None;
+            self.model.update = None;
+            return;
+        }
+        if let Some(rx) = &self.update_check {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.update_check = None;
+                    if found.is_some() {
+                        self.model.update = found;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.update_check = None,
+            }
+            return;
+        }
+        if update::check_due(self.model.prefs.check_updates, self.started, self.last_update_check, now) {
+            self.last_update_check = Some(now);
+            let (tx, rx) = mpsc::channel();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(update::check());
+                ctx.request_repaint();
+            });
+            self.update_check = Some(rx);
+        }
+    }
+
     /// Second launch or tray "Settings…": show the window, reopening it on the unfinished
     /// guide or the settings when it was hidden.
     fn show_window(&mut self) {
@@ -408,6 +451,11 @@ impl App {
                     let mut p = self.model.prefs.clone();
                     p.clipboard = on;
                     self.act(Action::SetPrefs(p));
+                }
+                TrayItem::Update(_) => {
+                    if let Some(u) = &self.model.update {
+                        sys::open_url(&u.url);
+                    }
                 }
                 TrayItem::Settings => self.show_window(),
                 TrayItem::Quit => self.quit(),
@@ -519,6 +567,7 @@ impl eframe::App for App {
         }
         self.poll_engine();
         self.poll_probe();
+        self.poll_update(now);
         let hidden = self.model.screen == Screen::Hidden;
         if !hidden {
             self.probe_every = PROBE_EVERY;

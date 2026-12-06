@@ -323,6 +323,32 @@ fn signal(port: u16) -> bool {
     BufReader::new(s).read_line(&mut line).is_ok() && line.trim() == ACK
 }
 
+/// Opens `url` in the default browser (macOS `open`, Windows ShellExecuteW "open").
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(e) = std::process::Command::new("open").arg(url).spawn() {
+            log::warn!("cannot open {url}: {e}");
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+        let h = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+        // Per the ShellExecute contract, values > 32 mean success.
+        if (h.0 as isize) <= 32 {
+            log::warn!("cannot open {url} (code {})", h.0 as isize);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        log::warn!("cannot open {url}: not supported on this OS");
+    }
+}
+
 pub fn copy_to_clipboard(text: &str) {
     if let Ok(mut cb) = arboard::Clipboard::new() {
         let _ = cb.set_text(text.to_string());

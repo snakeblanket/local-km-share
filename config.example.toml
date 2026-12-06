@@ -15,6 +15,9 @@ invert_scroll_y = false
 # 한쪽만 꺼도 그쪽은 보내지도 받지도 않습니다. 최대 1 MiB, 이미지/파일은 공유하지 않습니다.
 clipboard = true
 
+# 새 버전이 나왔는지 하루에 한 번 GitHub에서 확인 (GUI만 사용, 끄면 요청을 보내지 않음)
+check_updates = true
+
 # Windows 수식키 <-> macOS 수식키 (입력을 받는 쪽에서 적용). 값: command | option | control | shift
 [keymap]
 lctrl = "control"   # Left Ctrl  <-> Control

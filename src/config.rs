@@ -51,6 +51,8 @@ pub struct Settings {
     pub keymap: ModMap,
     /// GUI language.
     pub language: Language,
+    /// The GUI checks GitHub for a newer release (the engine ignores this).
+    pub check_updates: bool,
     /// Absent, or a v5 config's `peer = "ip:port"` string, means unpaired; a malformed `[peer]` table is an error.
     #[serde(deserialize_with = "lenient_peer", skip_serializing_if = "Option::is_none")]
     pub peer: Option<PeerRecord>,
@@ -66,6 +68,7 @@ impl Default for Settings {
             edge_inset: 16,
             keymap: ModMap::default(),
             language: Language::System,
+            check_updates: true,
             peer: None,
         }
     }
@@ -92,6 +95,7 @@ pub struct Prefs {
     pub edge_inset: i32,
     pub keymap: ModMap,
     pub language: Language,
+    pub check_updates: bool,
 }
 
 impl Prefs {
@@ -104,6 +108,7 @@ impl Prefs {
             edge_inset: s.edge_inset,
             keymap: s.keymap.clone(),
             language: s.language,
+            check_updates: s.check_updates,
         }
     }
 
@@ -116,6 +121,7 @@ impl Prefs {
         s.edge_inset = self.edge_inset.clamp(2, 200);
         s.keymap = self.keymap.clone();
         s.language = self.language;
+        s.check_updates = self.check_updates;
     }
 }
 
@@ -337,13 +343,21 @@ mod tests {
             layout_dirty: false,
         };
         let mut s = Settings { peer: Some(peer.clone()), ..Settings::default() };
-        let p = Prefs { device_name: "새 이름".into(), clipboard: false, edge_inset: 999, language: Language::En, ..Prefs::of(&s) };
+        let p = Prefs {
+            device_name: "새 이름".into(),
+            clipboard: false,
+            edge_inset: 999,
+            language: Language::En,
+            check_updates: false,
+            ..Prefs::of(&s)
+        };
         p.apply(&mut s);
         assert_eq!(s.peer, Some(peer));
         assert_eq!(s.device_name, "새 이름");
         assert!(!s.clipboard);
         assert_eq!(s.edge_inset, 200);
         assert_eq!(s.language, Language::En);
+        assert!(!s.check_updates);
         Prefs { edge_inset: 0, ..Prefs::of(&s) }.apply(&mut s);
         assert_eq!(s.edge_inset, 2);
     }
