@@ -32,23 +32,22 @@ How to build and publish a new version of LocalKVM. Everything needed to go from
 
    If it prints something else or stops with an error, see [Troubleshooting](#troubleshooting).
 4. The result is `dist/LocalKVM-<version>.dmg`.
-5. Build the Windows exe as well ([Windows build](#windows-build)).
-6. Commit the version change and tag it (also add a `protocol-vN` tag if the protocol version changed), then push both:
+5. Commit the version change and tag it (also add a `protocol-vN` tag if the protocol version changed), then push both:
 
    ```bash
    git tag -a v0.2.0 -m "LocalKVM 0.2.0"
    git push origin main v0.2.0
    ```
 
-7. Publish a GitHub release with both files. The Windows exe is uploaded under a versioned name:
+   Pushing the tag starts the **Release (Windows)** workflow. It builds the Windows app and installer on GitHub and attaches them to the release of that tag, creating a draft release if there is none ([Windows build](#windows-build)).
+6. When the workflow has finished, attach the DMG, write the notes and publish:
 
    ```bash
-   cp dist/windows/local-kvm.exe /tmp/LocalKVM-0.2.0-windows-x64.exe
-   gh release create v0.2.0 --title "LocalKVM 0.2.0" --notes-file notes.md \
-       dist/LocalKVM-0.2.0.dmg /tmp/LocalKVM-0.2.0-windows-x64.exe
+   gh release upload v0.2.0 dist/LocalKVM-0.2.0.dmg
+   gh release edit v0.2.0 --notes-file notes.md --draft=false
    ```
 
-   List the SHA-256 of both files in the notes (`shasum -a 256 <file>`).
+   List the SHA-256 of every file in the notes (`shasum -a 256 <file>`; the workflow log also prints the Windows hashes).
 
 ### Checks before publishing (optional)
 
@@ -118,13 +117,29 @@ The window shown when the DMG is opened (background, icon positions) comes from 
 
 ## Windows build
 
-Builds the Windows exe on a Mac (once: `brew install mingw-w64` and `rustup target add x86_64-pc-windows-gnu`).
+The **Release (Windows)** workflow (`.github/workflows/release.yml`) runs on every `v*` tag. It can also be started by hand for an existing tag (Actions > Release (Windows) > Run workflow). It produces:
+
+- `LocalKVM-<version>-windows-x64-setup.exe`: the installer. It is a per-user install into `%LOCALAPPDATA%\Programs\Local KVM`, with a Start menu shortcut and an uninstaller, and needs no administrator rights.
+- `LocalKVM-<version>-windows-x64.exe`: the same app as a single portable exe.
+
+The CI workflow builds both on every push to `main` too (download them from the run's **windows** artifact) without publishing anything. The packaging itself is `scripts/windows-package.ps1` (Inno Setup script: `installer/windows/LocalKVM.iss`).
+
+### Code signing (optional)
+
+Unsigned files make SmartScreen warn on first run (**More info** > **Run anyway**). To sign them, buy a code-signing certificate, export it with its private key as a `.pfx`, and add two repository secrets (Settings > Secrets and variables > Actions):
+
+- `WINDOWS_CERT_PFX_BASE64`: the `.pfx` file, base64 (`base64 -i cert.pfx | pbcopy` on a Mac)
+- `WINDOWS_CERT_PASSWORD`: its password
+
+The release workflow then signs the app and the installer with signtool and a timestamp. A cloud signing service whose key cannot be exported (for example Azure Trusted Signing) needs a different signing step in `windows-package.ps1`.
+
+### Cross build on a Mac (for testing)
 
 ```bash
 ./scripts/build-windows.sh
 ```
 
-The result is `dist/windows/local-kvm.exe`. It is not code-signed, so on first run users must click **More info** > **Run anyway** in the SmartScreen window.
+Builds `dist/windows/local-kvm.exe` with MinGW (once: `brew install mingw-w64` and `rustup target add x86_64-pc-windows-gnu`). Release files come from the workflow instead.
 
 ## Troubleshooting
 

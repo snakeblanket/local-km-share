@@ -1,0 +1,48 @@
+name: Release (Windows)
+
+# On a version tag, builds the Windows app and installer and attaches them to the GitHub release
+# of that tag (created as a draft if it does not exist yet). The macOS DMG is built, signed and
+# notarized on a Mac (docs/RELEASE.md) and uploaded to the same release.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build (e.g. v0.2.0)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: ./scripts/windows-package.ps1
+      - name: Upload to the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --draft --title "LocalKVM $($env:TAG.TrimStart('v'))" --notes "Draft: add notes before publishing."
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          $files = Get-ChildItem dist\LocalKVM-*-windows-x64*.exe | ForEach-Object FullName
+          gh release upload $env:TAG @files --clobber
+          if ($LASTEXITCODE -ne 0) { exit 1 }

@@ -13,8 +13,9 @@ The two computers pair once with a **6-digit code**. After that, all traffic (ke
 2. Run LocalKVM from Applications. It has no Dock icon, only a menu bar icon. On first run a setup window opens.
 
 ### Windows
-1. Put `LocalKVM-<version>-windows-x64.exe` in a folder of your choice and double-click it. A tray icon appears, and on first run a setup window opens. "Open at login" registers the exe at its current path, so place it where it will stay before turning that on.
-2. The exe is not code-signed, so the first run shows "Windows protected your PC". Click **More info** > **Run anyway**.
+1. Run `LocalKVM-<version>-windows-x64-setup.exe`. It installs for your user only (no administrator rights needed), adds Local KVM to the Start menu and starts it. A tray icon appears, and on first run a setup window opens.
+   - Prefer no installer? `LocalKVM-<version>-windows-x64.exe` is the same app as a single exe. Put it where it will stay before turning on "Open at login", which registers the exe at its current path.
+2. If the files are not code-signed, the first run shows "Windows protected your PC". Click **More info** > **Run anyway**.
 
 The setup window walks you through permissions and the firewall step by step.
 
@@ -181,3 +182,7 @@ Korean keyboards: the Windows Korean/English key (including when it sits where t
 - Keys not in the table are ignored by the receiver. While a Mac is sending input, such keys (fn, keypad Enter and so on) don't reach the Mac either.
 - Mac scrolling is sent with the "natural scrolling" setting already applied. If the direction feels reversed, set `invert_scroll_y = true` on the receiving side.
 - If both cursors cross the edge at exactly the same moment, both computers can end up Controlled. Moving either mouse clears it.
+
+## License
+
+[MIT](LICENSE)
