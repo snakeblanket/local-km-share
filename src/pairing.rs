@@ -5,8 +5,7 @@ use crate::protocol::{read_msg, write_msg, Msg, Os};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hkdf::Hkdf;
-use rand::rngs::OsRng;
-use rand::{Rng, RngCore};
+use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use spake2::{Ed25519Group, Identity as SpakeIdentity, Password, Spake2};
@@ -34,7 +33,7 @@ pub enum PairError {
 
 /// A fresh pairing code: 6 decimal digits, uniform over 000000..=999999.
 pub fn new_code() -> String {
-    format!("{:06}", OsRng.gen_range(0..1_000_000u32))
+    format!("{:06}", rand::rng().random_range(0..1_000_000u32))
 }
 
 impl std::fmt::Display for PairError {
@@ -106,19 +105,19 @@ fn finish<S: Read + Write>(
         .and_then(|_| hk.expand(SEAL_R2I, &mut k_r2i))
         .map_err(|_| PairError::Protocol("key derivation failed".into()))?;
     let (send_key, recv_key) = if initiator { (k_i2r, k_r2i) } else { (k_r2i, k_i2r) };
-    let seal = ChaCha20Poly1305::new(Key::from_slice(&send_key));
-    let open = ChaCha20Poly1305::new(Key::from_slice(&recv_key));
+    let seal = ChaCha20Poly1305::new(&Key::from(send_key));
+    let open = ChaCha20Poly1305::new(&Key::from(recv_key));
 
     let plain = postcard::to_stdvec(me).map_err(|_| PairError::Protocol("encoding introduce failed".into()))?;
     let mut nonce = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce);
+    rand::rng().fill_bytes(&mut nonce);
     let ct = seal
-        .encrypt(Nonce::from_slice(&nonce), plain.as_slice())
+        .encrypt(&Nonce::from(nonce), plain.as_slice())
         .map_err(|_| PairError::Protocol("sealing failed".into()))?;
     write_msg(s, &Msg::PairSealed { nonce, ct })?;
 
     match read_msg(s)? {
-        Msg::PairSealed { nonce, ct } => match open.decrypt(Nonce::from_slice(&nonce), ct.as_slice()) {
+        Msg::PairSealed { nonce, ct } => match open.decrypt(&Nonce::from(nonce), ct.as_slice()) {
             Ok(plain) => {
                 let them: Introduce =
                     postcard::from_bytes(&plain).map_err(|_| PairError::Protocol("bad introduce".into()))?;
