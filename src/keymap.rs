@@ -170,6 +170,23 @@ pub fn remap_mac_to_win(vk: u16, map: &ModMap) -> u16 {
     map.entries().iter().find(|(_, m, right)| m.pos_vk(*right) == vk).map(|(src, _, _)| *src).unwrap_or(vk)
 }
 
+/// Longest gap between a Caps Lock press and its release for the pair to count as one press.
+pub const CAPS_RELEASE_WINDOW_MS: u64 = 1000;
+
+/// Decides whether a Caps Lock `FLAGS_CHANGED` event is a new press.
+///
+/// With "Use Caps Lock to switch input source" macOS reports a press and its release as two
+/// events (`alpha_shift` true then false); otherwise it reports a single event per press.
+/// The two cannot be told apart from one event, so an event that flips the previous state
+/// within `CAPS_RELEASE_WINDOW_MS` is treated as the release of that press. `prev` is the last
+/// *accepted* press as `(alpha_shift, time_ms)`.
+pub fn caps_is_new_press(prev: Option<(bool, u64)>, alpha_shift: bool, now_ms: u64) -> bool {
+    match prev {
+        Some((was, at)) => !(was != alpha_shift && now_ms.saturating_sub(at) <= CAPS_RELEASE_WINDOW_MS),
+        None => true,
+    }
+}
+
 // (Windows VK, macOS keycode). Modifier rows are positional; `vk_to_mac` overrides them via ModMap.
 const PAIRS: &[(u16, u16)] = &[
     // letters
@@ -351,6 +368,16 @@ mod tests {
         assert_eq!(remap_mac_to_win(VK_CAPITAL, &m), VK_CAPITAL);
         let caps = ModMap { hangul: LangKey::CapsLock, ..ModMap::default() };
         assert_eq!(remap_mac_to_win(VK_CAPITAL, &caps), VK_HANGUL);
+    }
+
+    #[test]
+    fn caps_press_and_release_pair_is_one_press() {
+        // switch-input-source mode: down (true) then up (false) 116 ms later
+        assert!(caps_is_new_press(None, true, 1000));
+        assert!(!caps_is_new_press(Some((true, 1000)), false, 1116));
+        // the next press, long after, counts again
+        assert!(caps_is_new_press(Some((true, 1000)), true, 5000));
+        assert!(caps_is_new_press(Some((true, 1000)), false, 5000));
     }
 
     #[test]

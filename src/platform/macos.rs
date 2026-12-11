@@ -4,7 +4,7 @@
 //! (stable ABI); `core-graphics` / `core-foundation` provide the geometry types and run loop.
 
 use crate::input::{Button, HookHandler, RawEvent, Rect};
-use crate::keymap::{mac_to_vk, vk_to_mac};
+use crate::keymap::{caps_is_new_press, mac_to_vk, vk_to_mac};
 use anyhow::{bail, Result};
 use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
@@ -274,6 +274,10 @@ fn repin(p: CGPoint) {
 
 static HANDLER: OnceLock<Arc<dyn HookHandler>> = OnceLock::new();
 static TAP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+/// Last accepted Caps Lock press: (alpha-shift flag, ms since `CAPS_EPOCH`).
+static CAPS_LAST: Mutex<Option<(bool, u64)>> = Mutex::new(None);
+static CAPS_EPOCH: OnceLock<Instant> = OnceLock::new();
+const FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
 
 fn mod_flag_for_keycode(code: u16) -> u64 {
     match code {
@@ -310,9 +314,23 @@ extern "C" fn tap_callback(_proxy: CFRef, kind: u32, ev: CFRef, _user: *mut c_vo
     }
     let is_key = matches!(kind, KEY_DOWN | KEY_UP | FLAGS_CHANGED);
 
-    // Caps Lock reports one FLAGS_CHANGED per press (often used to switch the input source),
-    // so it is forwarded as a full press: DOWN followed by UP.
+    // Caps Lock is forwarded as a full press: DOWN followed by UP. Depending on the macOS
+    // setting it reports one FLAGS_CHANGED per press, or a press event and a release event
+    // (when it switches the input source); the release must not become a second press.
     if kind == FLAGS_CHANGED && unsafe { CGEventGetIntegerValueField(ev, F_KEYCODE) } == KEYCODE_CAPS_LOCK as i64 {
+        let alpha = unsafe { CGEventGetFlags(ev) } & FLAG_ALPHA_SHIFT != 0;
+        let now = CAPS_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let fresh = {
+            let mut last = CAPS_LAST.lock().unwrap();
+            let fresh = caps_is_new_press(*last, alpha, now);
+            if fresh {
+                *last = Some((alpha, now));
+            }
+            fresh
+        };
+        if !fresh {
+            return if handler.capturing() { null_mut() } else { ev };
+        }
         let vk = mac_to_vk(KEYCODE_CAPS_LOCK).unwrap_or(0x14);
         let a = handler.on_event(&RawEvent::Key { vk, down: true });
         let b = handler.on_event(&RawEvent::Key { vk, down: false });
