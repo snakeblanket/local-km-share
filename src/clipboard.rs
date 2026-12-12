@@ -1,18 +1,23 @@
-//! Clipboard sharing (plain text).
+//! Clipboard sharing (text and images).
 //!
 //! The clipboard travels with control: when control leaves a machine, that machine sends
-//! its clipboard text to the other one (`Msg::Clipboard`), which puts it on its own
-//! clipboard. Copy on one side, move the cursor across, paste on the other.
+//! its clipboard to the other one, which puts it on its own clipboard. Copy on one side,
+//! move the cursor across, paste on the other. Text goes in one message (`Msg::Clipboard`);
+//! an image (only when there is no text) goes as PNG in a chunked transfer (`blob`).
 //!
 //! Clipboard access can be slow, so it runs on a worker thread; callers (including the
 //! input hook) only queue commands.
 
-use crate::protocol::{Msg, Os, MAX_CLIPBOARD};
+use crate::blob::{spawn_send, BlobReceiver, RecvOutcome, SendEvent, SendHandle};
+use crate::clipimg::{self, Rgba};
+use crate::protocol::{BlobKind, Msg, Os, MAX_CLIPBOARD, MAX_IMAGE_PNG};
 use log::{debug, info, warn};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 enum Cmd {
     /// Send our clipboard text over this link, unless the peer already has it.
@@ -21,6 +26,10 @@ enum Cmd {
     Apply(String),
     /// New connection: the peer's clipboard is unknown again.
     Reset,
+    /// A `Blob*` message from the peer, and the link to answer on.
+    Blob(Msg, Sender<Msg>),
+    /// Abandon any chunked transfer in either direction (connection lost, sharing off).
+    Abort,
 }
 
 /// Handle to the clipboard worker. While disabled every call is ignored.
@@ -50,6 +59,9 @@ impl ClipSync {
             self.send(Cmd::Reset);
         }
         self.enabled.store(on, Ordering::SeqCst);
+        if !on {
+            self.send(Cmd::Abort);
+        }
     }
 
     /// Control is leaving this machine: send our clipboard to the peer behind `link`.
@@ -65,6 +77,23 @@ impl ClipSync {
             return;
         }
         self.send(Cmd::Apply(text));
+    }
+
+    /// A `BlobStart/Chunk/Ack/End/Cancel` from the peer; `reply` is the link to it. While
+    /// sharing is off a `BlobStart` is refused and the rest ignored.
+    pub fn blob_msg(&self, m: Msg, reply: Sender<Msg>) {
+        if !self.enabled() {
+            if let Msg::BlobStart { id, .. } = m {
+                let _ = reply.send(Msg::BlobCancel { id });
+            }
+            return;
+        }
+        self.send(Cmd::Blob(m, reply));
+    }
+
+    /// The connection ended or sharing was switched off: drop transfers in progress.
+    pub fn abort_transfers(&self) {
+        self.send(Cmd::Abort);
     }
 
     pub fn reset(&self) {
@@ -85,6 +114,24 @@ impl ClipSync {
     }
 }
 
+/// Chunked transfers the worker has going, besides the clipboard itself.
+struct Transfers {
+    receiver: BlobReceiver,
+    sending: Option<(u32, SendHandle)>,
+    next_id: u32,
+    /// Where to answer the peer (the link of the last `Blob*` message), for stall timeouts.
+    reply: Option<Sender<Msg>>,
+}
+
+impl Transfers {
+    fn abort(&mut self) {
+        self.receiver.reset();
+        if let Some((_, h)) = self.sending.take() {
+            h.event(SendEvent::Cancel);
+        }
+    }
+}
+
 fn worker(rx: Receiver<Cmd>) {
     let mut cb = match arboard::Clipboard::new() {
         Ok(cb) => cb,
@@ -94,15 +141,53 @@ fn worker(rx: Receiver<Cmd>) {
         }
     };
     let mut state = SyncState::default();
-    for cmd in rx {
+    let mut tr =
+        Transfers { receiver: BlobReceiver::new(MAX_IMAGE_PNG as u64), sending: None, next_id: 1, reply: None };
+    loop {
+        let cmd = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(cmd) => cmd,
+            Err(RecvTimeoutError::Timeout) => {
+                if let (Some(id), Some(reply)) = (tr.receiver.check_stall(Instant::now()), &tr.reply) {
+                    warn!("clipboard: image transfer stalled, dropped");
+                    let _ = reply.send(Msg::BlobCancel { id });
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         match cmd {
-            Cmd::Reset => state = SyncState::default(),
+            Cmd::Reset => {
+                state = SyncState::default();
+                tr.abort();
+            }
+            Cmd::Abort => tr.abort(),
             Cmd::Push(link) => {
-                // Not text (image, files, empty): nothing to share.
-                let Ok(text) = cb.get_text() else { continue };
-                if let Some(text) = state.outgoing(text) {
-                    debug!("clipboard: sending {} bytes", text.len());
-                    let _ = link.send(Msg::Clipboard { text });
+                let text = cb.get_text().unwrap_or_default();
+                if !text.is_empty() {
+                    if let Some(text) = state.outgoing(text) {
+                        debug!("clipboard: sending {} bytes", text.len());
+                        let _ = link.send(Msg::Clipboard { text });
+                    }
+                    continue;
+                }
+                // No text: an image, if there is one.
+                let Ok(img) = cb.get_image() else { continue };
+                if tr.sending.as_ref().is_some_and(|(_, h)| !h.is_finished()) {
+                    debug!("clipboard: an image is still being sent, not sending another");
+                    continue;
+                }
+                let img = Rgba { width: img.width, height: img.height, bytes: img.bytes.into_owned() };
+                if !state.outgoing_image(clipimg::hash(&img)) {
+                    continue;
+                }
+                match clipimg::encode_png(&img) {
+                    Ok(png) => {
+                        let id = tr.next_id;
+                        tr.next_id = tr.next_id.wrapping_add(1);
+                        debug!("clipboard: sending a {}x{} image ({} bytes as PNG)", img.width, img.height, png.len());
+                        tr.sending = Some((id, spawn_send(id, BlobKind::ClipboardImage, png, link)));
+                    }
+                    Err(e) => warn!("clipboard: image not shared: {e}"),
                 }
             }
             Cmd::Apply(text) => {
@@ -115,7 +200,83 @@ fn worker(rx: Receiver<Cmd>) {
                     Err(e) => warn!("clipboard: cannot set text: {e}"),
                 }
             }
+            Cmd::Blob(msg, reply) => {
+                tr.reply = Some(reply.clone());
+                match msg {
+                    // Answers to what we are sending.
+                    Msg::BlobAck { id, received } => {
+                        if let Some((sid, h)) = &tr.sending {
+                            if *sid == id {
+                                h.event(SendEvent::Ack(received));
+                            }
+                        }
+                    }
+                    other => {
+                        if let Msg::BlobCancel { id } = other {
+                            if let Some((sid, h)) = &tr.sending {
+                                if *sid == id {
+                                    h.event(SendEvent::Cancel);
+                                }
+                            }
+                        }
+                        let mut apply = |png: &[u8]| {
+                            let img = clipimg::decode_png(png)?;
+                            let h = clipimg::hash(&img);
+                            let data = arboard::ImageData {
+                                width: img.width,
+                                height: img.height,
+                                bytes: Cow::Owned(img.bytes),
+                            };
+                            cb.set_image(data).map_err(|e| e.to_string())?;
+                            Ok(h)
+                        };
+                        handle_blob(&mut tr.receiver, &mut state, other, Instant::now(), &reply, &mut apply);
+                    }
+                }
+            }
         }
+    }
+}
+
+/// Decodes a PNG and puts it on the clipboard; returns the image's hash.
+type ApplyImage<'a> = dyn FnMut(&[u8]) -> Result<[u8; 32], String> + 'a;
+
+/// Feeds a receiving-side `Blob*` message to `recv` and does what it answers: replies on
+/// `reply`, and for a finished image calls `apply` (decode + put on the clipboard), which
+/// returns the image's hash. A failing `apply` leaves the clipboard and `sync` alone.
+fn handle_blob(
+    recv: &mut BlobReceiver,
+    sync: &mut SyncState,
+    msg: Msg,
+    now: Instant,
+    reply: &Sender<Msg>,
+    apply: &mut ApplyImage,
+) {
+    let (id, outcome) = match msg {
+        Msg::BlobStart { id, kind, len } => (id, recv.on_start(id, kind, len, now)),
+        Msg::BlobChunk { id, data } => (id, recv.on_chunk(id, &data, now)),
+        Msg::BlobEnd { id } => (id, recv.on_end(id)),
+        Msg::BlobCancel { id } => {
+            recv.on_cancel(id);
+            return;
+        }
+        _ => return,
+    };
+    match outcome {
+        RecvOutcome::None => {}
+        RecvOutcome::Ack(received) => {
+            let _ = reply.send(Msg::BlobAck { id, received });
+        }
+        RecvOutcome::Cancel => {
+            let _ = reply.send(Msg::BlobCancel { id });
+        }
+        RecvOutcome::Done(done) => match apply(&done.data) {
+            Ok(hash) => {
+                info!("clipboard: received an image ({} bytes as PNG)", done.data.len());
+                sync.received_image(hash);
+            }
+            Err(e) => warn!("clipboard: received image not applied: {e}"),
+        },
     }
 }
 
@@ -124,6 +285,9 @@ fn worker(rx: Receiver<Cmd>) {
 #[derive(Default)]
 struct SyncState {
     shared: Option<String>,
+    /// Hash of the image both sides are known to share (see `clipimg::hash`). At most one of
+    /// `shared` and `shared_image` is set: the last thing shared wins.
+    shared_image: Option<[u8; 32]>,
 }
 
 impl SyncState {
@@ -137,11 +301,29 @@ impl SyncState {
             return None;
         }
         self.shared = Some(text.clone());
+        self.shared_image = None;
         Some(text)
     }
 
     fn received(&mut self, text: String) {
         self.shared = Some(text);
+        self.shared_image = None;
+    }
+
+    /// True if the image with hash `h` should be sent (it is not what the peer already has);
+    /// it is then remembered as shared.
+    fn outgoing_image(&mut self, h: [u8; 32]) -> bool {
+        if self.shared_image == Some(h) {
+            return false;
+        }
+        self.shared_image = Some(h);
+        self.shared = None;
+        true
+    }
+
+    fn received_image(&mut self, h: [u8; 32]) {
+        self.shared_image = Some(h);
+        self.shared = None;
     }
 }
 
@@ -157,11 +339,95 @@ fn normalize_newlines(text: &str, os: Os) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::BlobKind;
 
     #[test]
     fn newlines() {
         assert_eq!(normalize_newlines("a\r\nb\nc", Os::MacOS), "a\nb\nc");
         assert_eq!(normalize_newlines("a\r\nb\nc", Os::Windows), "a\r\nb\r\nc");
+    }
+
+    fn start(id: u32, len: u64) -> Msg {
+        Msg::BlobStart { id, kind: BlobKind::ClipboardImage, len }
+    }
+
+    #[test]
+    fn image_dedup() {
+        let mut s = SyncState::default();
+        assert!(s.outgoing_image([1; 32]));
+        assert!(!s.outgoing_image([1; 32]));
+        assert!(s.outgoing_image([2; 32]));
+        s.received_image([3; 32]);
+        assert!(!s.outgoing_image([3; 32])); // the peer already has it
+    }
+
+    #[test]
+    fn text_and_image_dedup_do_not_interfere() {
+        let mut s = SyncState::default();
+        assert_eq!(s.outgoing("a".into()), Some("a".into()));
+        assert!(s.outgoing_image([1; 32]));
+        assert_eq!(s.outgoing("a".into()), Some("a".into()), "the image replaced the shared text");
+        assert!(s.outgoing_image([1; 32]), "and the text replaced the shared image");
+        s.received_image([4; 32]);
+        assert_eq!(s.outgoing("a".into()), Some("a".into()));
+    }
+
+    #[test]
+    fn disabled_sharing_rejects_blob_start() {
+        let clip = ClipSync::new(false);
+        let (reply, rx) = mpsc::channel();
+        clip.blob_msg(start(3, 10), reply.clone());
+        assert!(matches!(rx.try_recv(), Ok(Msg::BlobCancel { id: 3 })));
+        clip.blob_msg(Msg::BlobEnd { id: 3 }, reply); // anything else is ignored silently
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn handle_blob_applies_a_finished_image() {
+        let (reply, rx) = mpsc::channel();
+        let (mut recv, mut sync) = (BlobReceiver::new(1000), SyncState::default());
+        let mut applied: Vec<Vec<u8>> = Vec::new();
+        let now = Instant::now();
+        let mut apply = |png: &[u8]| {
+            applied.push(png.to_vec());
+            Ok([9u8; 32])
+        };
+        handle_blob(&mut recv, &mut sync, start(1, 4), now, &reply, &mut apply);
+        handle_blob(&mut recv, &mut sync, Msg::BlobChunk { id: 1, data: vec![1, 2] }, now, &reply, &mut apply);
+        handle_blob(&mut recv, &mut sync, Msg::BlobChunk { id: 1, data: vec![3, 4] }, now, &reply, &mut apply);
+        assert!(matches!(rx.try_recv(), Ok(Msg::BlobAck { id: 1, received: 4 })));
+        handle_blob(&mut recv, &mut sync, Msg::BlobEnd { id: 1 }, now, &reply, &mut apply);
+        assert_eq!(applied, vec![vec![1, 2, 3, 4]]);
+        assert!(!sync.outgoing_image([9; 32]), "the received image is remembered");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn handle_blob_survives_a_failing_apply() {
+        let (reply, rx) = mpsc::channel();
+        let (mut recv, mut sync) = (BlobReceiver::new(1000), SyncState::default());
+        let now = Instant::now();
+        let mut apply = |_: &[u8]| Err("not an image".to_string());
+        handle_blob(&mut recv, &mut sync, start(1, 2), now, &reply, &mut apply);
+        handle_blob(&mut recv, &mut sync, Msg::BlobChunk { id: 1, data: vec![1, 2] }, now, &reply, &mut apply);
+        handle_blob(&mut recv, &mut sync, Msg::BlobEnd { id: 1 }, now, &reply, &mut apply);
+        assert!(sync.outgoing_image([9; 32]), "nothing was recorded for the failed image");
+        assert_eq!(recv.active_id(), None);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn handle_blob_refuses_oversize_and_overrun() {
+        let (reply, rx) = mpsc::channel();
+        let (mut recv, mut sync) = (BlobReceiver::new(10), SyncState::default());
+        let now = Instant::now();
+        let mut apply = |_: &[u8]| Ok([0u8; 32]);
+        handle_blob(&mut recv, &mut sync, start(1, 11), now, &reply, &mut apply);
+        assert!(matches!(rx.try_recv(), Ok(Msg::BlobCancel { id: 1 })));
+        handle_blob(&mut recv, &mut sync, start(2, 4), now, &reply, &mut apply);
+        handle_blob(&mut recv, &mut sync, Msg::BlobChunk { id: 2, data: vec![0; 5] }, now, &reply, &mut apply);
+        assert!(matches!(rx.try_recv(), Ok(Msg::BlobCancel { id: 2 })));
+        assert_eq!(recv.active_id(), None);
     }
 
     #[test]

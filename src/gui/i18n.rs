@@ -161,7 +161,7 @@ tr! {
     ),
     Repair => ("다시 연결…", "Reconnect…"),
     MenuSharing => ("공유 켜기", "Sharing on"),
-    MenuClipboard => ("클립보드 공유", "Share clipboard"),
+    MenuClipboard => ("클립보드 공유 (텍스트·이미지)", "Share clipboard (text, images)"),
     MenuSettings => ("설정…", "Settings…"),
     MenuQuit => ("종료", "Quit"),
     TabLayout => ("배치", "Layout"),

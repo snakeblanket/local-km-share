@@ -1,5 +1,3 @@
-#![allow(dead_code)] // TEMP(image-clipboard): wired up in later tasks
-
 //! Chunked transfers over the encrypted TCP channel (`Msg::Blob*`).
 //!
 //! A sender (`spawn_send`) cuts a byte string into `BLOB_CHUNK` pieces and keeps at most

@@ -16,26 +16,19 @@ pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const MAX_CLIPBOARD: usize = 1024 * 1024;
 
 /// Chunked transfers (`Msg::Blob*`): bytes per `BlobChunk`.
-#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
 pub const BLOB_CHUNK: usize = 32 * 1024;
 /// A sender keeps at most this many unacknowledged chunks in flight, so input messages
 /// queued behind them wait for one window at most.
-#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
 pub const BLOB_WINDOW_CHUNKS: usize = 4;
 /// The receiver acknowledges every this many chunks.
-#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
 pub const BLOB_ACK_EVERY: usize = 2;
 /// Largest PNG of a shared clipboard image.
-#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
 pub const MAX_IMAGE_PNG: usize = 16 * 1024 * 1024;
 /// Largest decoded clipboard image (width x height).
-#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
 pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 /// A receiver drops a transfer that gets no chunk for this long.
-#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
 pub const BLOB_STALL: Duration = Duration::from_secs(15);
 /// A sender drops a transfer whose window stays full without an acknowledgement this long.
-#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
 pub const BLOB_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a chunked transfer carries.

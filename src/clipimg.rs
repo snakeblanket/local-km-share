@@ -1,5 +1,3 @@
-#![allow(dead_code)] // TEMP(image-clipboard): wired up in a later task
-
 //! PNG encode/decode of clipboard images, with limits on what a peer can make us allocate.
 
 use crate::protocol::{MAX_IMAGE_PIXELS, MAX_IMAGE_PNG};
