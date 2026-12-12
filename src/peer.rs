@@ -29,7 +29,7 @@
 use crate::clipboard::ClipSync;
 use crate::config::Settings;
 use crate::conn::{Closer, EngineLink, SessionInfo};
-use crate::input::{is_failsafe, update_mods, Button, Desktop, Edge, HookHandler, RawEvent};
+use crate::input::{is_failsafe, update_mods, Button, Desktop, Edge, HookHandler, RawEvent, Rect};
 use crate::ipc::{Event, State};
 use crate::keymap::{remap_mac_to_win, remap_win_to_mac, win_ime_key_to_mac};
 use crate::platform::{self, Injector};
@@ -51,6 +51,15 @@ const CONTROLLED: u8 = 2;
 /// Physical mouse movement (|dx|+|dy| in one event) that takes control back while this
 /// machine is being controlled. Ignores sub-pixel jitter from a bumped desk.
 const TAKEBACK_MOVE: i32 = 3;
+
+/// How often a connected machine checks whether its displays changed.
+const DISPLAY_POLL: Duration = Duration::from_secs(2);
+
+/// The new desktop if `screens` differs from `cur`'s, else `None`.
+fn changed_desktop(cur: &Desktop, screens: Vec<Rect>) -> Option<Desktop> {
+    let desk = Desktop::new(screens);
+    (desk.screens != cur.screens).then_some(desk)
+}
 
 /// No UDP (not even keepalives) from the other machine for this long while connected:
 /// its UDP is being dropped, so ask it to send mouse movement over TCP.
@@ -252,15 +261,8 @@ impl Peer {
         self.motion_over_tcp.store(false, Ordering::SeqCst);
         *self.udp_rx.lock().unwrap() = Some(UdpRx { ip: s.udp_dest.ip(), session: s.session, key: s.keys.recv });
         self.clip.reset();
-        {
-            // Displays may have been plugged in or rearranged since the last connection.
-            let desk = Desktop::new(platform::screens());
-            let mut cur = self.desk.lock().unwrap();
-            if cur.screens != desk.screens {
-                info!("displays changed: {:?}", desk.screens);
-                *cur = desk;
-            }
-        }
+        // Displays may have been plugged in or rearranged since the last connection.
+        self.refresh_displays();
         if let Ok(a) = s.udp.local_addr() {
             self.udp_port.store(a.port() as u64, Ordering::Relaxed);
         }
@@ -281,6 +283,8 @@ impl Peer {
         let _ = thread::Builder::new().name("peer-motion".into()).spawn(move || sender.run(mrx));
         let (me, tcp) = (self.clone(), s.tcp.clone());
         let _ = thread::Builder::new().name("peer-udp-watch".into()).spawn(move || me.watch_udp(gen, tcp));
+        let me = self.clone();
+        let _ = thread::Builder::new().name("peer-displays".into()).spawn(move || me.watch_displays(gen));
         self.hook.lock().unwrap().link = Some(Link { tcp: s.tcp, motion: mtx });
         info!("connected ({:?}); move the cursor to the {:?} edge to cross over", s.peer_os, s.edge);
     }
@@ -331,6 +335,27 @@ impl Peer {
     /// Watches UDP from the other machine for one session. The other side sends a
     /// keepalive every second, so silence means a firewall drops its UDP: tell it to send
     /// mouse movement over TCP until UDP comes through again.
+    /// Re-reads this machine's displays and adopts them if they changed.
+    fn refresh_displays(&self) {
+        let mut cur = self.desk.lock().unwrap();
+        if let Some(desk) = changed_desktop(&cur, platform::screens()) {
+            info!("displays changed: {:?}", desk.screens);
+            *cur = desk;
+        }
+    }
+
+    /// While connected, notices a monitor being plugged in, removed or rearranged, so the
+    /// edge keeps matching the real desktop without reconnecting.
+    fn watch_displays(&self, gen: u64) {
+        loop {
+            thread::sleep(DISPLAY_POLL);
+            if self.gen.load(Ordering::SeqCst) != gen || self.hook.lock().unwrap().link.is_none() {
+                return;
+            }
+            self.refresh_displays();
+        }
+    }
+
     fn watch_udp(&self, gen: u64, tcp: Sender<Msg>) {
         let mut blocked = false;
         loop {
@@ -930,6 +955,17 @@ mod tests {
         assert!(Peer::wants_control_back(&RawEvent::Key { vk: 0x41, down: true }));
         assert!(!Peer::wants_control_back(&RawEvent::Key { vk: 0x41, down: false }));
         assert!(Peer::wants_control_back(&RawEvent::Button { button: Button::Left, down: true }));
+    }
+
+    #[test]
+    fn display_change_is_detected_only_when_screens_differ() {
+        let one = vec![Rect { x: 0, y: 0, w: 1920, h: 1080 }];
+        let cur = Desktop::new(one.clone());
+        assert!(changed_desktop(&cur, one.clone()).is_none());
+        let two = vec![one[0], Rect { x: 1920, y: 0, w: 2560, h: 1440 }];
+        let new = changed_desktop(&cur, two).expect("a second display was added");
+        assert_eq!(new.screens.len(), 2);
+        assert!(changed_desktop(&new, new.screens.clone()).is_none());
     }
 
     #[test]
