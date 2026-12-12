@@ -1,17 +1,18 @@
-//! Clipboard sharing (text and images).
+//! Clipboard sharing (text, formatted text as HTML/RTF, and images).
 //!
 //! The clipboard travels with control: when control leaves a machine, that machine sends
 //! its clipboard to the other one, which puts it on its own clipboard. Copy on one side,
-//! move the cursor across, paste on the other. Text goes in one message (`Msg::Clipboard`);
+//! move the cursor across, paste on the other. Text goes in one message (`Msg::Clipboard`, or `Msg::ClipboardRich` with its HTML and RTF);
 //! an image (only when there is no text) goes as PNG in a chunked transfer (`blob`).
 //!
 //! Clipboard access can be slow, so it runs on a worker thread; callers (including the
 //! input hook) only queue commands.
 
 use crate::blob::{spawn_send, BlobReceiver, RecvOutcome, SendEvent, SendHandle};
-use crate::clipbundle::Bundle;
+use crate::clipbundle::{html_fragment, Bundle};
 use crate::clipimg::{self, Rgba};
-use crate::protocol::{BlobKind, Msg, Os, FILE_ID_BIT, MAX_CLIPBOARD, MAX_CLIPBOARD_RICH, MAX_IMAGE_PNG};
+use crate::cliprtf;
+use crate::protocol::{BlobKind, Msg, Os, FILE_ID_BIT, MAX_CLIPBOARD, MAX_IMAGE_PNG};
 use log::{debug, info, warn};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +24,9 @@ use std::time::{Duration, Instant};
 enum Cmd {
     /// Send our clipboard text over this link, unless the peer already has it.
     Push(Sender<Msg>),
-    /// Text received from the peer: put it on our clipboard.
-    Apply(String),
+    /// A clipboard item received from the peer (text, perhaps with HTML and RTF): put it on
+    /// our clipboard.
+    ApplyRich(Bundle),
     /// New connection: the peer's clipboard is unknown again.
     Reset,
     /// A `Blob*` message from the peer, and the link to answer on.
@@ -74,10 +76,14 @@ impl ClipSync {
     }
 
     pub fn apply(&self, text: String) {
+        self.apply_rich(Bundle { text, ..Default::default() });
+    }
+
+    pub fn apply_rich(&self, b: Bundle) {
         if !self.enabled() {
             return;
         }
-        self.send(Cmd::Apply(text));
+        self.send(Cmd::ApplyRich(b));
     }
 
     /// A `BlobStart/Chunk/Ack/End/Cancel` from the peer; `reply` is the link to it. While
@@ -157,9 +163,79 @@ impl Transfers {
     }
 }
 
+/// The system clipboard, as far as sharing needs it (a fake in the tests).
+trait ClipIo {
+    /// The current item: text (empty if none), HTML fragment and RTF if present.
+    fn read(&mut self) -> Bundle;
+    /// Replaces the clipboard with the text and, if present, the HTML.
+    fn write_base(&mut self, b: &Bundle) -> Result<(), String>;
+    /// Adds RTF to the item just written, keeping its other formats.
+    fn append_rtf(&mut self, rtf: &[u8]) -> Result<(), String>;
+}
+
+struct ArboardIo {
+    cb: arboard::Clipboard,
+}
+
+impl ClipIo for ArboardIo {
+    fn read(&mut self) -> Bundle {
+        let text = self.cb.get_text().unwrap_or_default();
+        let html = self.cb.get().html().ok().map(|h| html_fragment(&h).to_string());
+        Bundle { text, html, rtf: cliprtf::read_rtf() }
+    }
+
+    fn write_base(&mut self, b: &Bundle) -> Result<(), String> {
+        let text = normalize_newlines(&b.text, Os::current());
+        let done = match &b.html {
+            Some(h) => self.cb.set().html(h.as_str(), Some(text.as_str())),
+            None => self.cb.set_text(text),
+        };
+        done.map_err(|e| e.to_string())
+    }
+
+    fn append_rtf(&mut self, rtf: &[u8]) -> Result<(), String> {
+        cliprtf::append_rtf(rtf)
+    }
+}
+
+/// Sends our clipboard over `link` unless the peer already has it. Returns false when the
+/// clipboard has no text (the caller then tries an image).
+fn push_bundle(io: &mut dyn ClipIo, state: &mut SyncState, link: &Sender<Msg>) -> bool {
+    let b = io.read();
+    if b.text.is_empty() {
+        return false;
+    }
+    if let Some(b) = state.outgoing(b) {
+        debug!(
+            "clipboard: sending {} bytes of text{}",
+            b.text.len(),
+            if b.is_rich() { " with formatting" } else { "" }
+        );
+        let _ = link.send(b.to_msg());
+    }
+    true
+}
+
+/// Puts the peer's clipboard item on ours. A failing RTF step keeps what was written; what is
+/// recorded as shared is what the clipboard reads back, which the system may have rewritten.
+fn apply_bundle(io: &mut dyn ClipIo, state: &mut SyncState, b: Bundle) {
+    if let Err(e) = io.write_base(&b) {
+        warn!("clipboard: cannot set the clipboard: {e}");
+        return;
+    }
+    if let Some(rtf) = &b.rtf {
+        if let Err(e) = io.append_rtf(rtf) {
+            warn!("clipboard: RTF not applied: {e}");
+        }
+    }
+    info!("clipboard: received {} bytes of text{}", b.text.len(), if b.is_rich() { " with formatting" } else { "" });
+    let back = io.read();
+    state.received(if back.text.is_empty() { b } else { back });
+}
+
 fn worker(rx: Receiver<Cmd>) {
-    let mut cb = match arboard::Clipboard::new() {
-        Ok(cb) => cb,
+    let mut io = match arboard::Clipboard::new() {
+        Ok(cb) => ArboardIo { cb },
         Err(e) => {
             warn!("clipboard unavailable, sharing disabled: {e}");
             return;
@@ -187,17 +263,12 @@ fn worker(rx: Receiver<Cmd>) {
             }
             Cmd::Abort => tr.abort(),
             Cmd::Push(link) => {
-                let text = cb.get_text().unwrap_or_default();
-                if !text.is_empty() {
-                    if let Some(b) = state.outgoing(Bundle { text, ..Default::default() }) {
-                        debug!("clipboard: sending {} bytes", b.text.len());
-                        let _ = link.send(b.to_msg());
-                    }
+                if push_bundle(&mut io, &mut state, &link) {
                     continue;
                 }
                 // No text: an image, if there is one.
                 tr.reap(&mut state);
-                let Ok(img) = cb.get_image() else { continue };
+                let Ok(img) = io.cb.get_image() else { continue };
                 if tr.sending.is_some() {
                     debug!("clipboard: an image is still being sent, not sending another");
                     continue;
@@ -217,16 +288,7 @@ fn worker(rx: Receiver<Cmd>) {
                     Err(e) => warn!("clipboard: image not shared: {e}"),
                 }
             }
-            Cmd::Apply(text) => {
-                let text = normalize_newlines(&text, Os::current());
-                match cb.set_text(text.clone()) {
-                    Ok(()) => {
-                        info!("clipboard: received {} bytes", text.len());
-                        state.received(Bundle { text, ..Default::default() });
-                    }
-                    Err(e) => warn!("clipboard: cannot set text: {e}"),
-                }
-            }
+            Cmd::ApplyRich(b) => apply_bundle(&mut io, &mut state, b),
             Cmd::Blob(msg, reply) => {
                 tr.reply = Some(reply.clone());
                 match msg {
@@ -250,7 +312,7 @@ fn worker(rx: Receiver<Cmd>) {
                                 height: img.height,
                                 bytes: Cow::Owned(img.bytes),
                             };
-                            cb.set_image(data).map_err(|e| e.to_string())?;
+                            io.cb.set_image(data).map_err(|e| e.to_string())?;
                             Ok(h)
                         };
                         handle_blob(&mut tr.receiver, &mut state, other, Instant::now(), &reply, &mut apply);
@@ -334,7 +396,7 @@ impl SyncState {
     /// The peer's bundle is on our clipboard now; pass what was read back from it, since the
     /// system may have rewritten it and that form must not travel back.
     fn received(&mut self, b: Bundle) {
-        self.shared = Some(b);
+        self.shared = b.fit();
         self.shared_image = None;
     }
 
@@ -374,7 +436,7 @@ fn normalize_newlines(text: &str, os: Os) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::BlobKind;
+    use crate::protocol::{BlobKind, MAX_CLIPBOARD_RICH};
 
     #[test]
     fn newlines() {
@@ -602,5 +664,133 @@ mod tests {
         s.received(readback.clone());
         assert_eq!(s.outgoing(readback), None, "the rewritten form is the shared one");
         assert!(s.outgoing(with_html("a", "<b>a</b>")).is_some(), "the original form now counts as new");
+    }
+
+    /// A clipboard that records what is written; `rewrite` makes a read-back differ from the
+    /// write, the way a system may rewrite what it is given.
+    #[derive(Default)]
+    struct FakeIo {
+        content: Bundle,
+        base_fails: bool,
+        rtf_fails: bool,
+        rewrite: Option<Bundle>,
+        writes: Vec<Bundle>,
+    }
+
+    impl ClipIo for FakeIo {
+        fn read(&mut self) -> Bundle {
+            self.content.clone()
+        }
+        fn write_base(&mut self, b: &Bundle) -> Result<(), String> {
+            if self.base_fails {
+                return Err("busy".into());
+            }
+            self.writes.push(b.clone());
+            self.content = Bundle { text: b.text.clone(), html: b.html.clone(), rtf: None };
+            Ok(())
+        }
+        fn append_rtf(&mut self, rtf: &[u8]) -> Result<(), String> {
+            if self.rtf_fails {
+                return Err("busy".into());
+            }
+            self.content.rtf = Some(rtf.to_vec());
+            if let Some(r) = self.rewrite.take() {
+                self.content = r;
+            }
+            Ok(())
+        }
+    }
+
+    fn rich(t: &str, h: Option<&str>, r: Option<&[u8]>) -> Bundle {
+        Bundle { text: t.into(), html: h.map(Into::into), rtf: r.map(<[u8]>::to_vec) }
+    }
+
+    #[test]
+    fn push_sends_plain_text_with_the_old_message() {
+        let (tx, rx) = mpsc::channel();
+        let mut io = FakeIo { content: tb("hi"), ..Default::default() };
+        assert!(push_bundle(&mut io, &mut SyncState::default(), &tx));
+        assert_eq!(rx.try_recv().unwrap(), Msg::Clipboard { text: "hi".into() });
+    }
+
+    #[test]
+    fn push_sends_rich_bundle_when_html_or_rtf_present() {
+        let (tx, rx) = mpsc::channel();
+        let b = rich("hi", Some("<b>hi</b>"), Some(b"{\\rtf1 hi}"));
+        let mut io = FakeIo { content: b.clone(), ..Default::default() };
+        assert!(push_bundle(&mut io, &mut SyncState::default(), &tx));
+        assert_eq!(rx.try_recv().unwrap(), b.to_msg());
+        assert!(matches!(b.to_msg(), Msg::ClipboardRich { .. }));
+    }
+
+    #[test]
+    fn push_skips_unchanged_bundle() {
+        let (tx, rx) = mpsc::channel();
+        let mut state = SyncState::default();
+        let mut io = FakeIo { content: rich("a", Some("<i>a</i>"), None), ..Default::default() };
+        assert!(push_bundle(&mut io, &mut state, &tx));
+        assert!(push_bundle(&mut io, &mut state, &tx), "still text: the image path is not taken");
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err(), "the second push sent nothing");
+    }
+
+    #[test]
+    fn push_returns_false_without_text() {
+        let (tx, rx) = mpsc::channel();
+        let mut io = FakeIo::default();
+        assert!(!push_bundle(&mut io, &mut SyncState::default(), &tx));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn apply_writes_all_formats_and_records_the_readback() {
+        let mut io = FakeIo::default();
+        let mut state = SyncState::default();
+        let b = rich("a", Some("<b>a</b>"), Some(b"{rtf}"));
+        apply_bundle(&mut io, &mut state, b.clone());
+        assert_eq!(io.content, b, "text, HTML and RTF are all there");
+        assert_eq!(state.outgoing(b), None, "what was read back is what is shared");
+    }
+
+    #[test]
+    fn apply_does_not_echo_back_what_the_os_rewrote() {
+        let mut io = FakeIo {
+            rewrite: Some(rich("a", Some("<html><body>a</body></html>"), Some(b"{rtf}"))),
+            ..Default::default()
+        };
+        let mut state = SyncState::default();
+        apply_bundle(&mut io, &mut state, rich("a", Some("a"), Some(b"{rtf}")));
+        let (tx, rx) = mpsc::channel();
+        assert!(push_bundle(&mut io, &mut state, &tx));
+        assert!(rx.try_recv().is_err(), "the rewritten clipboard is not sent back");
+    }
+
+    #[test]
+    fn apply_keeps_text_and_html_when_rtf_append_fails() {
+        let mut io = FakeIo { rtf_fails: true, ..Default::default() };
+        let mut state = SyncState::default();
+        apply_bundle(&mut io, &mut state, rich("a", Some("<b>a</b>"), Some(b"{rtf}")));
+        assert_eq!(io.content, rich("a", Some("<b>a</b>"), None), "nothing was undone");
+        assert_eq!(state.outgoing(rich("a", Some("<b>a</b>"), None)), None, "the read-back is recorded");
+    }
+
+    #[test]
+    fn apply_leaves_state_alone_when_the_base_write_fails() {
+        let mut io = FakeIo { base_fails: true, ..Default::default() };
+        let mut state = SyncState::default();
+        apply_bundle(&mut io, &mut state, rich("a", None, Some(b"{rtf}")));
+        assert!(io.content.text.is_empty());
+        assert_eq!(state.outgoing(tb("a")), Some(tb("a")), "nothing was recorded as shared");
+    }
+
+    #[test]
+    fn disabled_sharing_ignores_a_rich_bundle() {
+        let (tx, rx) = mpsc::channel();
+        let off = ClipSync { tx: Some(tx.clone()), enabled: Arc::new(AtomicBool::new(false)) };
+        off.apply_rich(tb("a"));
+        assert!(rx.try_recv().is_err());
+        let on = ClipSync { tx: Some(tx), enabled: Arc::new(AtomicBool::new(true)) };
+        on.apply_rich(tb("a"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::ApplyRich(_))));
     }
 }
