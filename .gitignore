@@ -1,5 +1,6 @@
 /target
 config.toml
+!/.cargo/config.toml
 dist
 .DS_Store
 # Signing keys (private key exports): never commit
