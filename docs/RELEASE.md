@@ -113,18 +113,18 @@ If the certificate is renewed, export and upload the new `.p12` (step 1 and the 
 
 ## Update signing (for the app's self-update)
 
-The app downloads a newer release by itself only when the files are signed with the project's update key (Ed25519), whose public half is built into the app (`src/gui/update_key.hex`). The private half is the secret `UPDATE_SIGNING_KEY` of the `release` environment. After the DMG and the Windows files are uploaded, the **Sign update files** job downloads the DMG and the `-setup.exe`, signs them (`examples/update_sign.rs`) and uploads `<file>.sig` next to them. It then checks the signatures against the public key. Without the secret the job only warns, and the release works as before: users install it from the release page.
+The app downloads a newer release by itself only when the files are signed with the project's update key (Ed25519), whose public half is built into the app (`src/gui/update_key.hex`). The private half is the secret `UPDATE_SIGNING_KEY` of the `release` environment. After the DMG and the Windows files are built, the **Sign update files** job takes the DMG and the `-setup.exe` that this run built (not the copies on the release), signs them with `tools/update-sign` (a small crate of its own, so the key is never in the environment of a big build), checks that the release holds exactly those files, and uploads `<file>.sig` next to them. It then checks the signatures against the public key. Without the secret the job only warns, and the release works as before: users install it from the release page.
 
 One-time setup, on your own Mac (the private key never enters the repository):
 
 ```sh
-cargo run --example update_sign -- keygen ~/.local-kvm-update.key   # prints the public key
+cargo run --manifest-path tools/update-sign/Cargo.toml -- keygen ~/.local-kvm-update.key   # prints the public key
 gh secret set UPDATE_SIGNING_KEY --env release < ~/.local-kvm-update.key
 ```
 
-Put the printed public key (64 hex digits, one line) in `src/gui/update_key.hex` and release a version; that version and the ones after it can be installed by the app. Keep a copy of the key file somewhere safe and then remove it from the Mac. A new key means a new release of the app first (apps hold the old public key and refuse files signed with the new one), so replace the key only if it leaks, and tell users to install that version by hand.
+Put the printed public key (64 hex digits, one line) in `src/gui/update_key.hex` and release a version; that version and the ones after it can be installed by the app. Keep a copy of the key file somewhere safe and then remove it from the Mac. Also consider adding required reviewers to the `release` environment (Settings > Environments > release), so that a pushed tag alone cannot get files signed. A new key means a new release of the app first (apps hold the old public key and refuse files signed with the new one), so replace the key only if it leaks, and tell users to install that version by hand.
 
-Check a file by hand: `cargo run --example update_sign -- verify <public-key-hex> LocalKVM-<version>.dmg` (with `LocalKVM-<version>.dmg.sig` next to it).
+Check a file by hand: `cargo run --manifest-path tools/update-sign/Cargo.toml -- verify <public-key-hex> LocalKVM-<version>.dmg` (with `LocalKVM-<version>.dmg.sig` next to it).
 
 ## One-time setup (releasing from a new Mac)
 

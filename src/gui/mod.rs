@@ -152,6 +152,9 @@ pub fn run() -> Result<()> {
     .map_err(|e| anyhow!("GUI failed: {e}"))
 }
 
+/// A finished package download: the release, the package and the verified file (or why not).
+type Downloaded = (String, update::Package, Result<PathBuf, String>);
+
 struct App {
     ctx: egui::Context,
     model: Model,
@@ -172,10 +175,11 @@ struct App {
     update_check: Option<Receiver<update::Outcome>>,
     /// [Check now] was clicked: check at once, and report the result in the settings window.
     manual_update_check: bool,
-    /// The package of the newer release being downloaded and verified.
-    update_download: Option<Receiver<Result<PathBuf, String>>>,
-    /// The verified package, ready to install (the version it belongs to, its file).
-    update_file: Option<(String, PathBuf)>,
+    /// The package being downloaded and verified: the release it belongs to, the package, the
+    /// outcome.
+    update_download: Option<Receiver<Downloaded>>,
+    /// The verified package, ready to install: the release it belongs to, the package, its file.
+    update_file: Option<(String, update::Package, PathBuf)>,
     /// The version whose download was tried this run: a failed one is not retried in a loop.
     update_tried: Option<String>,
     /// The installer being prepared on a background thread (`Err`: the reason it failed).
@@ -216,6 +220,8 @@ impl App {
                 None
             }
         };
+        // What an earlier run downloaded is no longer needed: this run is the installed version.
+        updater::clean();
         let (engine_tx, engine_rx) = mpsc::channel();
         let mut app = App {
             ctx: ctx.clone(),
@@ -390,6 +396,7 @@ impl App {
             self.model.update = None;
             self.model.update_check = update::CheckState::Idle;
             self.update_download = None;
+            self.update_tried = None; // a download dropped here is tried again once checks are on
             self.update_file = None;
             self.model.update_pkg = update::PkgState::None;
             return;
@@ -440,7 +447,7 @@ impl App {
         let (Some(key), Some(r)) = (updater::public_key(), self.model.update.clone()) else { return };
         let Some(pkg) = r.package else { return };
         if self.update_download.is_some()
-            || self.update_file.as_ref().is_some_and(|(v, _)| *v == r.version)
+            || self.update_file.as_ref().is_some_and(|(v, ..)| *v == r.version)
             || self.update_tried.as_ref() == Some(&r.version)
             || self.model.update_pkg == update::PkgState::Installing
         {
@@ -450,8 +457,10 @@ impl App {
         self.model.update_pkg = update::PkgState::Downloading;
         let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();
+        let version = r.version.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(updater::fetch(&pkg, key, &updater::update_dir()));
+            let result = updater::fetch(&pkg, key, &updater::update_dir());
+            let _ = tx.send((version, pkg, result));
             ctx.request_repaint();
         });
         self.update_download = Some(rx);
@@ -461,21 +470,22 @@ impl App {
     fn poll_update_work(&mut self) {
         if let Some(rx) = &self.update_download {
             match rx.try_recv() {
-                Ok(result) => {
+                Ok((version, pkg, result)) => {
                     self.update_download = None;
-                    let version = self.model.update.as_ref().map(|r| r.version.clone());
-                    match (result, version) {
-                        (Ok(file), Some(v)) => {
-                            self.model.push_log(format!("update {v} downloaded and verified"));
-                            self.update_file = Some((v, file));
-                            self.model.update_pkg = update::PkgState::Ready;
+                    match result {
+                        Ok(file) => {
+                            self.model.push_log(format!("update {version} downloaded and verified"));
+                            let shown = self.model.update.as_ref().map(|r| r.version.as_str());
+                            self.model.update_pkg = update::ready_state(shown, &version);
+                            self.update_file = Some((version, pkg, file));
                         }
-                        (Err(e), _) => {
-                            self.model.push_log(format!("update download failed: {e}"));
+                        Err(e) => {
+                            self.model.push_log(format!("update {version} download failed: {e}"));
                             self.model.update_pkg = update::PkgState::None;
                         }
-                        (Ok(_), None) => self.model.update_pkg = update::PkgState::None,
                     }
+                    // A newer release may have been found while this one downloaded.
+                    self.start_download();
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -514,12 +524,14 @@ impl App {
         if self.update_install.is_some() {
             return;
         }
-        let (Some(key), Some(r), Some((v, file))) =
+        let (Some(key), Some(r), Some((v, pkg, file))) =
             (updater::public_key(), self.model.update.clone(), self.update_file.clone())
         else {
             return;
         };
-        let Some(pkg) = r.package.filter(|_| v == r.version) else { return };
+        if v != r.version {
+            return;
+        }
         self.model.update_pkg = update::PkgState::Installing;
         let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();

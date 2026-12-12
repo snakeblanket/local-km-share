@@ -70,8 +70,39 @@ pub struct Package {
 
 /// Where release files may be downloaded from.
 pub const DOWNLOADS: &str = "https://github.com/snakeblanket/local-km-share/releases/download/";
-/// The largest package the app downloads (the DMG is about 10 MB).
-pub const MAX_PACKAGE: u64 = 300 * 1024 * 1024;
+/// The largest package the app downloads (the DMG is about 10 MB). The signature check holds
+/// the file in memory twice, so this stays small.
+pub const MAX_PACKAGE: u64 = 64 * 1024 * 1024;
+
+/// What the "Update now" button may offer: a package that was downloaded for the release the
+/// user is told about is ready; one for another version (a newer release turned up while it
+/// downloaded) is not.
+pub fn ready_state(shown_version: Option<&str>, file_version: &str) -> PkgState {
+    if shown_version == Some(file_version) {
+        PkgState::Ready
+    } else {
+        PkgState::None
+    }
+}
+
+/// `curl` as the update check and the download run it: by its system path (not whatever
+/// the search path finds first), without a console window on Windows.
+pub fn curl_command() -> std::process::Command {
+    #[cfg(windows)]
+    let mut cmd = {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        std::process::Command::new(std::path::Path::new(&root).join("System32").join("curl.exe"))
+    };
+    #[cfg(not(windows))]
+    let mut cmd = std::process::Command::new(if cfg!(target_os = "macos") { "/usr/bin/curl" } else { "curl" });
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.stdin(std::process::Stdio::null());
+    cmd
+}
 
 /// What the app installs on this system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,16 +213,10 @@ pub fn classify(json: &str, current: &str) -> Outcome {
 /// while the repository is private, is `Failed`.
 pub fn check() -> Outcome {
     let current = env!("CARGO_PKG_VERSION");
-    let mut cmd = std::process::Command::new("curl");
+    let mut cmd = curl_command();
     cmd.args(["-fsSL", "--max-time", "10", "-H", "Accept: application/vnd.github+json", "-H"])
         .arg(format!("User-Agent: local-kvm/{current}"))
-        .arg(LATEST_URL)
-        .stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+        .arg(LATEST_URL);
     let out = match cmd.output() {
         Ok(o) => o,
         Err(e) => {
@@ -277,6 +302,13 @@ mod tests {
     }
 
     const OK_DIR: &str = "https://github.com/snakeblanket/local-km-share/releases/download/v0.6.0/";
+
+    #[test]
+    fn a_finished_download_is_ready_only_for_the_release_shown() {
+        assert_eq!(ready_state(Some("v0.6.0"), "v0.6.0"), PkgState::Ready);
+        assert_eq!(ready_state(Some("v0.6.1"), "v0.6.0"), PkgState::None, "a newer release was found meanwhile");
+        assert_eq!(ready_state(None, "v0.6.0"), PkgState::None);
+    }
 
     #[test]
     fn package_is_the_signed_file_for_this_version() {

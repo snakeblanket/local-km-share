@@ -13,26 +13,20 @@ pub fn public_key() -> Option<&'static str> {
     (!key.is_empty()).then_some(key)
 }
 
-/// Where packages are kept: next to the settings, emptied before each download.
+/// Where packages are kept: next to the settings, emptied before each download and at startup.
 pub fn update_dir() -> PathBuf {
     crate::config::config_dir().join("update")
 }
 
-fn curl() -> Command {
-    let mut cmd = Command::new("curl");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    cmd.stdin(std::process::Stdio::null());
-    cmd
+/// Removes what an earlier run downloaded (the installed version no longer needs it).
+pub fn clean() {
+    let _ = std::fs::remove_dir_all(update_dir());
 }
 
 /// Downloads `url` to `dest` over `proto` ("=https"; the tests use "=file"), at most `max`
 /// bytes, redirects included (GitHub serves release files from another host).
 fn download_with(proto: &str, url: &str, dest: &Path, max: u64) -> Result<(), String> {
-    let out = curl()
+    let out = super::update::curl_command()
         .args(["-fsSL", "--max-time", "900", "--proto", proto, "--proto-redir", proto, "--max-filesize"])
         .arg(max.to_string())
         .arg("-o")
@@ -129,9 +123,15 @@ fn sh_quote(p: &Path) -> String {
 /// the old one as `old` until the new one is in, and putting it back if that fails) and opens it.
 pub fn swap_script(pid: u32, new: &Path, app: &Path, old: &Path) -> String {
     let (new, app, old) = (sh_quote(new), sh_quote(app), sh_quote(old));
+    // Waits up to a minute for the app to exit; if it does not, nothing is changed. A leftover
+    // `old` that cannot be removed would make `mv app old` move the app *into* it, so that
+    // case leaves everything as it is too.
     format!(
-        "while kill -0 {pid} 2>/dev/null; do sleep 0.2; done\n\
+        "n=0\n\
+         while kill -0 {pid} 2>/dev/null && [ $n -lt 300 ]; do sleep 0.2; n=$((n+1)); done\n\
+         if kill -0 {pid} 2>/dev/null; then rm -rf {new}; exit 0; fi\n\
          rm -rf {old}\n\
+         if [ -e {old} ]; then rm -rf {new}; open {app}; exit 0; fi\n\
          if mv {app} {old}; then\n\
          \x20 if mv {new} {app}; then rm -rf {old}; else mv {old} {app}; rm -rf {new}; fi\n\
          else rm -rf {new}; fi\n\
@@ -148,11 +148,51 @@ pub fn install(file: &Path, pkg: &Package, key: &str) -> Result<(), String> {
     install_verified(file)
 }
 
+/// The registry key the installer (installer/windows/LocalKVM.iss, its AppId) writes for the
+/// installed app.
+#[cfg(windows)]
+const UNINSTALL_KEY: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{0C3F2396-5F37-4925-9989-D94855F13026}_is1";
+
+/// The folder in `reg query ... /v InstallLocation` output
+/// ("    InstallLocation    REG_SZ    C:\Users\me\AppData\Local\Programs\Local KVM\").
+#[cfg(any(windows, test))]
+pub fn parse_install_location(reg_output: &str) -> Option<String> {
+    let line = reg_output.lines().find(|l| l.trim_start().starts_with("InstallLocation"))?;
+    let (_, value) = line.split_once("REG_SZ")?;
+    let value = value.trim().trim_end_matches('\\');
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Whether `exe_dir` is `installed` (Windows paths: case does not matter, a trailing
+/// backslash does not either).
+#[cfg(any(windows, test))]
+pub fn is_installed_copy(exe_dir: &str, installed: &str) -> bool {
+    let norm = |s: &str| s.trim_end_matches(['\\', '/']).to_lowercase().replace('/', "\\");
+    !installed.is_empty() && norm(exe_dir) == norm(installed)
+}
+
 #[cfg(windows)]
 fn install_verified(file: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    // The installer replaces the installed copy. A portable exe (or any other copy) would be
+    // left old while a second, new copy appeared: that one updates by hand.
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().and_then(|d| d.to_str()).ok_or("the app's folder is not text")?.to_string();
+    let reg = std::env::var_os("SystemRoot")
+        .map(|r| Path::new(&r).join("System32").join("reg.exe"))
+        .unwrap_or_else(|| "reg".into());
+    let out = Command::new(reg)
+        .args(["query", UNINSTALL_KEY, "/v", "InstallLocation"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .map_err(|e| format!("cannot read the install location: {e}"))?;
+    let installed = parse_install_location(&String::from_utf8_lossy(&out.stdout)).unwrap_or_default();
+    if !is_installed_copy(&dir, &installed) {
+        return Err("this copy was not installed by the installer".into());
+    }
     Command::new(file)
         .args(setup_args())
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
@@ -182,13 +222,13 @@ fn install_verified(file: &Path) -> Result<(), String> {
     };
 
     std::fs::create_dir_all(&mount).map_err(|e| format!("{}: {e}", mount.display()))?;
-    let mut attach = Command::new("hdiutil");
+    let mut attach = Command::new("/usr/bin/hdiutil");
     attach.args(["attach", "-nobrowse", "-readonly", "-noverify", "-noautoopen", "-mountpoint"]).arg(&mount).arg(file);
     run(attach, "mounting the disk image")?;
-    let mut copy = Command::new("ditto");
+    let mut copy = Command::new("/usr/bin/ditto");
     copy.arg(mount.join("LocalKVM.app")).arg(&new);
     let copied = run(copy, "copying the app");
-    let mut detach = Command::new("hdiutil");
+    let mut detach = Command::new("/usr/bin/hdiutil");
     detach.args(["detach", "-force"]).arg(&mount);
     let _ = run(detach, "unmounting the disk image");
     let _ = std::fs::remove_dir_all(&mount);
@@ -218,11 +258,11 @@ fn install_verified(file: &Path) -> Result<(), String> {
 /// The copied app must be validly signed and by the same team as the one that runs.
 #[cfg(target_os = "macos")]
 fn check_new_app(new: &Path, app: &Path, run: &dyn Fn(Command, &str) -> Result<String, String>) -> Result<(), String> {
-    let mut verify = Command::new("codesign");
+    let mut verify = Command::new("/usr/bin/codesign");
     verify.args(["--verify", "--deep", "--strict"]).arg(new);
     run(verify, "checking the new app's signature")?;
     let team = |p: &Path| -> Result<String, String> {
-        let mut c = Command::new("codesign");
+        let mut c = Command::new("/usr/bin/codesign");
         c.args(["-dv", "--verbose=2"]).arg(p);
         let out = run(c, "reading the signature")?;
         team_id(&out).map(str::to_string).ok_or_else(|| "an app without a team signature".to_string())
@@ -366,6 +406,23 @@ mod tests {
     }
 
     #[test]
+    fn the_install_location_is_read_from_reg_output() {
+        let out = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{X}_is1\r\n    InstallLocation    REG_SZ    C:\\Users\\me\\AppData\\Local\\Programs\\Local KVM\\\r\n\r\n";
+        assert_eq!(parse_install_location(out).as_deref(), Some(r"C:\Users\me\AppData\Local\Programs\Local KVM"));
+        assert_eq!(parse_install_location("ERROR: The system was unable to find the specified registry key"), None);
+        assert_eq!(parse_install_location("    InstallLocation    REG_SZ    \r\n"), None);
+    }
+
+    #[test]
+    fn only_the_installed_copy_updates_itself() {
+        let installed = r"C:\Users\me\AppData\Local\Programs\Local KVM";
+        assert!(is_installed_copy(installed, installed));
+        assert!(is_installed_copy(r"c:\users\ME\appdata\local\programs\local kvm", &format!("{installed}\\")));
+        assert!(!is_installed_copy(r"C:\Users\me\Downloads", installed), "a portable exe elsewhere");
+        assert!(!is_installed_copy(r"C:\Users\me\Downloads", ""), "not installed at all");
+    }
+
+    #[test]
     fn the_swap_script_waits_for_the_app_and_can_undo() {
         let s = swap_script(
             42,
@@ -373,7 +430,9 @@ mod tests {
             Path::new("/Apps/Local KVM's.app"),
             Path::new("/Apps/.old.app"),
         );
-        assert!(s.starts_with("while kill -0 42 "));
+        assert!(s.contains("while kill -0 42 "));
+        assert!(s.contains("[ $n -lt 300 ]"), "the wait for the app ends");
+        assert!(s.contains("if [ -e '/Apps/.old.app' ]"), "an old copy that cannot be removed stops the swap");
         assert!(s.contains("'/Apps/Local KVM'\\''s.app'"), "a quote in a path stays inside the quoting: {s}");
         let (mv_old, mv_new) = (s.find("mv '/Apps/Local").unwrap(), s.find("mv '/Apps/.new.app'").unwrap());
         assert!(mv_old < mv_new, "the old app moves away before the new one moves in");

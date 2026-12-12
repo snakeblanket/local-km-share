@@ -1,11 +1,13 @@
 //! Signs and checks the update packages of a release (see docs/RELEASE.md, "Update signing").
+//! Run from the repository root with `cargo run --manifest-path tools/update-sign/Cargo.toml --`
+//! (or build it once and run the binary):
 //!
-//!   cargo run --example update_sign -- keygen <private-key-file>
+//!   update-sign keygen <private-key-file>
 //!       Writes a new private key (64 hex digits, readable by you only) and prints the public key
 //!       to put in src/gui/update_key.hex.
-//!   UPDATE_SIGNING_KEY=<64 hex digits> cargo run --example update_sign -- sign <file>...
+//!   UPDATE_SIGNING_KEY=<64 hex digits> update-sign sign <file>...
 //!       Writes <file>.sig next to each file.
-//!   cargo run --example update_sign -- verify <public-key-hex> <file>...
+//!   update-sign verify <public-key-hex> <file>...
 //!       Checks each file against its .sig.
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -14,7 +16,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 #[allow(dead_code)]
-#[path = "../src/update_sig.rs"]
+#[path = "../../../src/update_sig.rs"]
 mod update_sig;
 
 fn file_name(p: &Path) -> Result<&str, String> {
@@ -81,7 +83,7 @@ fn main() -> ExitCode {
         [c, out] if c == "keygen" => keygen(Path::new(out)),
         [c, files @ ..] if c == "sign" && !files.is_empty() => sign(files),
         [c, public, files @ ..] if c == "verify" && !files.is_empty() => verify(public, files),
-        _ => Err("usage: update_sign keygen <file> | sign <file>... | verify <public-key-hex> <file>...".into()),
+        _ => Err("usage: update-sign keygen <file> | sign <file>... | verify <public-key-hex> <file>...".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

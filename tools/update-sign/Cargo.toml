@@ -1,0 +1,15 @@
+[package]
+name = "update-sign"
+version = "0.1.0"
+edition = "2021"
+description = "Signs and checks the update packages of a LocalKVM release (docs/RELEASE.md, Update signing)"
+license = "MIT"
+publish = false
+
+# A crate of its own: the release workflow runs it with the signing key in its environment, so it
+# must not compile the app's few hundred dependencies (and their build scripts) with the key set.
+[dependencies]
+ed25519-dalek = { version = "2", default-features = false }
+hex = "0.4.3"
+
+[workspace]

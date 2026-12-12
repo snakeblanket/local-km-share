@@ -113,6 +113,13 @@ jobs:
         uses: actions/attest-build-provenance@v3
         with:
           subject-path: dist/LocalKVM-*.dmg
+      - name: Keep the DMG for the signing job
+        if: env.TAG != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-update-file
+          path: dist/LocalKVM-*.dmg
+          if-no-files-found: error
       - name: Keep as an artifact (trial run)
         if: env.TAG == ''
         uses: actions/upload-artifact@v7
@@ -161,6 +168,13 @@ jobs:
         uses: actions/attest-build-provenance@v3
         with:
           subject-path: dist/LocalKVM-*-windows-x64*.exe
+      - name: Keep the installer for the signing job
+        if: env.TAG != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-update-file
+          path: dist/LocalKVM-*-windows-x64-setup.exe
+          if-no-files-found: error
       - name: Keep as an artifact (trial run)
         if: env.TAG == ''
         uses: actions/upload-artifact@v7
@@ -176,12 +190,19 @@ jobs:
     if: github.ref_type == 'tag' || github.event.inputs.tag != ''
     runs-on: ubuntu-latest
     environment: release
+    permissions:
+      contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
-      - name: Sign the files the app installs and check the signatures
+      # The small signing crate has no GTK or other system dependency, and the key is not in the
+      # environment while it compiles.
+      - name: Build the signing tool
+        run: cargo build --release --locked --manifest-path tools/update-sign/Cargo.toml
+      - name: Sign the files this run built and check the signatures
         env:
           GH_TOKEN: ${{ github.token }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
@@ -193,11 +214,19 @@ jobs:
           fi
           public=$(tr -d '[:space:]' < src/gui/update_key.hex)
           [ ${#public} -eq 64 ] || { echo "::error::src/gui/update_key.hex is not a 64-digit public key"; exit 1; }
+          # The files this run built, not the copies on the release: whoever can change a release
+          # asset must not be able to get a replacement signed.
           mkdir "$RUNNER_TEMP/update"
-          cd "$RUNNER_TEMP/update"
-          gh release download "$TAG" --pattern 'LocalKVM-*.dmg' --pattern 'LocalKVM-*-windows-x64-setup.exe'
-          [ "$(ls | wc -l)" -eq 2 ] || { echo "::error::expected the DMG and the setup exe on the release"; ls; exit 1; }
-          cd "$GITHUB_WORKSPACE"
-          cargo run --locked --example update_sign -- sign "$RUNNER_TEMP"/update/LocalKVM-*
-          cargo run --locked --example update_sign -- verify "$public" "$RUNNER_TEMP"/update/LocalKVM-*.dmg "$RUNNER_TEMP"/update/LocalKVM-*.exe
+          gh run download "$GITHUB_RUN_ID" --name macos-update-file --dir "$RUNNER_TEMP/update"
+          gh run download "$GITHUB_RUN_ID" --name windows-update-file --dir "$RUNNER_TEMP/update"
+          [ "$(ls "$RUNNER_TEMP/update" | wc -l)" -eq 2 ] || { echo "::error::expected the DMG and the setup exe"; ls "$RUNNER_TEMP/update"; exit 1; }
+          sign=tools/update-sign/target/release/update-sign
+          "$sign" sign "$RUNNER_TEMP"/update/LocalKVM-*
+          "$sign" verify "$public" "$RUNNER_TEMP"/update/LocalKVM-*.dmg "$RUNNER_TEMP"/update/LocalKVM-*.exe
+          # What the release holds must be what was built and signed.
+          for f in "$RUNNER_TEMP"/update/LocalKVM-*.dmg "$RUNNER_TEMP"/update/LocalKVM-*.exe; do
+            name=$(basename "$f")
+            published=$(gh release download "$TAG" --pattern "$name" --output - | sha256sum | cut -d' ' -f1)
+            [ "$published" = "$(sha256sum "$f" | cut -d' ' -f1)" ] || { echo "::error::$name on the release is not the file this run built"; exit 1; }
+          done
           gh release upload "$TAG" "$RUNNER_TEMP"/update/*.sig --clobber
