@@ -6,7 +6,9 @@
 //! it messages and sends whatever it answers.
 
 use crate::protocol::{BlobKind, Msg, BLOB_ACK_EVERY, BLOB_ACK_TIMEOUT, BLOB_CHUNK, BLOB_STALL, BLOB_WINDOW_CHUNKS};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -126,6 +128,7 @@ pub enum SendEvent {
 pub struct SendHandle {
     events: Sender<SendEvent>,
     thread: JoinHandle<()>,
+    completed: Arc<AtomicBool>,
 }
 
 impl SendHandle {
@@ -135,6 +138,12 @@ impl SendHandle {
 
     pub fn is_finished(&self) -> bool {
         self.thread.is_finished()
+    }
+
+    /// True once every chunk and `BlobEnd` went out. A finished sender that is not completed
+    /// gave up (cancelled, timed out or the link closed): the data did not arrive.
+    pub fn completed(&self) -> bool {
+        self.completed.load(Ordering::SeqCst)
     }
 }
 
@@ -147,11 +156,17 @@ pub fn spawn_send(id: u32, kind: BlobKind, data: Vec<u8>, link: Sender<Msg>) -> 
 
 fn spawn_send_with(id: u32, kind: BlobKind, data: Vec<u8>, link: Sender<Msg>, ack_timeout: Duration) -> SendHandle {
     let (events, rx) = mpsc::channel();
+    let completed = Arc::new(AtomicBool::new(false));
+    let done = completed.clone();
     let thread = thread::Builder::new()
         .name("blob-send".into())
-        .spawn(move || run_send(id, kind, data, link, rx, ack_timeout))
+        .spawn(move || {
+            if run_send(id, kind, data, link, rx, ack_timeout) {
+                done.store(true, Ordering::SeqCst);
+            }
+        })
         .expect("spawning the blob sender thread");
-    SendHandle { events, thread }
+    SendHandle { events, thread, completed }
 }
 
 fn run_send(
@@ -161,9 +176,9 @@ fn run_send(
     link: Sender<Msg>,
     events: Receiver<SendEvent>,
     ack_timeout: Duration,
-) {
+) -> bool {
     if link.send(Msg::BlobStart { id, kind, len: data.len() as u64 }).is_err() {
-        return;
+        return false;
     }
     let window = BLOB_WINDOW_CHUNKS * BLOB_CHUNK;
     let (mut sent, mut acked) = (0usize, 0usize);
@@ -180,18 +195,18 @@ fn run_send(
             Some(SendEvent::Ack(n)) => acked = acked.max(n as usize),
             Some(SendEvent::Cancel) => {
                 let _ = link.send(Msg::BlobCancel { id });
-                return;
+                return false;
             }
             None => {
                 let end = (sent + BLOB_CHUNK).min(data.len());
                 if link.send(Msg::BlobChunk { id, data: data[sent..end].to_vec() }).is_err() {
-                    return;
+                    return false;
                 }
                 sent = end;
             }
         }
     }
-    let _ = link.send(Msg::BlobEnd { id });
+    link.send(Msg::BlobEnd { id }).is_ok()
 }
 
 #[cfg(test)]
@@ -267,6 +282,7 @@ mod tests {
         }
         assert_eq!(got, data(10));
         assert!(wait_finished(&h));
+        assert!(h.completed(), "a send that reached BlobEnd is completed");
     }
 
     #[test]
@@ -277,6 +293,7 @@ mod tests {
         h.event(SendEvent::Cancel);
         assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobCancel { id: 1 })));
         assert!(wait_finished(&h));
+        assert!(!h.completed());
     }
 
     #[test]

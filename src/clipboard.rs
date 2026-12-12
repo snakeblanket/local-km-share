@@ -117,7 +117,8 @@ impl ClipSync {
 /// Chunked transfers the worker has going, besides the clipboard itself.
 struct Transfers {
     receiver: BlobReceiver,
-    sending: Option<(u32, SendHandle)>,
+    /// The transfer being sent: its id, the hash of the image, and its thread.
+    sending: Option<(u32, [u8; 32], SendHandle)>,
     next_id: u32,
     /// Where to answer the peer (the link of the last `Blob*` message), for stall timeouts.
     reply: Option<Sender<Msg>>,
@@ -126,8 +127,31 @@ struct Transfers {
 impl Transfers {
     fn abort(&mut self) {
         self.receiver.reset();
-        if let Some((_, h)) = self.sending.take() {
+        if let Some((_, _, h)) = self.sending.take() {
             h.event(SendEvent::Cancel);
+        }
+    }
+
+    /// Drops a send that has ended. One that gave up did not deliver its image, so the image
+    /// is forgotten and the next handover sends it again.
+    fn reap(&mut self, sync: &mut SyncState) {
+        if self.sending.as_ref().is_some_and(|(_, _, h)| h.is_finished()) {
+            if let Some((_, hash, h)) = self.sending.take() {
+                if !h.completed() {
+                    sync.forget_image(hash);
+                }
+            }
+        }
+    }
+
+    /// The peer cancelled transfer `id`. If it is ours, the image did not arrive, even when
+    /// every chunk was already sent.
+    fn peer_cancelled(&mut self, id: u32, sync: &mut SyncState) {
+        if let Some((sid, hash, h)) = &self.sending {
+            if *sid == id {
+                sync.forget_image(*hash);
+                h.event(SendEvent::Cancel);
+            }
         }
     }
 }
@@ -171,13 +195,15 @@ fn worker(rx: Receiver<Cmd>) {
                     continue;
                 }
                 // No text: an image, if there is one.
+                tr.reap(&mut state);
                 let Ok(img) = cb.get_image() else { continue };
-                if tr.sending.as_ref().is_some_and(|(_, h)| !h.is_finished()) {
+                if tr.sending.is_some() {
                     debug!("clipboard: an image is still being sent, not sending another");
                     continue;
                 }
                 let img = Rgba { width: img.width, height: img.height, bytes: img.bytes.into_owned() };
-                if !state.outgoing_image(clipimg::hash(&img)) {
+                let hash = clipimg::hash(&img);
+                if !state.outgoing_image(hash) {
                     continue;
                 }
                 match clipimg::encode_png(&img) {
@@ -185,7 +211,7 @@ fn worker(rx: Receiver<Cmd>) {
                         let id = tr.next_id;
                         tr.next_id = tr.next_id.wrapping_add(1);
                         debug!("clipboard: sending a {}x{} image ({} bytes as PNG)", img.width, img.height, png.len());
-                        tr.sending = Some((id, spawn_send(id, BlobKind::ClipboardImage, png, link)));
+                        tr.sending = Some((id, hash, spawn_send(id, BlobKind::ClipboardImage, png, link)));
                     }
                     Err(e) => warn!("clipboard: image not shared: {e}"),
                 }
@@ -205,7 +231,7 @@ fn worker(rx: Receiver<Cmd>) {
                 match msg {
                     // Answers to what we are sending.
                     Msg::BlobAck { id, received } => {
-                        if let Some((sid, h)) = &tr.sending {
+                        if let Some((sid, _, h)) = &tr.sending {
                             if *sid == id {
                                 h.event(SendEvent::Ack(received));
                             }
@@ -213,11 +239,7 @@ fn worker(rx: Receiver<Cmd>) {
                     }
                     other => {
                         if let Msg::BlobCancel { id } = other {
-                            if let Some((sid, h)) = &tr.sending {
-                                if *sid == id {
-                                    h.event(SendEvent::Cancel);
-                                }
-                            }
+                            tr.peer_cancelled(id, &mut state);
                         }
                         let mut apply = |png: &[u8]| {
                             let img = clipimg::decode_png(png)?;
@@ -321,6 +343,13 @@ impl SyncState {
         true
     }
 
+    /// The image with hash `h` did not reach the peer: it may be sent again.
+    fn forget_image(&mut self, h: [u8; 32]) {
+        if self.shared_image == Some(h) {
+            self.shared_image = None;
+        }
+    }
+
     fn received_image(&mut self, h: [u8; 32]) {
         self.shared_image = Some(h);
         self.shared = None;
@@ -370,6 +399,93 @@ mod tests {
         assert!(s.outgoing_image([1; 32]), "and the text replaced the shared image");
         s.received_image([4; 32]);
         assert_eq!(s.outgoing("a".into()), Some("a".into()));
+    }
+
+    fn transfers() -> Transfers {
+        Transfers { receiver: BlobReceiver::new(100), sending: None, next_id: 1, reply: None }
+    }
+
+    fn wait_finished(h: &SendHandle) {
+        for _ in 0..200 {
+            if h.is_finished() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("sender did not finish");
+    }
+
+    #[test]
+    fn forgotten_image_is_sent_again() {
+        let mut s = SyncState::default();
+        assert!(s.outgoing_image([1; 32]));
+        s.forget_image([2; 32]); // another image: the mark stays
+        assert!(!s.outgoing_image([1; 32]));
+        s.forget_image([1; 32]);
+        assert!(s.outgoing_image([1; 32]));
+    }
+
+    #[test]
+    fn a_failed_send_is_retried_at_the_next_handover() {
+        let (link, rx) = mpsc::channel();
+        let mut sync = SyncState::default();
+        assert!(sync.outgoing_image([7; 32]));
+        let mut tr = transfers();
+        let h = spawn_send(5, BlobKind::ClipboardImage, vec![0; 10 * 32 * 1024], link);
+        h.event(SendEvent::Cancel); // e.g. the peer refused it
+        tr.sending = Some((5, [7; 32], h));
+        wait_finished(&tr.sending.as_ref().unwrap().2);
+        tr.reap(&mut sync);
+        assert!(tr.sending.is_none());
+        assert!(sync.outgoing_image([7; 32]), "the image was not delivered, so it must be sent again");
+        drop(rx);
+    }
+
+    #[test]
+    fn a_completed_send_is_not_repeated() {
+        let (link, rx) = mpsc::channel();
+        let mut sync = SyncState::default();
+        assert!(sync.outgoing_image([7; 32]));
+        let mut tr = transfers();
+        tr.sending = Some((5, [7; 32], spawn_send(5, BlobKind::ClipboardImage, vec![1, 2, 3], link)));
+        wait_finished(&tr.sending.as_ref().unwrap().2);
+        tr.reap(&mut sync);
+        assert!(!sync.outgoing_image([7; 32]));
+        assert!(matches!(rx.try_recv(), Ok(Msg::BlobStart { .. })));
+    }
+
+    #[test]
+    fn peer_cancel_forgets_the_image_even_if_all_chunks_were_already_sent() {
+        let (link, _rx) = mpsc::channel();
+        let mut sync = SyncState::default();
+        assert!(sync.outgoing_image([7; 32]));
+        let mut tr = transfers();
+        tr.sending = Some((5, [7; 32], spawn_send(5, BlobKind::ClipboardImage, vec![1, 2, 3], link))); // fits in the window
+        wait_finished(&tr.sending.as_ref().unwrap().2);
+        tr.peer_cancelled(6, &mut sync); // another transfer: no effect
+        assert!(!sync.outgoing_image([7; 32]));
+        tr.peer_cancelled(5, &mut sync);
+        assert!(sync.outgoing_image([7; 32]), "the peer refused it after we had sent everything");
+    }
+
+    #[test]
+    fn abort_cancels_both_directions() {
+        let (link, rx) = mpsc::channel();
+        let mut tr = transfers();
+        tr.receiver.on_start(1, BlobKind::ClipboardImage, 10, Instant::now());
+        tr.sending = Some((5, [7; 32], spawn_send(5, BlobKind::ClipboardImage, vec![0; 10 * 32 * 1024], link)));
+        tr.abort();
+        assert_eq!(tr.receiver.active_id(), None);
+        assert!(tr.sending.is_none());
+        // the sender thread tells the peer it gave up
+        let mut cancelled = false;
+        while let Ok(m) = rx.recv_timeout(Duration::from_secs(2)) {
+            if matches!(m, Msg::BlobCancel { id: 5 }) {
+                cancelled = true;
+                break;
+            }
+        }
+        assert!(cancelled);
     }
 
     #[test]

@@ -347,6 +347,8 @@ impl Peer {
         if on {
             return;
         }
+        // Paused: no image may keep moving in either direction.
+        self.clip.abort_transfers();
         let h = self.hook.lock().unwrap();
         match self.mode.load(Ordering::SeqCst) {
             FORWARDING => self.force_local(&h),
