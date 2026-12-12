@@ -1,0 +1,266 @@
+//! Listing what to send: the files the user picked, or everything inside a picked folder.
+//!
+//! Symbolic links are not followed (they are counted), junk files such as `.DS_Store` are
+//! left out of folders, and the limits of a batch (`protocol::MAX_BATCH_*`) are checked here,
+//! before anything is offered to the other machine.
+
+use crate::protocol::{MAX_BATCH_BYTES, MAX_BATCH_DIRS, MAX_BATCH_FILES, MAX_FILE, MAX_PATH_DEPTH};
+use crate::xfile::is_junk;
+use std::path::{Path, PathBuf};
+
+/// One file to send.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub path: PathBuf,
+    /// Its path inside the batch, `/` separated.
+    pub rel: String,
+    pub len: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Scan {
+    /// The folder's name, when a folder is sent.
+    pub root: Option<String>,
+    /// Sorted by `rel`.
+    pub items: Vec<Item>,
+    /// Empty folders (paths inside the root).
+    pub empty_dirs: Vec<String>,
+    pub total: u64,
+    pub skipped_links: u32,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ScanError {
+    Unreadable,
+    TooMany,
+    /// A file over `MAX_FILE` (its name), or the whole over `MAX_BATCH_BYTES` (empty).
+    TooLarge(String),
+}
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub files: usize,
+    pub dirs: usize,
+    pub bytes: u64,
+    pub file: u64,
+    pub depth: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { files: MAX_BATCH_FILES, dirs: MAX_BATCH_DIRS, bytes: MAX_BATCH_BYTES, file: MAX_FILE, depth: MAX_PATH_DEPTH }
+    }
+}
+
+/// Lists `paths`: with `folder` the first one is a folder to send whole, else each is a file.
+pub fn scan(paths: &[PathBuf], folder: bool) -> Result<Scan, ScanError> {
+    scan_with(paths, folder, Limits::default())
+}
+
+pub fn scan_with(paths: &[PathBuf], folder: bool, lim: Limits) -> Result<Scan, ScanError> {
+    let mut out = Scan { root: None, items: Vec::new(), empty_dirs: Vec::new(), total: 0, skipped_links: 0 };
+    if folder {
+        let dir = paths.first().ok_or(ScanError::Unreadable)?;
+        if !std::fs::metadata(dir).map_err(|_| ScanError::Unreadable)?.is_dir() {
+            return Err(ScanError::Unreadable);
+        }
+        out.root = Some(dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        walk(dir, "", 0, &mut out, &lim)?;
+    } else {
+        if paths.is_empty() {
+            return Err(ScanError::Unreadable);
+        }
+        for p in paths {
+            let meta = std::fs::metadata(p).map_err(|_| ScanError::Unreadable)?;
+            if !meta.is_file() {
+                return Err(ScanError::Unreadable);
+            }
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(ScanError::Unreadable)?;
+            add(&mut out, p.clone(), name, meta.len(), &lim)?;
+        }
+    }
+    out.items.sort_by(|a, b| a.rel.cmp(&b.rel));
+    out.empty_dirs.sort();
+    Ok(out)
+}
+
+fn add(out: &mut Scan, path: PathBuf, rel: String, len: u64, lim: &Limits) -> Result<(), ScanError> {
+    if len > lim.file {
+        return Err(ScanError::TooLarge(rel.rsplit('/').next().unwrap_or("").to_string()));
+    }
+    out.total += len;
+    if out.total > lim.bytes {
+        return Err(ScanError::TooLarge(String::new()));
+    }
+    if out.items.len() + 1 > lim.files {
+        return Err(ScanError::TooMany);
+    }
+    out.items.push(Item { path, rel, len });
+    Ok(())
+}
+
+/// Lists `dir` (`rel` is its path inside the root, `depth` its number of components).
+/// A sub-folder that cannot be read is left out.
+fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Scan, lim: &Limits) -> Result<(), ScanError> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
+    let mut any = false;
+    for e in entries.flatten() {
+        any = true;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
+        let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        if meta.file_type().is_symlink() {
+            out.skipped_links += 1;
+        } else if meta.is_dir() {
+            if depth + 1 > lim.depth {
+                return Err(ScanError::TooMany);
+            }
+            walk(&e.path(), &child, depth + 1, out, lim)?;
+        } else if meta.is_file() && !is_junk(&name) {
+            if depth + 1 > lim.depth {
+                return Err(ScanError::TooMany);
+            }
+            add(out, e.path(), child, meta.len(), lim)?;
+        }
+    }
+    if !any && !rel.is_empty() {
+        if out.empty_dirs.len() + 1 > lim.dirs {
+            return Err(ScanError::TooMany);
+        }
+        out.empty_dirs.push(rel.to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xfile::test_dir;
+    use std::fs;
+
+    fn put(dir: &Path, rel: &str, len: usize) -> PathBuf {
+        let p = dir.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, vec![7u8; len]).unwrap();
+        p
+    }
+
+    #[test]
+    fn scan_files_without_root() {
+        let d = test_dir("scan-files");
+        let (a, b) = (put(&d, "b.txt", 3), put(&d, "a.txt", 5));
+        let s = scan(&[a.clone(), b.clone()], false).unwrap();
+        assert_eq!(s.root, None);
+        assert_eq!(s.total, 8);
+        let expected = [
+            Item { path: b, rel: "a.txt".into(), len: 5 },
+            Item { path: a, rel: "b.txt".into(), len: 3 },
+        ];
+        assert_eq!(s.items, expected);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_folder_keeps_relative_paths_sorted() {
+        let d = test_dir("scan-folder");
+        put(&d, "사진/b.jpg", 2);
+        put(&d, "사진/sub/a.jpg", 1);
+        put(&d, "사진/a.jpg", 4);
+        let s = scan(&[d.join("사진")], true).unwrap();
+        assert_eq!(s.root.as_deref(), Some("사진"));
+        let rels: Vec<_> = s.items.iter().map(|i| i.rel.as_str()).collect();
+        assert_eq!(rels, ["a.jpg", "b.jpg", "sub/a.jpg"]);
+        assert_eq!(s.total, 7);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_skips_symlinks_and_counts_them() {
+        let d = test_dir("scan-links");
+        put(&d, "f/real.txt", 1);
+        std::os::unix::fs::symlink(d.join("f/real.txt"), d.join("f/link.txt")).unwrap();
+        std::os::unix::fs::symlink(&d, d.join("f/loop")).unwrap();
+        let s = scan(&[d.join("f")], true).unwrap();
+        assert_eq!(s.items.len(), 1);
+        assert_eq!(s.skipped_links, 2);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_leaves_out_junk_files_in_folders_only() {
+        let d = test_dir("scan-junk");
+        put(&d, "f/.DS_Store", 1);
+        put(&d, "f/Thumbs.db", 1);
+        put(&d, "f/a.txt", 1);
+        let s = scan(&[d.join("f")], true).unwrap();
+        assert_eq!(s.items.len(), 1);
+        let picked = scan(&[d.join("f/.DS_Store")], false).unwrap();
+        assert_eq!(picked.items.len(), 1, "a file the user picked is sent whatever its name");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_reports_empty_folders() {
+        let d = test_dir("scan-empty");
+        put(&d, "f/a.txt", 1);
+        fs::create_dir_all(d.join("f/empty/deeper")).unwrap();
+        fs::create_dir_all(d.join("f/also")).unwrap();
+        let s = scan(&[d.join("f")], true).unwrap();
+        assert_eq!(s.empty_dirs, ["also", "empty/deeper"]);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_folder_that_is_a_file_is_unreadable_and_so_is_a_missing_path() {
+        let d = test_dir("scan-bad");
+        let f = put(&d, "a.txt", 1);
+        assert_eq!(scan(&[f.clone()], true), Err(ScanError::Unreadable));
+        assert_eq!(scan(&[d.clone()], false), Err(ScanError::Unreadable), "a folder where files are expected");
+        assert_eq!(scan(&[d.join("nope")], false), Err(ScanError::Unreadable));
+        assert_eq!(scan(&[], false), Err(ScanError::Unreadable));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_too_many_files_or_folders() {
+        let d = test_dir("scan-many");
+        for i in 0..4 {
+            put(&d, &format!("f/{i}.txt"), 1);
+        }
+        let lim = Limits { files: 3, ..Limits::default() };
+        assert_eq!(scan_with(&[d.join("f")], true, lim), Err(ScanError::TooMany));
+        let d2 = test_dir("scan-many-dirs");
+        for i in 0..3 {
+            fs::create_dir_all(d2.join(format!("f/e{i}"))).unwrap();
+        }
+        let lim = Limits { dirs: 2, ..Limits::default() };
+        assert_eq!(scan_with(&[d2.join("f")], true, lim), Err(ScanError::TooMany));
+        let _ = fs::remove_dir_all(d);
+        let _ = fs::remove_dir_all(d2);
+    }
+
+    #[test]
+    fn scan_file_or_total_over_the_limit_is_too_large() {
+        let d = test_dir("scan-large");
+        let big = d.join("big.bin");
+        fs::File::create(&big).unwrap().set_len(MAX_FILE + 1).unwrap(); // sparse
+        assert_eq!(scan(&[big], false), Err(ScanError::TooLarge("big.bin".into())));
+        put(&d, "f/a", 6);
+        put(&d, "f/b", 6);
+        let lim = Limits { bytes: 10, ..Limits::default() };
+        assert_eq!(scan_with(&[d.join("f")], true, lim), Err(ScanError::TooLarge(String::new())));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_too_deep() {
+        let d = test_dir("scan-deep");
+        put(&d, "f/a/b/c.txt", 1);
+        let lim = Limits { depth: 2, ..Limits::default() };
+        assert_eq!(scan_with(&[d.join("f")], true, lim), Err(ScanError::TooMany), "a/b/c.txt is 3 deep");
+        let lim = Limits { depth: 3, ..Limits::default() };
+        assert!(scan_with(&[d.join("f")], true, lim).is_ok());
+        let _ = fs::remove_dir_all(d);
+    }
+}
