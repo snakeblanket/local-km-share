@@ -1,0 +1,4 @@
+# Link the Visual C++ runtime into the Windows exe, so it runs on a PC without the
+# "Microsoft Visual C++ Redistributable" (otherwise: "vcruntime140.dll was not found").
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -15,6 +15,13 @@ if (-not $version) { throw 'cannot read version from Cargo.toml' }
 $exe = 'target\release\local-kvm.exe'
 if (-not (Test-Path $exe)) { throw "$exe not found: run cargo build --release first" }
 
+# The exe must not depend on the Visual C++ runtime DLLs (see .cargo/config.toml): a PC without
+# the redistributable could not start it.
+$text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+foreach ($dll in 'VCRUNTIME140', 'MSVCP140') {
+    if ($text -match $dll) { throw "$exe imports $dll.dll: the C runtime is not linked statically" }
+}
+
 New-Item -ItemType Directory -Force dist\windows | Out-Null
 Copy-Item $exe dist\windows\local-kvm.exe -Force
 
