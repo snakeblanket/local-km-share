@@ -310,6 +310,20 @@ impl Peer {
             Msg::Key { vk, down } => self.inject_key(vk, down),
             Msg::MouseButton { button, down } => self.inject_button(button, down),
             Msg::Clipboard { text } => self.clip.apply(text),
+            Msg::BlobStart { id, .. } if !self.sharing.load(Ordering::SeqCst) => {
+                // Paused: refuse, so the other side does not wait for an answer.
+                send_tcp(&self.hook.lock().unwrap(), Msg::BlobCancel { id });
+            }
+            Msg::BlobStart { .. }
+            | Msg::BlobChunk { .. }
+            | Msg::BlobAck { .. }
+            | Msg::BlobEnd { .. }
+            | Msg::BlobCancel { .. } => {
+                let link = self.hook.lock().unwrap().link.as_ref().map(|l| l.tcp.clone());
+                if let Some(link) = link {
+                    self.clip.blob_msg(m, link);
+                }
+            }
             Msg::Motion { dx, dy, scroll_x, scroll_y } => {
                 if self.controlled() {
                     self.apply_motion(dx, dy, scroll_x, scroll_y);
@@ -333,6 +347,8 @@ impl Peer {
         if on {
             return;
         }
+        // Paused: no image may keep moving in either direction.
+        self.clip.abort_transfers();
         let h = self.hook.lock().unwrap();
         match self.mode.load(Ordering::SeqCst) {
             FORWARDING => self.force_local(&h),
@@ -401,6 +417,7 @@ impl Peer {
     /// Connection gone: back to local control so neither cursor can stay trapped.
     pub fn disconnect(&self) {
         *self.udp_rx.lock().unwrap() = None;
+        self.clip.abort_transfers();
         let prev = {
             let mut h = self.hook.lock().unwrap();
             h.link = None;

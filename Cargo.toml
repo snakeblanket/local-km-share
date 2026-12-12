@@ -8,7 +8,8 @@ repository = "https://github.com/snakeblanket/local-km-share"
 
 [dependencies]
 anyhow = "1"
-arboard = { version = "3.7.0", default-features = false }
+arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
+png = "0.18"
 chacha20poly1305 = "0.11"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3.5.4", features = ["termination"] }

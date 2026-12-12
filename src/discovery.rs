@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
 pub const SERVICE_TYPE: &str = "_lkvm._tcp.local.";
-const TXT_VERSION: &str = "6";
+const TXT_VERSION: &str = "7";
 const MAX_NAME_CHARS: usize = 64;
 const MAX_TRACKED: usize = 64;
 const CHANNEL_CAPACITY: usize = 64;
@@ -315,33 +315,33 @@ mod tests {
 
     #[test]
     fn txt_parse() {
-        let ok = parse(&[("v", "6"), ("id", ID), ("name", "Desk"), ("os", "MacOS")]);
+        let ok = parse(&[("v", "7"), ("id", ID), ("name", "Desk"), ("os", "MacOS")]);
         assert_eq!(
             ok,
             Some(Seen::Found { id: ID.into(), name: "Desk".into(), os: Os::MacOS, addr: SocketAddr::new(IP, 24800) })
         );
-        assert!(parse(&[("v", "6"), ("name", "x"), ("os", "MacOS")]).is_none(), "missing id");
+        assert!(parse(&[("v", "7"), ("name", "x"), ("os", "MacOS")]).is_none(), "missing id");
         assert!(parse(&[("v", "5"), ("id", ID), ("os", "MacOS")]).is_none(), "wrong version");
         assert!(parse(&[("id", ID), ("os", "MacOS")]).is_none(), "missing version");
-        assert!(parse(&[("v", "6"), ("id", ID), ("os", "Linux")]).is_none(), "unknown os");
-        assert!(parse(&[("v", "6"), ("id", "../etc"), ("os", "Windows")]).is_none(), "bad id");
+        assert!(parse(&[("v", "7"), ("id", ID), ("os", "Linux")]).is_none(), "unknown os");
+        assert!(parse(&[("v", "7"), ("id", "../etc"), ("os", "Windows")]).is_none(), "bad id");
     }
 
     #[test]
     fn txt_name_is_clamped_on_char_boundary() {
         let long = "é".repeat(200);
-        match parse(&[("v", "6"), ("id", ID), ("name", &long), ("os", "Windows")]) {
+        match parse(&[("v", "7"), ("id", ID), ("name", &long), ("os", "Windows")]) {
             Some(Seen::Found { name, .. }) => assert_eq!(name.chars().count(), 64),
             other => panic!("unexpected {other:?}"),
         }
-        match parse(&[("v", "6"), ("id", ID), ("os", "Windows")]) {
+        match parse(&[("v", "7"), ("id", ID), ("os", "Windows")]) {
             Some(Seen::Found { name, .. }) => assert_eq!(name, ""),
             other => panic!("unexpected {other:?}"),
         }
     }
 
     fn txt(id: &str, name: &str, os: &str) -> impl Fn(&str) -> Option<String> {
-        let m: HashMap<String, String> = [("v", "6"), ("id", id), ("name", name), ("os", os)]
+        let m: HashMap<String, String> = [("v", "7"), ("id", id), ("name", name), ("os", os)]
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();

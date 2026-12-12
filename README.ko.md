@@ -56,6 +56,7 @@ macOS는 메뉴 막대, Windows는 트레이의 아이콘으로 열고, 창을 �
 - **배치 동기화:** 연결이 끊긴 동안 바꾼 배치는 다음에 연결될 때 상대에 전해집니다. 양쪽이 모두 바꿨다면 기기 ID가 작은 쪽의 배치를 따릅니다. 다시 연결하면 요청한 쪽의 배치를 기준으로 맞춥니다.
 - **코드 추측 방지:** 실패한 시도마다 1초씩 기다리고, **새 기기 연결**을 연 동안 실패한 시도가 모두 10번이면 연결 요청 받기를 스스로 닫습니다. 요청은 **새 기기 연결**이 열려 있는 컴퓨터만 받고, 그렇지 않은 컴퓨터는 아무것도 띄우지 않고 거절합니다.
 - GUI는 같은 실행 파일을 엔진 프로세스(`local-kvm --supervised --config <경로>`)로 띄웁니다. 엔진은 이 형태로만 실행되며 CLI 모드는 없습니다.
+- **v7은 v6 이하와 통신하지 않습니다.** 양쪽 모두 같은 버전으로 업데이트하세요. 한쪽이 옛 버전이면 연결되지 않고 로그에 "peer runs an older version"이 남습니다.
 - **v6는 v5와 통신하지 않습니다.** 양쪽 모두 같은 버전으로 업데이트하세요. 한쪽이 옛 버전이면 연결되지 않고 로그에 "peer runs an older version"이 남습니다. v5의 `role`/`peer` 설정은 무시되므로 업데이트 후 한 번 연결해야 합니다.
 
 ### 문제 해결
@@ -80,7 +81,7 @@ macOS는 메뉴 막대, Windows는 트레이의 아이콘으로 열고, 창을 �
 - **Controlled 상태에서 그 컴퓨터의 마우스/키보드를 직접 쓰면** 즉시 제어권을 되찾습니다(마우스 3px 이상 이동, 클릭, 키 누름, 스크롤). 상대는 Local로 돌아갑니다.
 - 직접 주입한 입력은 로컬 입력으로 오인하지 않습니다. Windows는 OS의 injected 플래그로, macOS는 주입 이벤트에 붙인 표식(`kCGEventSourceUserData`)으로 구분합니다. 그래서 Windows의 커서 주입도 `SetCursorPos` 대신 `SendInput`(절대 좌표)을 씁니다.
 - 전환 전에 로컬에서 눌린 키나 버튼의 UP은 막지 않고 통과시킵니다(키가 눌린 채로 남는 것을 방지).
-- 클립보드: 커서가 다른 컴퓨터로 넘어갈 때 떠나는 쪽의 클립보드 텍스트를 상대 클립보드에 넣습니다. 텍스트만(최대 1 MiB) 공유하고, 줄바꿈은 OS에 맞게(CRLF/LF) 바꿉니다. 끄려면 `clipboard = false` 또는 메뉴의 **클립보드 공유**를 끕니다. 클립보드도 암호화된 채널로만 전송됩니다.
+- 클립보드: 커서가 다른 컴퓨터로 넘어갈 때 떠나는 쪽의 클립보드 텍스트를 상대 클립보드에 넣습니다. 텍스트(최대 1 MiB, 줄바꿈은 OS에 맞게 CRLF/LF로 변환)와, 클립보드에 복사한 스크린샷 같은 이미지(PNG, 최대 16 MiB·6400만 픽셀)를 공유합니다. 이미지는 클립보드에 텍스트가 없을 때만 보냅니다. 이미지를 보내는 동안에도 입력은 밀리지 않습니다. 끄려면 `clipboard = false` 또는 메뉴의 **클립보드 공유**를 끕니다. 클립보드도 암호화된 채널로만 전송됩니다.
 - 긴급 탈출은 Forwarding 중인 컴퓨터의 키보드에서 `Ctrl+Alt+Shift+Q`(Mac은 Control+Option+Shift+Q)입니다. 제어권이 즉시 돌아오고 상대는 눌린 키/버튼을 모두 해제합니다.
 - 5초 동안 TCP로 아무것도 오지 않거나 연결이 끊기면 양쪽 모두 Local로 돌아가고 주입한 키/버튼을 해제합니다. 페어링된 두 컴퓨터 중 `device_id`가 작은 쪽이 2초마다 재접속합니다.
 
@@ -102,14 +103,16 @@ src/
   input.rs           Edge, RawEvent, HookHandler, 긴급 탈출 단축키 판정
   keymap.rs          Windows VK <-> macOS keycode 표, 수식키 리맵, 한/영·한자 키
   net.rs             암호화 TCP writer(하트비트 포함)
-  clipboard.rs       클립보드(텍스트) 공유 워커
+  clipboard.rs       클립보드(텍스트·이미지) 공유 워커
+  blob.rs            조각 전송: 창을 두는 송신기, 수신 상태 머신
+  clipimg.rs         클립보드 이미지의 PNG 인코드/디코드와 크기 제한
   gui/               안내 창·설정 창(egui) + 트레이/메뉴 막대, 엔진을 자식 프로세스로 실행
   status.rs          종료 시 정리
   platform/windows.rs  SetWindowsHookExW(WH_MOUSE_LL/WH_KEYBOARD_LL), SendInput
   platform/macos.rs    CGEventTapCreate, CGEventCreate*Event + CGEventPost, Accessibility 확인
 ```
 
-### 프로토콜 (v6)
+### 프로토콜 (v7)
 
 양쪽 모두 TCP와 UDP 24800에서 기다립니다. 연결은 평문 `Hello` 교환으로 시작하고, 그 뒤의 모든 메시지는 암호화됩니다.
 
@@ -122,6 +125,7 @@ src/
 | 암호화 TCP | `Heartbeat`, `EnterScreen`, `LeaveScreen`, `MouseButton`, `Key`, `ReleaseAll`, `Clipboard`, `UdpStatus`, `Motion` | v5와 같은 의미. 64 KiB 단위 레코드로 나눠 보냄(최대 4 MiB) |
 | 암호화 TCP | `SetLayout{edge}` | 보낸 쪽 기준 상대 위치. 받는 쪽은 반대쪽을 저장 |
 | 암호화 TCP | `Unpair` | 보낸 쪽이 이 기기를 잊음. 받는 쪽도 잊음 |
+| 암호화 TCP | `BlobStart{id, kind, len}`, `BlobChunk{id, data}`, `BlobAck{id, received}`, `BlobEnd{id}`, `BlobCancel{id}` | 조각 전송(클립보드 이미지를 PNG로). 조각은 32 KiB이고 확인 응답 없는 조각은 최대 4개라서, 뒤에 줄 선 키 입력과 하트비트가 밀리지 않음. 방향당 한 건이며, 클립보드 공유가 꺼져 있거나 일시 중지이면 받는 쪽이 거절. `kind = File`은 예약만 되어 있고 지금은 거절 |
 | UDP | `session | seq | ChaCha20-Poly1305` | 마우스 이동/스크롤. 키는 핸드셰이크에서 유도, 세션마다 새 키 |
 | UDP | 이동량 0인 암호화 패킷 | 1초마다 보내는 keepalive (방화벽 상태 유지와 UDP 수신 확인용). 인증된 패킷만 UDP 수신으로 인정 |
 
