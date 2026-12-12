@@ -1,7 +1,7 @@
 //! Windows backend: low-level hooks (WH_MOUSE_LL / WH_KEYBOARD_LL) and SendInput.
 
 use crate::input::{Button, HookHandler, RawEvent, Rect};
-use crate::keymap::is_extended_vk;
+use crate::keymap::{hook_vk, win_key};
 use anyhow::Result;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -216,7 +216,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     _ => None,
                 };
                 if let Some(down) = down {
-                    if h.on_event(&RawEvent::Key { vk: ks.vkCode as u16, down }) {
+                    if h.on_event(&RawEvent::Key { vk: hook_vk(ks.vkCode, ks.flags.0), down }) {
                         return LRESULT(1);
                     }
                 }
@@ -305,8 +305,10 @@ impl Injector {
     }
 
     pub fn key(&self, vk: u16, down: bool) {
+        // The keypad Enter key arrives as VK_RETURN | 0x100 (see `keymap::VK_NUMPAD_ENTER`).
+        let (vk, extended) = win_key(vk);
         let mut flags = KEYBD_EVENT_FLAGS(0);
-        if is_extended_vk(vk) {
+        if extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
         if !down {

@@ -294,6 +294,7 @@ const PAIRS: &[(u16, u16)] = &[
     (0x6E, 0x41),
     (0x6F, 0x4B),
     (0x90, 0x47),
+    (VK_NUMPAD_ENTER, 0x4C),
     // media
     (0xAD, 0x4A),
     (0xAE, 0x49),
@@ -310,6 +311,31 @@ const PAIRS: &[(u16, u16)] = &[
     (0x5B, 0x37),
     (0x5C, 0x36),
 ];
+
+/// The keypad Enter key on the wire. Windows has no VK of its own for it: it reports
+/// `VK_RETURN` with the extended-key flag, so the wire carries that as `VK_RETURN | 0x100`
+/// (0x100 is the extended-key bit of the usual E0-prefixed key codes). A receiver that does
+/// not know the code ignores the key.
+pub const VK_NUMPAD_ENTER: u16 = 0x10D;
+
+/// The wire code of a key a Windows keyboard hook reported: `vk_code` and the hook's `flags`
+/// (`LLKHF_EXTENDED` is bit 0). Only the keypad Enter key is told apart from its main twin;
+/// every other key keeps its VK.
+pub fn hook_vk(vk_code: u32, flags: u32) -> u16 {
+    const LLKHF_EXTENDED: u32 = 0x01;
+    if vk_code == 0x0D && flags & LLKHF_EXTENDED != 0 {
+        VK_NUMPAD_ENTER
+    } else {
+        vk_code as u16
+    }
+}
+
+/// Splits a wire code into the VK to inject on Windows and whether the key needs
+/// `KEYEVENTF_EXTENDEDKEY`.
+pub fn win_key(vk: u16) -> (u16, bool) {
+    let real = vk & 0xFF;
+    (real, vk & 0x100 != 0 || is_extended_vk(real))
+}
 
 /// Converts a (positional) VK into a macOS hardware keycode.
 pub fn vk_to_mac(vk: u16) -> Option<u16> {
@@ -396,5 +422,31 @@ mod tests {
                 assert_ne!(a.1, b.1, "duplicate mac code {:#x}", a.1);
             }
         }
+    }
+
+    #[test]
+    fn numpad_enter_has_its_own_code_both_ways() {
+        assert_eq!(vk_to_mac(VK_NUMPAD_ENTER), Some(0x4C));
+        assert_eq!(mac_to_vk(0x4C), Some(VK_NUMPAD_ENTER));
+        // The main Return key is untouched.
+        assert_eq!(vk_to_mac(0x0D), Some(0x24));
+        assert_eq!(mac_to_vk(0x24), Some(0x0D));
+    }
+
+    #[test]
+    fn windows_numpad_enter_is_return_with_the_extended_flag() {
+        const EXTENDED: u32 = 0x01;
+        assert_eq!(hook_vk(0x0D, EXTENDED), VK_NUMPAD_ENTER);
+        assert_eq!(hook_vk(0x0D, 0), 0x0D, "the main Enter key");
+        assert_eq!(hook_vk(0x25, EXTENDED), 0x25, "other extended keys keep their code");
+        assert_eq!(hook_vk(0x41, 0), 0x41);
+    }
+
+    #[test]
+    fn injected_keys_split_into_vk_and_extended_flag() {
+        assert_eq!(win_key(VK_NUMPAD_ENTER), (0x0D, true));
+        assert_eq!(win_key(0x0D), (0x0D, false));
+        assert_eq!(win_key(0x25), (0x25, true), "arrows are extended by their own table");
+        assert_eq!(win_key(0x41), (0x41, false));
     }
 }
