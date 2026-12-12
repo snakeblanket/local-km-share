@@ -38,7 +38,7 @@ Open it from the menu bar icon (macOS) or the tray icon (Windows). Closing the w
 - **Switch at the screen edge:** when off, pushing the cursor to the edge does nothing and only the switch hotkey moves control.
 - **Switch hotkey:** `Ctrl+Alt+K` (Control+Option+K on a Mac). While you use this computer it hands control to the other one; while you control the other one it brings control back; while the other one controls this one it takes control. It works whether or not edge switching is on, and the key is not sent to the other computer. To change it, click **Switch hotkey** in Settings > General and press the new combination (one or more of Ctrl, Alt, Shift plus a letter, a digit or F1 to F12; Esc cancels). The same place turns it off or restores the default, and takes effect at once. `switch_hotkey` in `config.toml` (for example `"alt+shift+f9"`, or `"off"`) also works.
 - **Share clipboard**
-- **Send file…:** pick a file (up to 256 MiB) and it is sent to the other computer, which saves it in its Downloads folder without asking (a name already taken gets a number, like `report (1).pdf`). One file at a time; the progress shows under the status line in the menu, and **Show received file** opens where the last one went. It is off while the other computer is not connected or sharing is paused. A notification tells you when a file arrived or a transfer failed, so you notice even with the menu icon hidden.
+- **Send files… / Send folder…:** pick several files (each up to 256 MiB) or one folder, and they are sent to the other computer, which saves them in its Downloads folder without asking. A folder arrives as a folder with its structure and empty sub-folders; a name already taken gets a number, like `report (1).pdf` or `Photos (1)`. At most 5,000 files and 2 GiB in one go; symbolic links are not followed, `.DS_Store`, `Thumbs.db` and `desktop.ini` are left out, and permissions, owners and modification times are not kept (a macOS `.app` bundle will not survive a transfer; zip it first). One batch at a time in each direction; the progress ("Receiving 3/12: a.jpg · 45%") shows under the status line in the menu, **Cancel transfer** stops it from either computer, and **Show received file** opens where the last batch went. It is off while the other computer is not connected or sharing is paused. One notification tells you when a batch arrived or failed, so you notice even with the menu icon hidden. A file that cannot be read or saved is skipped and counted; the rest go on.
 - **Settings…**
 - **Quit:** the engine releases any pressed keys and buttons, unlocks the cursor and exits.
 - **Reconnect…:** appears only when the other computer no longer trusts this one, or when a computer with the same name answers with a new device key (for example after a reinstall). It opens the steps to enter a connection code again.
@@ -58,6 +58,7 @@ Settings are saved automatically: `config.toml` and the device key `identity.key
 - **Layout sync:** a layout changed while disconnected is sent to the other computer at the next connection. If both sides changed it, the layout of the computer with the smaller device ID wins. Reconnecting aligns both to the layout of the computer that asked to reconnect.
 - **Code guessing protection:** every failed attempt waits one second, and after 10 failed attempts in total while **Connect a new device** is open, the computer stops accepting requests on its own. Only a computer with **Connect a new device** open accepts requests; any other computer silently refuses them.
 - The GUI starts the same executable as its engine process (`local-kvm --supervised --config <path>`). The engine runs only in this form; there is no CLI mode.
+- **v9 does not talk to v8 or older.** Update both computers to the same version. If one side is older, they don't connect and the log says "peer runs an older version".
 - **v8 does not talk to v7 or older.** Update both computers to the same version. If one side is older, they don't connect and the log says "peer runs an older version".
 - **v7 does not talk to v6 or older.** Update both computers to the same version. If one side is older, they don't connect and the log says "peer runs an older version".
 - **v6 does not talk to v5.** Update both computers to the same version. If one side is older, they don't connect and the log says "peer runs an older version". The v5 `role`/`peer` settings are ignored, so pair once after updating.
@@ -110,8 +111,9 @@ src/
   clipbundle.rs      a clipboard item as it travels: text + HTML + RTF, limits, wire items
   cliprtf.rs         RTF on the system clipboard (Windows, macOS)
   blob.rs            chunked transfers: windowed sender, receiver state machine
-  filexfer.rs        file sending and receiving worker (own thread, ids with the top bit set)
-  xfile.rs           where received files go: safe names, free names, Downloads folder
+  filexfer.rs        file batch sending and receiving worker (own thread, ids with the top bit set)
+  xfile.rs           where received files go: safe names and paths, free names, Downloads folder
+  xscan.rs           what to send: the picked files or a folder walked, with the batch limits
   clipimg.rs         PNG encode/decode of clipboard images, with size limits
   gui/               setup and settings windows (egui) + tray/menu bar, runs the engine as a child process
   status.rs          cleanup on exit
@@ -119,7 +121,7 @@ src/
   platform/macos.rs    CGEventTapCreate, CGEventCreate*Event + CGEventPost, Accessibility check
 ```
 
-### Protocol (v8)
+### Protocol (v9)
 
 Both sides listen on TCP and UDP 24800. A connection starts with a plaintext `Hello` exchange; every message after that is encrypted.
 
@@ -132,7 +134,8 @@ Both sides listen on TCP and UDP 24800. A connection starts with a plaintext `He
 | Encrypted TCP | `Heartbeat`, `EnterScreen`, `LeaveScreen`, `MouseButton`, `Key`, `ReleaseAll`, `Clipboard`, `ClipboardRich{items}`, `UdpStatus`, `Motion` | Same meaning as in v5. Split into 64 KiB records (at most 4 MiB) |
 | Encrypted TCP | `SetLayout{edge}` | Where the other computer is, from the sender's view. The receiver stores the opposite side |
 | Encrypted TCP | `Unpair` | The sender forgets this device; the receiver forgets the sender too |
-| Encrypted TCP | `BlobStart{id, kind, len}`, `BlobChunk{id, data}`, `BlobAck{id, received}`, `BlobEnd{id}`, `BlobCancel{id}` | A chunked transfer (a clipboard image as PNG). Chunks are 32 KiB and at most 4 are unacknowledged, so keys and heartbeats queued behind them are not held up. One transfer per direction; a receiver refuses it while clipboard sharing is off or paused. `kind = File { name }` is a file (up to 256 MiB); its id has the top bit set, which tells it apart from the `Blob*` messages of an image |
+| Encrypted TCP | `BlobStart{id, kind, len}`, `BlobChunk{id, data}`, `BlobAck{id, received}`, `BlobEnd{id}`, `BlobCancel{id}` | A chunked transfer (a clipboard image as PNG). Chunks are 32 KiB and at most 4 are unacknowledged, so keys and heartbeats queued behind them are not held up. One transfer per direction; a receiver refuses it while clipboard sharing is off or paused. `kind = File { batch, path }` is a file of a batch (up to 256 MiB; `path` is relative, `/` separated); its id has the top bit set, which tells it apart from the `Blob*` messages of an image |
+| Encrypted TCP | `FilesOffer{batch, root, count, total, empty_dirs}`, `FilesReply{batch, accept, reason}`, `FilesDone{batch, sent, failed}`, `FilesCancel{batch}` | A batch of files or a folder. The sender offers (at most 5,000 files, 5,000 empty folders, 2 GiB, 32 levels deep); the receiver accepts (making the root folder) or refuses with a reason (`busy`, `too_many`, `too_large`, `invalid`, `paused`, `disk`); the files follow one after another as `Blob*` transfers, and `FilesDone` ends the batch. A file that fails is skipped; `FilesCancel` from either side drops the whole batch. The receiver checks every path (no `..`, absolute or drive paths, nothing outside the root) and holds the sender to the offer |
 | UDP | `session \| seq \| ChaCha20-Poly1305` | Mouse movement/scroll. Keys derived from the handshake, new keys per session |
 | UDP | Encrypted packet with zero movement | Keepalive every second (keeps firewall state and confirms UDP arrives). Only authenticated packets count as UDP received |
 
