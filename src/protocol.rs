@@ -27,15 +27,12 @@ pub const MAX_IMAGE_PNG: usize = 16 * 1024 * 1024;
 /// Largest decoded clipboard image (width x height).
 pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 /// Largest file that is sent (bytes).
-#[allow(dead_code)] // TEMP: used from the file worker task on
 pub const MAX_FILE: u64 = 256 * 1024 * 1024;
 /// Transfer ids of files have this bit set, those of clipboard images do not. `Blob*`
 /// messages after the first one carry only an id, and this tells the two workers apart.
-#[allow(dead_code)] // TEMP
 pub const FILE_ID_BIT: u32 = 0x8000_0000;
 
 /// Whether transfer `id` belongs to a file (see `FILE_ID_BIT`).
-#[allow(dead_code)] // TEMP
 pub fn is_file_id(id: u32) -> bool {
     id & FILE_ID_BIT != 0
 }

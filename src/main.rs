@@ -6,6 +6,7 @@ mod clipimg;
 mod config;
 mod conn;
 mod discovery;
+mod filexfer;
 mod gui;
 mod identity;
 mod input;
@@ -20,7 +21,6 @@ mod secure;
 mod status;
 mod udpcrypt;
 mod update_sig;
-#[allow(dead_code)] // TEMP: used by the receiver and the file worker in the next tasks
 mod xfile;
 
 use anyhow::{Context, Result};

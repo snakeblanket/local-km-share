@@ -85,7 +85,6 @@ impl BlobReceiver {
     }
 
     /// A receiver that also takes files, saved in `dir`.
-    #[allow(dead_code)] // TEMP: used by the file worker
     pub fn with_files(max_len: u64, dir: PathBuf) -> BlobReceiver {
         BlobReceiver { max_len, file_dir: Some(dir), cur: None }
     }
@@ -94,7 +93,6 @@ impl BlobReceiver {
         self.cur.as_ref().map(|c| c.id)
     }
 
-    #[allow(dead_code)] // TEMP: used by the file worker
     /// The file being received: `(id, name, bytes received, total bytes)`.
     pub fn progress(&self) -> Option<(u32, String, u64, u64)> {
         let c = self.cur.as_ref()?;
@@ -245,7 +243,6 @@ impl SendHandle {
     }
 
     /// Bytes handed to the link so far.
-    #[allow(dead_code)] // TEMP: used by the file worker
     pub fn sent(&self) -> u64 {
         self.sent.load(Ordering::SeqCst)
     }
@@ -288,7 +285,6 @@ pub fn spawn_send(id: u32, kind: BlobKind, data: Vec<u8>, link: Sender<Msg>) -> 
 
 /// Like `spawn_send`, for the file `file` of `len` bytes called `name`; it is read chunk by
 /// chunk. If the file turns out shorter than `len` the transfer is cancelled.
-#[allow(dead_code)] // TEMP: used by the file worker
 pub fn spawn_send_file(id: u32, name: String, file: fs::File, len: u64, link: Sender<Msg>) -> SendHandle {
     spawn_send_with(id, BlobKind::File { name }, Source::File(file, len), link, BLOB_ACK_TIMEOUT)
 }

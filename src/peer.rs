@@ -31,6 +31,7 @@
 use crate::clipboard::ClipSync;
 use crate::config::Settings;
 use crate::conn::{Closer, EngineLink, SessionInfo};
+use crate::filexfer::FileSync;
 use crate::input::{is_failsafe, update_mods, Button, Desktop, Edge, HookHandler, RawEvent, Rect};
 use crate::ipc::{Event, State};
 use crate::keymap::{remap_mac_to_win, remap_win_to_mac, win_ime_key_to_mac};
@@ -157,6 +158,7 @@ pub struct Peer {
     /// The other machine cannot receive our UDP: send motion over TCP.
     motion_over_tcp: Arc<AtomicBool>,
     clip: ClipSync,
+    files: FileSync,
     jobs: Sender<Job>,
 }
 
@@ -174,6 +176,7 @@ impl Peer {
         let peer = Arc::new(Peer {
             inj: Injector::new(),
             clip: ClipSync::new(clipboard),
+            files: FileSync::new(events.clone()),
             settings,
             events,
             edge: AtomicU8::new(edge_code(edge)),
@@ -257,6 +260,10 @@ impl EngineLink for PeerLink {
         self.0.clip.set_enabled(on)
     }
 
+    fn send_file(&self, path: String) {
+        self.0.send_file(path)
+    }
+
     fn set_hotkey_recording(&self, on: bool) {
         let until = if on { self.0.epoch.elapsed().as_millis() as u64 + HOTKEY_RECORDING_SECS * 1000 } else { 0 };
         self.0.hotkey_paused_until.store(until, Ordering::SeqCst);
@@ -274,6 +281,7 @@ impl Peer {
         self.motion_over_tcp.store(false, Ordering::SeqCst);
         *self.udp_rx.lock().unwrap() = Some(UdpRx { ip: s.udp_dest.ip(), session: s.session, key: s.keys.recv });
         self.clip.reset();
+        self.files.abort("cancelled");
         // Displays may have been plugged in or rearranged since the last connection.
         self.refresh_displays();
         if let Ok(a) = s.udp.local_addr() {
@@ -310,20 +318,11 @@ impl Peer {
             Msg::Key { vk, down } => self.inject_key(vk, down),
             Msg::MouseButton { button, down } => self.inject_button(button, down),
             Msg::Clipboard { text } => self.clip.apply(text),
-            Msg::BlobStart { id, .. } if !self.sharing.load(Ordering::SeqCst) => {
-                // Paused: refuse, so the other side does not wait for an answer.
-                send_tcp(&self.hook.lock().unwrap(), Msg::BlobCancel { id });
-            }
             Msg::BlobStart { .. }
             | Msg::BlobChunk { .. }
             | Msg::BlobAck { .. }
             | Msg::BlobEnd { .. }
-            | Msg::BlobCancel { .. } => {
-                let link = self.hook.lock().unwrap().link.as_ref().map(|l| l.tcp.clone());
-                if let Some(link) = link {
-                    self.clip.blob_msg(m, link);
-                }
-            }
+            | Msg::BlobCancel { .. } => self.on_blob(m),
             Msg::Motion { dx, dy, scroll_x, scroll_y } => {
                 if self.controlled() {
                     self.apply_motion(dx, dy, scroll_x, scroll_y);
@@ -342,13 +341,36 @@ impl Peer {
         }
     }
 
+    /// A `Blob*` message: to the clipboard's image worker or to the file worker.
+    fn on_blob(&self, m: Msg) {
+        if let Msg::BlobStart { id, .. } = m {
+            if !self.sharing.load(Ordering::SeqCst) {
+                // Paused: refuse, so the other side does not wait for an answer.
+                send_tcp(&self.hook.lock().unwrap(), Msg::BlobCancel { id });
+                return;
+            }
+        }
+        let link = self.hook.lock().unwrap().link.as_ref().map(|l| l.tcp.clone());
+        let Some(link) = link else { return };
+        match route(&m) {
+            Route::File => self.files.blob_msg(m, link),
+            Route::Image => self.clip.blob_msg(m, link),
+        }
+    }
+
+    fn send_file(&self, path: String) {
+        let link = self.hook.lock().unwrap().link.as_ref().map(|l| l.tcp.clone());
+        self.files.send(path.into(), link, !self.sharing.load(Ordering::SeqCst));
+    }
+
     fn set_sharing(&self, on: bool) {
         self.sharing.store(on, Ordering::SeqCst);
         if on {
             return;
         }
-        // Paused: no image may keep moving in either direction.
+        // Paused: nothing may keep moving in either direction.
         self.clip.abort_transfers();
+        self.files.abort("paused");
         let h = self.hook.lock().unwrap();
         match self.mode.load(Ordering::SeqCst) {
             FORWARDING => self.force_local(&h),
@@ -418,6 +440,7 @@ impl Peer {
     pub fn disconnect(&self) {
         *self.udp_rx.lock().unwrap() = None;
         self.clip.abort_transfers();
+        self.files.abort("cancelled");
         let prev = {
             let mut h = self.hook.lock().unwrap();
             h.link = None;
@@ -871,6 +894,31 @@ fn pushes_out(edge: Edge, dx: i32, dy: i32) -> bool {
     }
 }
 
+/// Which worker a `Blob*` message belongs to.
+#[derive(Debug, PartialEq)]
+enum Route {
+    Image,
+    File,
+}
+
+/// File transfers are told from clipboard images by their id (`protocol::FILE_ID_BIT`) and,
+/// for the first message, by the kind they announce.
+fn route(m: &Msg) -> Route {
+    use crate::protocol::{is_file_id, BlobKind};
+    match m {
+        Msg::BlobStart { kind: BlobKind::File { .. }, .. } => Route::File,
+        Msg::BlobStart { .. } => Route::Image,
+        Msg::BlobChunk { id, .. } | Msg::BlobAck { id, .. } | Msg::BlobEnd { id } | Msg::BlobCancel { id } => {
+            if is_file_id(*id) {
+                Route::File
+            } else {
+                Route::Image
+            }
+        }
+        _ => Route::Image,
+    }
+}
+
 fn send_tcp(h: &HookState, msg: Msg) {
     if let Some(l) = &h.link {
         let _ = l.tcp.send(msg);
@@ -980,6 +1028,26 @@ impl MotionSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blob_messages_are_routed_by_kind_and_id() {
+        use crate::protocol::{BlobKind, FILE_ID_BIT};
+        let file = BlobKind::File { name: "a".into() };
+        assert_eq!(route(&Msg::BlobStart { id: FILE_ID_BIT | 1, kind: file, len: 1 }), Route::File);
+        assert_eq!(route(&Msg::BlobStart { id: 1, kind: BlobKind::ClipboardImage, len: 1 }), Route::Image);
+        for id in [FILE_ID_BIT | 7, FILE_ID_BIT] {
+            assert_eq!(route(&Msg::BlobChunk { id, data: vec![] }), Route::File);
+            assert_eq!(route(&Msg::BlobAck { id, received: 0 }), Route::File);
+            assert_eq!(route(&Msg::BlobEnd { id }), Route::File);
+            assert_eq!(route(&Msg::BlobCancel { id }), Route::File);
+        }
+        for id in [1, 7, 0x7fff_ffff] {
+            assert_eq!(route(&Msg::BlobChunk { id, data: vec![] }), Route::Image);
+            assert_eq!(route(&Msg::BlobAck { id, received: 0 }), Route::Image);
+            assert_eq!(route(&Msg::BlobEnd { id }), Route::Image);
+            assert_eq!(route(&Msg::BlobCancel { id }), Route::Image);
+        }
+    }
 
     #[test]
     fn takeback_needs_real_input() {
