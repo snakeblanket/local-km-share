@@ -486,6 +486,8 @@ impl Core {
                 self.status();
             }
             Command::RecordingHotkey { on } => self.engine.set_hotkey_recording(on),
+            // Wired to the engine in the file worker task.
+            Command::SendFile { .. } => {}
             Command::CancelPair => {
                 // The dialer's code channel closes: it reports "cancelled" and hangs up.
                 *self.codes.lock().unwrap() = None;

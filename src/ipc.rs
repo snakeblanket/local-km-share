@@ -30,6 +30,31 @@ pub struct PeerSummary {
     pub edge: Edge,
 }
 
+/// Which way a file travels, seen from this machine.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileDir {
+    Send,
+    Recv,
+}
+
+/// Where a file transfer stands.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum FileState {
+    Progress {
+        done: u64,
+        total: u64,
+    },
+    /// Finished. `path` is where a received file was saved (`None` when sending).
+    Done {
+        path: Option<String>,
+    },
+    /// `reason`: "busy", "too_large", "unreadable", "not_connected", "paused", "cancelled",
+    /// "disk" or "timeout".
+    Failed {
+        reason: String,
+    },
+}
+
 /// Engine -> GUI.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "type")]
@@ -88,6 +113,12 @@ pub enum Event {
     Log {
         line: String,
     },
+    /// A file is being sent or received (`name` is the file name only).
+    File {
+        dir: FileDir,
+        name: String,
+        state: FileState,
+    },
 }
 
 /// GUI -> engine.
@@ -123,6 +154,10 @@ pub enum Command {
     /// Replaces every setting except the peer record, saves them and applies them live.
     UpdatePrefs {
         prefs: Prefs,
+    },
+    /// Sends the file at `path` to the peer (progress and the result come as `Event::File`).
+    SendFile {
+        path: String,
     },
 }
 
@@ -206,6 +241,31 @@ mod tests {
             assert_eq!(serde_json::from_str::<Command>(&serde_json::to_string(&c).unwrap()).unwrap(), c);
         }
         assert!(serde_json::from_str::<Command>(r#"{"type":"ReloadSettings"}"#).is_err());
+    }
+
+    #[test]
+    fn send_file_command_roundtrips() {
+        let c = Command::SendFile { path: "/Users/a/문서.pdf".into() };
+        let s = serde_json::to_string(&c).unwrap();
+        assert_eq!(s, r#"{"type":"SendFile","path":"/Users/a/문서.pdf"}"#);
+        assert_eq!(serde_json::from_str::<Command>(&s).unwrap(), c);
+    }
+
+    #[test]
+    fn file_event_roundtrips() {
+        let states = [
+            FileState::Progress { done: 10, total: 100 },
+            FileState::Done { path: Some("/d/a.pdf".into()) },
+            FileState::Done { path: None },
+            FileState::Failed { reason: "too_large".into() },
+        ];
+        for dir in [FileDir::Send, FileDir::Recv] {
+            for state in &states {
+                let ev = Event::File { dir, name: "a.pdf".into(), state: state.clone() };
+                let s = serde_json::to_string(&ev).unwrap();
+                assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), ev);
+            }
+        }
     }
 
     #[test]

@@ -337,6 +337,8 @@ impl Model {
                 }
             }
             Event::Log { line } => self.push_log(line),
+            // Shown by the file status task.
+            Event::File { .. } => {}
         }
     }
 
