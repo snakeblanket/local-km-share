@@ -2,6 +2,7 @@
 
 mod blob;
 mod clipboard;
+mod clipbundle;
 mod clipimg;
 mod config;
 mod conn;
