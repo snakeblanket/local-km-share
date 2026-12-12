@@ -219,7 +219,11 @@ mod tests {
         let d = test_dir("scan-bad");
         let f = put(&d, "a.txt", 1);
         assert_eq!(scan(std::slice::from_ref(&f), true), Err(ScanError::Unreadable));
-        assert_eq!(scan(std::slice::from_ref(&d), false), Err(ScanError::Unreadable), "a folder where files are expected");
+        assert_eq!(
+            scan(std::slice::from_ref(&d), false),
+            Err(ScanError::Unreadable),
+            "a folder where files are expected"
+        );
         assert_eq!(scan(&[d.join("nope")], false), Err(ScanError::Unreadable));
         assert_eq!(scan(&[], false), Err(ScanError::Unreadable));
         let _ = fs::remove_dir_all(d);

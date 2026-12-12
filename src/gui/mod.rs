@@ -615,7 +615,9 @@ impl App {
                     }
                 }
                 TrayItem::Install(_) => self.install_update(),
-                TrayItem::SendFile(_) => self.pick_and_send_file(),
+                TrayItem::SendFile(_) => self.pick_and_send_file(false),
+                TrayItem::SendFolder(_) => self.pick_and_send_file(true),
+                TrayItem::CancelTransfer => self.send(vec![Command::CancelFiles]),
                 TrayItem::ShowReceived => {
                     if let Some(p) = &self.model.last_received {
                         sys::reveal_in_file_manager(p);
@@ -628,15 +630,18 @@ impl App {
         }
     }
 
-    /// Asks for a file and has the engine send it. The dialog is modal and runs here, on the
-    /// UI thread (macOS needs that); the engine is another process and keeps running.
-    fn pick_and_send_file(&mut self) {
+    /// Asks for files (or, with `folder`, a folder) and has the engine send them. The dialog is
+    /// modal and runs here, on the UI thread (macOS needs that); the engine is another process
+    /// and keeps running, and it is the one that walks a folder.
+    fn pick_and_send_file(&mut self, folder: bool) {
         if !self.model.can_send_file() {
             return;
         }
-        let Some(paths) = rfd::FileDialog::new().set_title("Local KVM").pick_files() else { return };
+        let dialog = rfd::FileDialog::new().set_title("Local KVM");
+        let picked = if folder { dialog.pick_folder().map(|p| vec![p]) } else { dialog.pick_files() };
+        let Some(paths) = picked else { return };
         let paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        self.send(vec![Command::SendFiles { paths, folder: false }]);
+        self.send(vec![Command::SendFiles { paths, folder }]);
     }
 
     fn quit(&mut self) {

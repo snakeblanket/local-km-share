@@ -26,8 +26,12 @@ pub enum TrayItem {
     Repair,
     Sharing(bool),
     Clipboard(bool),
-    /// "Send file…"; the flag is whether it can be used now.
+    /// "Send files…"; the flag is whether it can be used now.
     SendFile(bool),
+    /// "Send folder…"; the flag is whether it can be used now.
+    SendFolder(bool),
+    /// "Cancel transfer": shown only while a batch of files is moving.
+    CancelTransfer,
     /// A disabled line about a file being sent or received.
     Transfer(String),
     /// "Show received file": opens the folder of the last received file.
@@ -88,6 +92,10 @@ pub fn tray_view(m: &Model, lang: Lang, now: Instant) -> TrayView {
         items.push(TrayItem::Sharing(m.sharing));
         items.push(TrayItem::Clipboard(m.prefs.clipboard));
         items.push(TrayItem::SendFile(m.can_send_file()));
+        items.push(TrayItem::SendFolder(m.can_send_file()));
+    }
+    if m.can_cancel_files() {
+        items.push(TrayItem::CancelTransfer);
     }
     if m.last_received.is_some() {
         items.push(TrayItem::ShowReceived);
@@ -144,6 +152,8 @@ const ID_REPAIR: &str = "repair";
 const ID_SHARING: &str = "sharing";
 const ID_CLIPBOARD: &str = "clipboard";
 const ID_SEND_FILE: &str = "send-file";
+const ID_SEND_FOLDER: &str = "send-folder";
+const ID_CANCEL_TRANSFER: &str = "cancel-transfer";
 const ID_TRANSFER: &str = "transfer";
 const ID_SHOW_RECEIVED: &str = "show-received";
 const ID_UPDATE: &str = "update";
@@ -164,6 +174,12 @@ fn build_menu(items: &[TrayItem], lang: Lang) -> Menu {
                 Box::new(CheckMenuItem::with_id(ID_CLIPBOARD, T::MenuClipboard.s(lang), true, *on, None))
             }
             TrayItem::SendFile(on) => Box::new(MenuItem::with_id(ID_SEND_FILE, T::MenuSendFile.s(lang), *on, None)),
+            TrayItem::SendFolder(on) => {
+                Box::new(MenuItem::with_id(ID_SEND_FOLDER, T::MenuSendFolder.s(lang), *on, None))
+            }
+            TrayItem::CancelTransfer => {
+                Box::new(MenuItem::with_id(ID_CANCEL_TRANSFER, T::MenuCancelTransfer.s(lang), true, None))
+            }
             TrayItem::Transfer(text) => Box::new(MenuItem::with_id(ID_TRANSFER, text, false, None)),
             TrayItem::ShowReceived => {
                 Box::new(MenuItem::with_id(ID_SHOW_RECEIVED, T::MenuShowReceived.s(lang), true, None))
@@ -252,6 +268,18 @@ impl Tray {
                         continue;
                     }
                     TrayItem::SendFile(true)
+                }
+                ID_SEND_FOLDER => {
+                    if !self.view.items.contains(&TrayItem::SendFolder(true)) {
+                        continue;
+                    }
+                    TrayItem::SendFolder(true)
+                }
+                ID_CANCEL_TRANSFER => {
+                    if !self.view.items.contains(&TrayItem::CancelTransfer) {
+                        continue;
+                    }
+                    TrayItem::CancelTransfer
                 }
                 ID_UPDATE => {
                     let shown = self.view.items.iter().find_map(|i| match i {
@@ -441,7 +469,7 @@ mod tests {
 
     #[test]
     fn tray_shows_transfer_lines_and_show_received() {
-        use crate::ipc::{FileDir, FileState};
+        use crate::ipc::{BatchResult, FileDir, FileState};
         let mut m = running(office());
         let t = Instant::now();
         m.apply(Event::Status { state: State::Connected }, t);
@@ -459,22 +487,44 @@ mod tests {
         );
         let v = tray_view(&m, Ko, t);
         assert_eq!(v.items[1], TrayItem::Transfer("받는 중: a.pdf · 50%".into()), "right under the header");
+        assert!(v.items.contains(&TrayItem::CancelTransfer), "a transfer in progress can be cancelled");
         m.apply(
-            Event::File {
+            Event::Batch {
                 dir: FileDir::Recv,
                 name: "a.pdf".into(),
-                state: FileState::Done { path: Some("/d/a.pdf".into()) },
-                index: 1,
+                folder: false,
                 count: 1,
+                ok: 1,
+                failed: 0,
+                result: BatchResult::Done { path: Some("/d/a.pdf".into()) },
             },
             t,
         );
         let v = tray_view(&m, Ko, t);
         assert!(v.items.contains(&TrayItem::ShowReceived));
+        assert!(!v.items.contains(&TrayItem::CancelTransfer), "nothing left to cancel");
         // Ten seconds later the line is gone, the way to the file stays.
         let later = t + std::time::Duration::from_secs(11);
         let v = tray_view(&m, Ko, later);
         assert!(!v.items.iter().any(|i| matches!(i, TrayItem::Transfer(_))));
         assert!(v.items.contains(&TrayItem::ShowReceived));
+    }
+
+    #[test]
+    fn tray_offers_files_and_folder_together_and_cancel_only_while_moving() {
+        let mut m = running(office());
+        let items = |m: &Model| tray_view(m, Ko, Instant::now()).items;
+        let v = items(&m);
+        assert!(
+            v.contains(&TrayItem::SendFile(false)) && v.contains(&TrayItem::SendFolder(false)),
+            "off until connected"
+        );
+        m.apply(Event::Status { state: State::Connected }, Instant::now());
+        let v = items(&m);
+        assert!(v.contains(&TrayItem::SendFile(true)) && v.contains(&TrayItem::SendFolder(true)));
+        assert!(!v.contains(&TrayItem::CancelTransfer));
+        m.apply(Event::Status { state: State::Paused }, Instant::now());
+        let v = items(&m);
+        assert!(v.contains(&TrayItem::SendFile(false)) && v.contains(&TrayItem::SendFolder(false)));
     }
 }
