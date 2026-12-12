@@ -340,6 +340,29 @@ fn signal(port: u16) -> bool {
 }
 
 /// Opens `url` in the default browser (macOS `open`, Windows ShellExecuteW "open").
+/// Shows `path` in Finder / Explorer (selected, in its folder).
+pub fn reveal_in_file_manager(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(e) = std::process::Command::new("open").arg("-R").arg(path).spawn() {
+            log::warn!("cannot show {}: {e}", path.display());
+        }
+    }
+    #[cfg(windows)]
+    {
+        // `/select,<path>` is one argument for Explorer; no shell is involved.
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(path);
+        if let Err(e) = std::process::Command::new("explorer.exe").arg(arg).spawn() {
+            log::warn!("cannot show {}: {e}", path.display());
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        log::warn!("cannot show {}: not supported on this OS", path.display());
+    }
+}
+
 pub fn open_url(url: &str) {
     #[cfg(target_os = "macos")]
     {

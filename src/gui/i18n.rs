@@ -49,6 +49,21 @@ pub fn pair_error(code: &str) -> T {
     }
 }
 
+/// Maps a file transfer failure (`FileState::Failed.reason`) to its text.
+pub fn file_error(reason: &str) -> T {
+    match reason {
+        "busy" => T::FileFailBusy,
+        "too_large" => T::FileFailTooLarge,
+        "unreadable" => T::FileFailUnreadable,
+        "not_connected" => T::FileFailNotConnected,
+        "paused" => T::FileFailPaused,
+        "cancelled" => T::FileFailCancelled,
+        "disk" => T::FileFailDisk,
+        "timeout" => T::FileFailTimeout,
+        _ => T::FileFailed,
+    }
+}
+
 /// Defines `T`, `T::ALL` and `T::s` from one table, so every key has both texts.
 macro_rules! tr {
     ($($key:ident => ($ko:expr, $en:expr)),* $(,)?) => {
@@ -223,6 +238,23 @@ tr! {
     UpdateNow => ("지금 업데이트 (다시 시작)", "Update now (restarts)"),
     UpdateDownloading => ("업데이트를 내려받는 중…", "Downloading the update…"),
     UpdateInstalling => ("설치하는 중…", "Installing…"),
+    MenuSendFile => ("파일 보내기…", "Send file…"),
+    MenuShowReceived => ("받은 파일 보기", "Show received file"),
+    FileSending => ("보내는 중: {name}", "Sending: {name}"),
+    FileReceiving => ("받는 중: {name}", "Receiving: {name}"),
+    FileSent => ("보냈어요: {name}", "Sent: {name}"),
+    FileReceived => ("받았어요: {name}", "Received: {name}"),
+    FileSendFailed => ("보내지 못함: {name}", "Not sent: {name}"),
+    FileReceiveFailed => ("받지 못함: {name}", "Not received: {name}"),
+    FileFailBusy => ("다른 파일을 보내는 중이에요", "Another file is still being sent"),
+    FileFailTooLarge => ("파일이 너무 커요 (최대 256MB)", "The file is too large (256 MB at most)"),
+    FileFailUnreadable => ("파일을 읽을 수 없어요", "The file can't be read"),
+    FileFailNotConnected => ("연결된 기기가 없어요", "No device is connected"),
+    FileFailPaused => ("일시 중지 중이에요", "Sharing is paused"),
+    FileFailCancelled => ("취소되었어요", "Cancelled"),
+    FileFailDisk => ("저장하지 못했어요", "Couldn't save it"),
+    FileFailTimeout => ("응답이 없어요", "No answer"),
+    FileFailed => ("전송에 실패했어요", "The transfer failed"),
     FirewallFailed => ("방화벽 규칙을 추가하지 못했어요", "Couldn't add the firewall rule"),
     OpenPermissions => ("권한 설정 열기", "Open permission settings"),
     DeviceId => ("기기 ID", "Device ID"),

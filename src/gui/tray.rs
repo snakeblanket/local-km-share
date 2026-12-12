@@ -26,6 +26,12 @@ pub enum TrayItem {
     Repair,
     Sharing(bool),
     Clipboard(bool),
+    /// "Send file…"; the flag is whether it can be used now.
+    SendFile(bool),
+    /// A disabled line about a file being sent or received.
+    Transfer(String),
+    /// "Show received file": opens the folder of the last received file.
+    ShowReceived,
     /// "Update available: {version}…": opens the release page.
     Update(String),
     /// "Update and restart: {version}…": installs the downloaded, verified package.
@@ -74,12 +80,17 @@ pub fn tray_view(m: &Model, lang: Lang, now: Instant) -> TrayView {
     let mut items = Vec::new();
     let header = header_text(m, lang);
     items.push(TrayItem::Header(header.clone()));
+    items.extend(m.file_lines(lang, now).into_iter().map(TrayItem::Transfer));
     if repair {
         items.push(TrayItem::Repair);
     }
     if m.peer.is_some() {
         items.push(TrayItem::Sharing(m.sharing));
         items.push(TrayItem::Clipboard(m.prefs.clipboard));
+        items.push(TrayItem::SendFile(m.can_send_file()));
+    }
+    if m.last_received.is_some() {
+        items.push(TrayItem::ShowReceived);
     }
     if let Some(u) = &m.update {
         let ready = m.update_pkg == crate::gui::update::PkgState::Ready;
@@ -132,6 +143,9 @@ const ID_HEADER: &str = "header";
 const ID_REPAIR: &str = "repair";
 const ID_SHARING: &str = "sharing";
 const ID_CLIPBOARD: &str = "clipboard";
+const ID_SEND_FILE: &str = "send-file";
+const ID_TRANSFER: &str = "transfer";
+const ID_SHOW_RECEIVED: &str = "show-received";
 const ID_UPDATE: &str = "update";
 const ID_INSTALL: &str = "install";
 const ID_SETTINGS: &str = "settings";
@@ -148,6 +162,11 @@ fn build_menu(items: &[TrayItem], lang: Lang) -> Menu {
             }
             TrayItem::Clipboard(on) => {
                 Box::new(CheckMenuItem::with_id(ID_CLIPBOARD, T::MenuClipboard.s(lang), true, *on, None))
+            }
+            TrayItem::SendFile(on) => Box::new(MenuItem::with_id(ID_SEND_FILE, T::MenuSendFile.s(lang), *on, None)),
+            TrayItem::Transfer(text) => Box::new(MenuItem::with_id(ID_TRANSFER, text, false, None)),
+            TrayItem::ShowReceived => {
+                Box::new(MenuItem::with_id(ID_SHOW_RECEIVED, T::MenuShowReceived.s(lang), true, None))
             }
             TrayItem::Update(version) => {
                 Box::new(MenuItem::with_id(ID_UPDATE, fill(T::MenuUpdate.s(lang), version), true, None))
@@ -226,6 +245,14 @@ impl Tray {
             let item = match ev.id.as_ref() {
                 ID_REPAIR => TrayItem::Repair,
                 ID_SETTINGS => TrayItem::Settings,
+                ID_SHOW_RECEIVED => TrayItem::ShowReceived,
+                ID_SEND_FILE => {
+                    // Only a shown, enabled item counts (a disabled one sends no event anyway).
+                    if !self.view.items.contains(&TrayItem::SendFile(true)) {
+                        continue;
+                    }
+                    TrayItem::SendFile(true)
+                }
                 ID_UPDATE => {
                     let shown = self.view.items.iter().find_map(|i| match i {
                         TrayItem::Update(v) => Some(v.clone()),
@@ -393,5 +420,53 @@ mod tests {
         let v = tray_view(&m, Ko, later);
         assert!(v.tooltip.contains(hint), "{}", v.tooltip);
         assert!(v.tooltip.starts_with("Local KVM · 회사 PC"), "{}", v.tooltip);
+    }
+
+    #[test]
+    fn tray_offers_send_file_only_when_it_can_send() {
+        let mut m = running(office());
+        let enabled = |m: &Model| {
+            tray_view(m, Ko, Instant::now()).items.iter().find_map(|i| match i {
+                TrayItem::SendFile(on) => Some(*on),
+                _ => None,
+            })
+        };
+        assert_eq!(enabled(&m), Some(false), "shown with a paired device, but off while not connected");
+        m.apply(Event::Status { state: State::Connected }, Instant::now());
+        assert_eq!(enabled(&m), Some(true));
+        m.apply(Event::Status { state: State::Paused }, Instant::now());
+        assert_eq!(enabled(&m), Some(false));
+        assert_eq!(enabled(&running(None)), None, "no paired device, no item");
+    }
+
+    #[test]
+    fn tray_shows_transfer_lines_and_show_received() {
+        use crate::ipc::{FileDir, FileState};
+        let mut m = running(office());
+        let t = Instant::now();
+        m.apply(Event::Status { state: State::Connected }, t);
+        let v = tray_view(&m, Ko, t);
+        assert!(!v.items.iter().any(|i| matches!(i, TrayItem::Transfer(_) | TrayItem::ShowReceived)));
+        m.apply(
+            Event::File { dir: FileDir::Recv, name: "a.pdf".into(), state: FileState::Progress { done: 1, total: 2 } },
+            t,
+        );
+        let v = tray_view(&m, Ko, t);
+        assert_eq!(v.items[1], TrayItem::Transfer("받는 중: a.pdf · 50%".into()), "right under the header");
+        m.apply(
+            Event::File {
+                dir: FileDir::Recv,
+                name: "a.pdf".into(),
+                state: FileState::Done { path: Some("/d/a.pdf".into()) },
+            },
+            t,
+        );
+        let v = tray_view(&m, Ko, t);
+        assert!(v.items.contains(&TrayItem::ShowReceived));
+        // Ten seconds later the line is gone, the way to the file stays.
+        let later = t + std::time::Duration::from_secs(11);
+        let v = tray_view(&m, Ko, later);
+        assert!(!v.items.iter().any(|i| matches!(i, TrayItem::Transfer(_))));
+        assert!(v.items.contains(&TrayItem::ShowReceived));
     }
 }

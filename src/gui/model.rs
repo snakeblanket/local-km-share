@@ -1,13 +1,14 @@
 //! The GUI's pure state: engine events in (`apply`), user actions in (`act`), engine
 //! commands out. Nothing here draws or does I/O.
 
-use super::i18n::{pair_error, T};
+use super::i18n::{file_error, fill, pair_error, Lang, T};
 use crate::config::Prefs;
 use crate::input::Edge;
-use crate::ipc::{Command, Event, PeerSummary, State};
+use crate::ipc::{Command, Event, FileDir, FileState, PeerSummary, State};
 use crate::protocol::Os;
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const MAX_LOG_LINES: usize = 500;
@@ -117,6 +118,12 @@ pub enum Action {
 }
 
 pub struct Model {
+    /// The file being sent, or the last one for `FILE_SHOWN` after it ended.
+    pub file_out: Option<FileStatus>,
+    /// The same for the file being received.
+    pub file_in: Option<FileStatus>,
+    /// Where the last received file was saved.
+    pub last_received: Option<PathBuf>,
     pub screen: Screen,
     pub state: Option<State>,
     /// This device's (id, name), from `Ready`.
@@ -144,6 +151,44 @@ pub struct Model {
     /// The user already agreed to replace the stored peer in this pairing session (via
     /// `NewDevice` + confirm, or `Repair`); ends when the session ends.
     replace_ok: bool,
+}
+
+/// How long a finished or failed file transfer stays in the tray.
+const FILE_SHOWN: Duration = Duration::from_secs(10);
+
+/// The latest news of a file transfer in one direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStatus {
+    pub name: String,
+    pub state: FileState,
+    pub at: Instant,
+}
+
+impl FileStatus {
+    fn in_progress(&self) -> bool {
+        matches!(self.state, FileState::Progress { .. })
+    }
+
+    /// The tray text; `None` once a finished transfer has been shown long enough.
+    fn line(&self, dir: FileDir, lang: Lang, now: Instant) -> Option<String> {
+        let (doing, done, failed) = match dir {
+            FileDir::Send => (T::FileSending, T::FileSent, T::FileSendFailed),
+            FileDir::Recv => (T::FileReceiving, T::FileReceived, T::FileReceiveFailed),
+        };
+        if !self.in_progress() && now.saturating_duration_since(self.at) > FILE_SHOWN {
+            return None;
+        }
+        Some(match &self.state {
+            FileState::Progress { done: n, total } => {
+                let percent = if *total == 0 { 0 } else { (n.saturating_mul(100) / total).min(100) };
+                format!("{} · {percent}%", fill(doing.s(lang), &self.name))
+            }
+            FileState::Done { .. } => fill(done.s(lang), &self.name),
+            FileState::Failed { reason } => {
+                format!("{} · {}", fill(failed.s(lang), &self.name), file_error(reason).s(lang))
+            }
+        })
+    }
 }
 
 /// FindDevice and the two code screens form one "new device" session with pairing mode on.
@@ -175,6 +220,9 @@ impl Model {
             update: None,
             update_pkg: super::update::PkgState::None,
             update_check: super::update::CheckState::Idle,
+            file_out: None,
+            file_in: None,
+            last_received: None,
             log: VecDeque::new(),
             repair: false,
             find_since: None,
@@ -254,6 +302,9 @@ impl Model {
                 }
                 if state == State::NeedsRepair {
                     self.repair = true;
+                }
+                if !matches!(state, State::Connected | State::Forwarding | State::Controlled) {
+                    self.drop_file_progress(); // the engine cancels what a lost connection carried
                 }
                 self.state = Some(state);
             }
@@ -337,8 +388,22 @@ impl Model {
                 }
             }
             Event::Log { line } => self.push_log(line),
-            // Shown by the file status task.
-            Event::File { .. } => {}
+            Event::File { dir, name, state } => {
+                match &state {
+                    FileState::Done { path: Some(p) } => {
+                        self.last_received = Some(PathBuf::from(p));
+                        self.push_log(format!("received {name}: {p}"));
+                    }
+                    FileState::Done { path: None } => self.push_log(format!("sent {name}")),
+                    FileState::Failed { reason } => self.push_log(format!("file {name} failed: {reason}")),
+                    FileState::Progress { .. } => {}
+                }
+                let slot = FileStatus { name, state, at: now };
+                match dir {
+                    FileDir::Send => self.file_out = Some(slot),
+                    FileDir::Recv => self.file_in = Some(slot),
+                }
+            }
         }
     }
 
@@ -527,6 +592,7 @@ impl Model {
                 self.connecting_since = None;
                 self.outbox.clear();
                 self.confirm = None;
+                self.drop_file_progress();
                 if !permissions_ok {
                     self.screen = Screen::Onboarding(Step::Permissions);
                 } else if in_pairing_session(self.screen) {
@@ -558,6 +624,33 @@ impl Model {
     /// `TrustBroken` or `Status{NeedsRepair}` seen; cleared by `Paired`, `Unpaired` and `Ready`.
     pub fn needs_repair(&self) -> bool {
         self.repair
+    }
+
+    /// Forgets transfers that were still going (their result will not come).
+    fn drop_file_progress(&mut self) {
+        for slot in [&mut self.file_out, &mut self.file_in] {
+            if slot.as_ref().is_some_and(FileStatus::in_progress) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Tray lines for the file transfers worth showing now: sending first, then receiving.
+    pub fn file_lines(&self, lang: Lang, now: Instant) -> Vec<String> {
+        [(FileDir::Send, &self.file_out), (FileDir::Recv, &self.file_in)]
+            .into_iter()
+            .filter_map(|(dir, slot)| slot.as_ref()?.line(dir, lang, now))
+            .collect()
+    }
+
+    /// Whether "Send file…" can do anything now: a connected, unpaused device and no file
+    /// still on its way out.
+    pub fn can_send_file(&self) -> bool {
+        self.engine_running
+            && self.peer.is_some()
+            && !self.repair
+            && matches!(self.state, Some(State::Connected | State::Forwarding | State::Controlled))
+            && !self.file_out.as_ref().is_some_and(FileStatus::in_progress)
     }
 
     pub fn push_log(&mut self, line: String) {
@@ -605,7 +698,7 @@ mod tests {
     use super::*;
     use crate::config::Settings;
     use crate::input::Edge;
-    use crate::ipc::{Command as C, Event as E, State};
+    use crate::ipc::{Command as C, Event as E, FileDir, FileState, State};
     use crate::protocol::Os;
     use std::time::{Duration, Instant};
 
@@ -1213,5 +1306,87 @@ mod tests {
         assert_eq!(m.log.len(), 500);
         assert_eq!(m.log.front().map(String::as_str), Some("line 100"));
         assert_eq!(m.log.back().map(String::as_str), Some("line 599"));
+    }
+
+    fn file_ev(dir: FileDir, name: &str, state: FileState) -> E {
+        E::File { dir, name: name.into(), state }
+    }
+
+    #[test]
+    fn file_events_update_the_status_and_clear_on_disconnect() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        m.apply(E::Status { state: State::Connected }, t0);
+        m.apply(file_ev(FileDir::Send, "a.pdf", FileState::Progress { done: 1, total: 4 }), t0);
+        m.apply(file_ev(FileDir::Recv, "b.pdf", FileState::Progress { done: 2, total: 4 }), t0);
+        assert!(m.file_out.is_some() && m.file_in.is_some());
+        m.apply(E::Status { state: State::Connecting }, t0);
+        assert!(m.file_out.is_none() && m.file_in.is_none(), "progress of a lost connection is dropped");
+        // A finished transfer stays shown even if the connection state changes.
+        m.apply(E::Status { state: State::Connected }, t0);
+        m.apply(file_ev(FileDir::Send, "a.pdf", FileState::Done { path: None }), t0);
+        m.apply(E::Status { state: State::Connecting }, t0);
+        assert!(m.file_out.is_some());
+        m.apply(file_ev(FileDir::Recv, "b.pdf", FileState::Progress { done: 2, total: 4 }), t0);
+        m.act(Action::EngineExited { permissions_ok: true }, t0);
+        assert!(m.file_in.is_none(), "the engine is gone");
+    }
+
+    #[test]
+    fn file_lines_show_progress_percent_and_expire_after_ten_seconds() {
+        use super::super::i18n::Lang::Ko;
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        assert!(m.file_lines(Ko, t0).is_empty());
+        m.apply(file_ev(FileDir::Recv, "문서.pdf", FileState::Progress { done: 42, total: 100 }), t0);
+        assert_eq!(m.file_lines(Ko, secs(t0, 60)), ["받는 중: 문서.pdf · 42%"], "progress never expires by itself");
+        m.apply(file_ev(FileDir::Recv, "문서.pdf", FileState::Done { path: Some("/d/문서.pdf".into()) }), t0);
+        assert_eq!(m.file_lines(Ko, secs(t0, 9)), ["받았어요: 문서.pdf"]);
+        assert!(m.file_lines(Ko, secs(t0, 11)).is_empty());
+        m.apply(file_ev(FileDir::Send, "a.pdf", FileState::Failed { reason: "too_large".into() }), t0);
+        assert_eq!(
+            m.file_lines(Ko, t0),
+            ["보내지 못함: a.pdf · 파일이 너무 커요 (최대 256MB)", "받았어요: 문서.pdf"],
+            "sending first, then receiving"
+        );
+        m.apply(file_ev(FileDir::Send, "z", FileState::Progress { done: 0, total: 0 }), t0);
+        assert_eq!(m.file_lines(Ko, t0)[0], "보내는 중: z · 0%", "an empty file does not divide by zero");
+    }
+
+    #[test]
+    fn can_send_file_needs_connection_no_pause_and_nothing_sending() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        assert!(!m.can_send_file(), "not connected yet");
+        for ok in [State::Connected, State::Forwarding, State::Controlled] {
+            m.apply(E::Status { state: ok }, t0);
+            assert!(m.can_send_file(), "{ok:?}");
+        }
+        for no in [State::Searching, State::Connecting, State::Paused] {
+            m.apply(E::Status { state: no }, t0);
+            assert!(!m.can_send_file(), "{no:?}");
+        }
+        let mut broken = running(Some(peer(A, "회사 PC")), t0);
+        broken.apply(E::Status { state: State::NeedsRepair }, t0);
+        assert!(!broken.can_send_file());
+        m.apply(E::Status { state: State::Connected }, t0);
+        m.apply(file_ev(FileDir::Send, "a", FileState::Progress { done: 0, total: 9 }), t0);
+        assert!(!m.can_send_file(), "one send at a time");
+        m.apply(file_ev(FileDir::Send, "a", FileState::Done { path: None }), t0);
+        assert!(m.can_send_file());
+        m.act(Action::EngineExited { permissions_ok: true }, t0);
+        assert!(!m.can_send_file());
+    }
+
+    #[test]
+    fn received_file_is_remembered_for_the_tray() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        assert_eq!(m.last_received, None);
+        m.apply(file_ev(FileDir::Recv, "a.pdf", FileState::Done { path: Some("/d/a.pdf".into()) }), t0);
+        assert_eq!(m.last_received, Some(std::path::PathBuf::from("/d/a.pdf")));
+        m.apply(file_ev(FileDir::Send, "b.pdf", FileState::Done { path: None }), t0);
+        assert_eq!(m.last_received, Some(std::path::PathBuf::from("/d/a.pdf")), "sending does not replace it");
+        assert!(m.log.iter().any(|l| l.contains("a.pdf")), "the log notes the received file");
     }
 }

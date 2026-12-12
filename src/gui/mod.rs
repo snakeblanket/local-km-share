@@ -615,11 +615,27 @@ impl App {
                     }
                 }
                 TrayItem::Install(_) => self.install_update(),
+                TrayItem::SendFile(_) => self.pick_and_send_file(),
+                TrayItem::ShowReceived => {
+                    if let Some(p) = &self.model.last_received {
+                        sys::reveal_in_file_manager(p);
+                    }
+                }
                 TrayItem::Settings => self.show_window(),
                 TrayItem::Quit => self.quit(),
-                TrayItem::Header(_) | TrayItem::Separator => {}
+                TrayItem::Header(_) | TrayItem::Transfer(_) | TrayItem::Separator => {}
             }
         }
+    }
+
+    /// Asks for a file and has the engine send it. The dialog is modal and runs here, on the
+    /// UI thread (macOS needs that); the engine is another process and keeps running.
+    fn pick_and_send_file(&mut self) {
+        if !self.model.can_send_file() {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new().set_title("Local KVM").pick_file() else { return };
+        self.send(vec![Command::SendFile { path: path.to_string_lossy().into_owned() }]);
     }
 
     fn quit(&mut self) {
