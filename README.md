@@ -182,7 +182,7 @@ Korean keyboards: the Windows Korean/English key (including when it sits where t
 ## Known limitations
 
 - Only two computers connect at a time.
-- With several monitors, the OS display arrangement is used as is. The cursor moves freely between my own monitors and crosses to the other computer only at the outer `edge` of the whole desktop, and only from a monitor that touches that edge. A change in the monitor arrangement takes effect at the next connection.
+- With several monitors, the OS display arrangement is used as is. The cursor moves freely between my own monitors and crosses to the other computer only at the outer `edge` of the whole desktop, and only from a monitor that touches that edge. A change in the monitor arrangement is picked up within a couple of seconds, without reconnecting.
 - Keys not in the table are ignored by the receiver. While a Mac is sending input, such keys (fn, keypad Enter and so on) don't reach the Mac either.
 - Mac scrolling is sent with the "natural scrolling" setting already applied. If the direction feels reversed, set `invert_scroll_y = true` on the receiving side.
 
