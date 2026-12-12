@@ -43,17 +43,26 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use objc2::rc::autoreleasepool;
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeRTF};
     use objc2_foundation::{NSArray, NSData};
 
+    // The clipboard worker is a long-lived thread without a pool of its own: without these,
+    // what Cocoa autoreleases here would pile up until the thread ends.
     pub fn read_rtf() -> Option<Vec<u8>> {
-        let pb = NSPasteboard::generalPasteboard();
-        let data = unsafe { pb.dataForType(NSPasteboardTypeRTF) }?;
-        let rtf = data.to_vec();
-        (!rtf.is_empty()).then_some(rtf)
+        autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            let data = unsafe { pb.dataForType(NSPasteboardTypeRTF) }?;
+            let rtf = data.to_vec();
+            (!rtf.is_empty()).then_some(rtf)
+        })
     }
 
     pub fn append_rtf(data: &[u8]) -> Result<(), String> {
+        autoreleasepool(|_| append(data))
+    }
+
+    fn append(data: &[u8]) -> Result<(), String> {
         let pb = NSPasteboard::generalPasteboard();
         // Add the type to the current item; `setData:forType:` alone would also work only
         // once the type is declared, and declaring through `addTypes` keeps the others.
@@ -97,10 +106,12 @@ mod tests {
     #[ignore]
     fn rtf_roundtrip_through_the_real_clipboard() {
         let mut cb = arboard::Clipboard::new().unwrap();
-        cb.set_text("plain").unwrap();
+        // The order the clipboard worker uses: text and HTML first, then RTF added.
+        cb.set().html("<b>hi</b>", Some("plain")).unwrap();
         let rtf: &[u8] = br"{\rtf1\ansi hi}";
         append_rtf(rtf).unwrap();
         assert_eq!(read_rtf().as_deref(), Some(rtf));
         assert_eq!(cb.get_text().unwrap(), "plain", "the text survived the RTF being added");
+        assert!(cb.get().html().unwrap().contains("<b>hi</b>"), "so did the HTML");
     }
 }

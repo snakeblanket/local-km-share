@@ -180,7 +180,7 @@ struct ArboardIo {
 impl ClipIo for ArboardIo {
     fn read(&mut self) -> Bundle {
         let text = self.cb.get_text().unwrap_or_default();
-        let html = self.cb.get().html().ok().map(|h| html_fragment(&h).to_string());
+        let html = self.cb.get().html().ok().map(|h| html_fragment(&h));
         Bundle { text, html, rtf: cliprtf::read_rtf() }
     }
 

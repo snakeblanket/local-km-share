@@ -61,15 +61,26 @@ impl Bundle {
     }
 }
 
-/// The inside of `<body ...>` ... `</body>` of an HTML document; the input itself when it has
-/// no `<body`. Without a closing tag everything after the opening tag is taken.
-pub fn html_fragment(doc: &str) -> &str {
+/// The inside of `<body ...>` ... `</body>` of an HTML document, with the `<style>` blocks of
+/// the part before `<body` put in front (writers like TextEdit keep the formatting there);
+/// the input itself when it has no `<body`. Without a closing tag everything after the opening
+/// tag is taken.
+pub fn html_fragment(doc: &str) -> String {
     let lower = doc.to_ascii_lowercase(); // same byte offsets: only ASCII letters change
-    let Some(open) = lower.find("<body") else { return doc };
-    let Some(gt) = lower[open..].find('>') else { return doc };
+    let Some(open) = lower.find("<body") else { return doc.to_string() };
+    let Some(gt) = lower[open..].find('>') else { return doc.to_string() };
     let start = open + gt + 1;
     let end = lower[start..].rfind("</body>").map_or(doc.len(), |i| start + i);
-    &doc[start..end]
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(i) = lower[at..open].find("<style") {
+        let from = at + i;
+        let Some(j) = lower[from..open].find("</style>") else { break };
+        at = from + j + "</style>".len();
+        out.push_str(&doc[from..at]);
+    }
+    out.push_str(&doc[start..end]);
+    out
 }
 
 #[cfg(test)]
@@ -152,8 +163,30 @@ mod tests {
 
     #[test]
     fn html_fragment_takes_the_inside_of_body() {
-        let doc = "<html><head><style>x</style></head><body class=\"a\">안녕 <b>x</b></body></html>";
+        let doc =
+            "<html><head><meta charset=\"utf-8\"><title>t</title></head><body class=\"a\">안녕 <b>x</b></body></html>";
         assert_eq!(html_fragment(doc), "안녕 <b>x</b>");
+    }
+
+    #[test]
+    fn html_fragment_keeps_the_style_blocks_of_the_head() {
+        // TextEdit and similar writers put the formatting in classes defined in the head.
+        let doc = "<html><head><meta charset=\"utf-8\"><STYLE type=\"text/css\">p.p1 {color: red}</STYLE>\
+                   <style>span.s1 {font-weight: bold}</style></head><body><p class=\"p1\">x</p></body></html>";
+        assert_eq!(
+            html_fragment(doc),
+            "<STYLE type=\"text/css\">p.p1 {color: red}</STYLE><style>span.s1 {font-weight: bold}</style><p class=\"p1\">x</p>"
+        );
+    }
+
+    #[test]
+    fn html_fragment_is_stable_when_the_system_wraps_it_again() {
+        // arboard wraps what it is given in a new document; reading that back must give the
+        // same fragment, or the clipboard would look changed and travel back to the sender.
+        let doc = "<html><head><style>p {color: red}</style></head><body><p>x</p></body></html>";
+        let first = html_fragment(doc);
+        let wrapped = format!("<html><head><meta charset=\"utf-8\"></head><body>{first}</body></html>");
+        assert_eq!(html_fragment(&wrapped), first);
     }
 
     #[test]
