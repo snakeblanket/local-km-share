@@ -448,7 +448,13 @@ mod tests {
         let v = tray_view(&m, Ko, t);
         assert!(!v.items.iter().any(|i| matches!(i, TrayItem::Transfer(_) | TrayItem::ShowReceived)));
         m.apply(
-            Event::File { dir: FileDir::Recv, name: "a.pdf".into(), state: FileState::Progress { done: 1, total: 2 } },
+            Event::File {
+                dir: FileDir::Recv,
+                name: "a.pdf".into(),
+                state: FileState::Progress { done: 1, total: 2 },
+                index: 1,
+                count: 1,
+            },
             t,
         );
         let v = tray_view(&m, Ko, t);
@@ -458,6 +464,8 @@ mod tests {
                 dir: FileDir::Recv,
                 name: "a.pdf".into(),
                 state: FileState::Done { path: Some("/d/a.pdf".into()) },
+                index: 1,
+                count: 1,
             },
             t,
         );

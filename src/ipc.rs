@@ -113,12 +113,46 @@ pub enum Event {
     Log {
         line: String,
     },
-    /// A file is being sent or received (`name` is the file name only).
+    /// Progress of the file being sent or received (`name` is the file name only): file
+    /// `index` of `count` in its batch (1 and 1 for a single file).
     File {
         dir: FileDir,
         name: String,
         state: FileState,
+        #[serde(default = "one")]
+        index: u32,
+        #[serde(default = "one")]
+        count: u32,
     },
+    /// A batch of files (or a folder) was sent or received, or failed as a whole. `name` is
+    /// the folder's name or the first file's; `count` the number of files offered, `ok` and
+    /// `failed` how many arrived and how many did not.
+    Batch {
+        dir: FileDir,
+        name: String,
+        folder: bool,
+        count: u32,
+        ok: u32,
+        failed: u32,
+        result: BatchResult,
+    },
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// How a batch of files ended.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum BatchResult {
+    /// It ran to its end (some files may have failed: see `failed`). `path` is where a
+    /// received batch went: the new folder, the single file, or the download folder.
+    Done { path: Option<String> },
+    /// It stopped: "busy", "too_large", "too_many", "invalid", "unreadable", "not_connected",
+    /// "paused", "disk" or "timeout".
+    Failed { reason: String },
+    /// Either user cancelled it.
+    Cancelled,
 }
 
 /// GUI -> engine.
@@ -261,7 +295,7 @@ mod tests {
         ];
         for dir in [FileDir::Send, FileDir::Recv] {
             for state in &states {
-                let ev = Event::File { dir, name: "a.pdf".into(), state: state.clone() };
+                let ev = Event::File { dir, name: "a.pdf".into(), state: state.clone(), index: 2, count: 5 };
                 let s = serde_json::to_string(&ev).unwrap();
                 assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), ev);
             }

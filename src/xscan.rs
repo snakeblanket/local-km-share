@@ -48,7 +48,13 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { files: MAX_BATCH_FILES, dirs: MAX_BATCH_DIRS, bytes: MAX_BATCH_BYTES, file: MAX_FILE, depth: MAX_PATH_DEPTH }
+        Limits {
+            files: MAX_BATCH_FILES,
+            dirs: MAX_BATCH_DIRS,
+            bytes: MAX_BATCH_BYTES,
+            file: MAX_FILE,
+            depth: MAX_PATH_DEPTH,
+        }
     }
 }
 
@@ -152,10 +158,7 @@ mod tests {
         let s = scan(&[a.clone(), b.clone()], false).unwrap();
         assert_eq!(s.root, None);
         assert_eq!(s.total, 8);
-        let expected = [
-            Item { path: b, rel: "a.txt".into(), len: 5 },
-            Item { path: a, rel: "b.txt".into(), len: 3 },
-        ];
+        let expected = [Item { path: b, rel: "a.txt".into(), len: 5 }, Item { path: a, rel: "b.txt".into(), len: 3 }];
         assert_eq!(s.items, expected);
         let _ = fs::remove_dir_all(d);
     }
@@ -215,8 +218,8 @@ mod tests {
     fn scan_folder_that_is_a_file_is_unreadable_and_so_is_a_missing_path() {
         let d = test_dir("scan-bad");
         let f = put(&d, "a.txt", 1);
-        assert_eq!(scan(&[f.clone()], true), Err(ScanError::Unreadable));
-        assert_eq!(scan(&[d.clone()], false), Err(ScanError::Unreadable), "a folder where files are expected");
+        assert_eq!(scan(std::slice::from_ref(&f), true), Err(ScanError::Unreadable));
+        assert_eq!(scan(std::slice::from_ref(&d), false), Err(ScanError::Unreadable), "a folder where files are expected");
         assert_eq!(scan(&[d.join("nope")], false), Err(ScanError::Unreadable));
         assert_eq!(scan(&[], false), Err(ScanError::Unreadable));
         let _ = fs::remove_dir_all(d);

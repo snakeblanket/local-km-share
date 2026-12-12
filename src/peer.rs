@@ -379,7 +379,7 @@ impl Peer {
 
     fn send_file(&self, path: String) {
         let link = self.hook.lock().unwrap().link.as_ref().map(|l| l.tcp.clone());
-        self.files.send(path.into(), link, !self.sharing.load(Ordering::SeqCst));
+        self.files.send_files(vec![path.into()], false, link, !self.sharing.load(Ordering::SeqCst));
     }
 
     fn set_sharing(&self, on: bool) {
@@ -926,7 +926,9 @@ fn route(m: &Msg) -> Route {
     use crate::protocol::{is_file_id, BlobKind};
     match m {
         Msg::BlobStart { kind: BlobKind::File { .. }, .. } => Route::File,
-        Msg::FilesOffer { .. } | Msg::FilesReply { .. } | Msg::FilesDone { .. } | Msg::FilesCancel { .. } => Route::File,
+        Msg::FilesOffer { .. } | Msg::FilesReply { .. } | Msg::FilesDone { .. } | Msg::FilesCancel { .. } => {
+            Route::File
+        }
         Msg::BlobStart { .. } => Route::Image,
         Msg::BlobChunk { id, .. } | Msg::BlobAck { id, .. } | Msg::BlobEnd { id } | Msg::BlobCancel { id } => {
             if is_file_id(*id) {

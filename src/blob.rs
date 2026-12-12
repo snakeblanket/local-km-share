@@ -92,6 +92,11 @@ impl BlobReceiver {
         BlobReceiver { max_len, file_dir: Some(dir), cur: None }
     }
 
+    /// Where the next file is received to (a folder inside the batch's root, say).
+    pub fn set_file_dir(&mut self, dir: PathBuf) {
+        self.file_dir = Some(dir);
+    }
+
     pub fn active_id(&self) -> Option<u32> {
         self.cur.as_ref().map(|c| c.id)
     }
@@ -289,14 +294,7 @@ pub fn spawn_send(id: u32, kind: BlobKind, data: Vec<u8>, link: Sender<Msg>) -> 
 
 /// Like `spawn_send`, for the file `file` of `len` bytes called `name`; it is read chunk by
 /// chunk. If the file turns out shorter than `len` the transfer is cancelled.
-pub fn spawn_send_file(
-    id: u32,
-    batch: u32,
-    path: String,
-    file: fs::File,
-    len: u64,
-    link: Sender<Msg>,
-) -> SendHandle {
+pub fn spawn_send_file(id: u32, batch: u32, path: String, file: fs::File, len: u64, link: Sender<Msg>) -> SendHandle {
     spawn_send_with(id, BlobKind::File { batch, path }, Source::File(file, len), link, BLOB_ACK_TIMEOUT)
 }
 

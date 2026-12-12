@@ -411,7 +411,8 @@ impl Model {
                 }
             }
             Event::Log { line } => self.push_log(line),
-            Event::File { dir, name, state } => {
+            Event::Batch { .. } => {} // shown in Task 7
+            Event::File { dir, name, state, .. } => {
                 match &state {
                     FileState::Done { path: Some(p) } => {
                         self.last_received = Some(PathBuf::from(p));
@@ -1344,7 +1345,7 @@ mod tests {
     }
 
     fn file_ev(dir: FileDir, name: &str, state: FileState) -> E {
-        E::File { dir, name: name.into(), state }
+        E::File { dir, name: name.into(), state, index: 1, count: 1 }
     }
 
     #[test]
