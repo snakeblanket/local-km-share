@@ -96,8 +96,10 @@ pub trait EngineLink: Send + Sync {
     fn set_sharing(&self, _on: bool) {}
     /// The clipboard-sharing preference changed (`UpdatePrefs`).
     fn set_clipboard(&self, _on: bool) {}
-    /// `SendFile`: send the file at `path` to the peer.
-    fn send_file(&self, _path: String) {}
+    /// `SendFiles`: send the files at `paths` (or the folder at the first path) to the peer.
+    fn send_files(&self, _paths: Vec<String>, _folder: bool) {}
+    /// `CancelFiles`: cancel the batches of files in progress.
+    fn cancel_files(&self) {}
     /// `RecordingHotkey`: the settings window is capturing a new switch hotkey.
     fn set_hotkey_recording(&self, _on: bool) {}
 }
@@ -488,7 +490,8 @@ impl Core {
                 self.status();
             }
             Command::RecordingHotkey { on } => self.engine.set_hotkey_recording(on),
-            Command::SendFile { path } => self.engine.send_file(path),
+            Command::SendFiles { paths, folder } => self.engine.send_files(paths, folder),
+            Command::CancelFiles => self.engine.cancel_files(),
             Command::CancelPair => {
                 // The dialer's code channel closes: it reports "cancelled" and hangs up.
                 *self.codes.lock().unwrap() = None;
@@ -1185,7 +1188,8 @@ mod tests {
         edges: Mutex<Vec<Edge>>,
         clipboard: Mutex<Vec<bool>>,
         hotkey_recording: Mutex<Vec<bool>>,
-        files: Mutex<Vec<String>>,
+        files: Mutex<Vec<(Vec<String>, bool)>>,
+        file_cancels: AtomicUsize,
     }
 
     impl EngineLink for Fake {
@@ -1205,8 +1209,11 @@ mod tests {
         fn set_hotkey_recording(&self, on: bool) {
             self.hotkey_recording.lock().unwrap().push(on);
         }
-        fn send_file(&self, path: String) {
-            self.files.lock().unwrap().push(path);
+        fn send_files(&self, paths: Vec<String>, folder: bool) {
+            self.files.lock().unwrap().push((paths, folder));
+        }
+        fn cancel_files(&self) {
+            self.file_cancels.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1410,11 +1417,18 @@ mod tests {
     }
 
     #[test]
-    fn send_file_command_reaches_the_engine() {
+    fn send_files_and_cancel_commands_reach_the_engine() {
         let a = start(ident(), None);
-        a.cmd(Command::SendFile { path: "/x/a.pdf".into() });
+        a.cmd(Command::SendFiles { paths: vec!["/x/a.pdf".into(), "/x/b.pdf".into()], folder: false });
+        a.cmd(Command::SendFiles { paths: vec!["/x/dir".into()], folder: true });
+        a.cmd(Command::CancelFiles);
         thread::sleep(Duration::from_millis(300));
-        assert_eq!(a.engine.files.lock().unwrap().as_slice(), &["/x/a.pdf".to_string()]);
+        let sent = a.engine.files.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            [(vec!["/x/a.pdf".to_string(), "/x/b.pdf".to_string()], false), (vec!["/x/dir".to_string()], true)]
+        );
+        assert_eq!(a.engine.file_cancels.load(Ordering::SeqCst), 1);
     }
 
     #[test]

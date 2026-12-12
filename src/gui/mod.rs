@@ -634,8 +634,9 @@ impl App {
         if !self.model.can_send_file() {
             return;
         }
-        let Some(path) = rfd::FileDialog::new().set_title("Local KVM").pick_file() else { return };
-        self.send(vec![Command::SendFile { path: path.to_string_lossy().into_owned() }]);
+        let Some(paths) = rfd::FileDialog::new().set_title("Local KVM").pick_files() else { return };
+        let paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        self.send(vec![Command::SendFiles { paths, folder: false }]);
     }
 
     fn quit(&mut self) {

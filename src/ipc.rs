@@ -189,10 +189,14 @@ pub enum Command {
     UpdatePrefs {
         prefs: Prefs,
     },
-    /// Sends the file at `path` to the peer (progress and the result come as `Event::File`).
-    SendFile {
-        path: String,
+    /// Sends the files at `paths` to the peer, or with `folder` the folder at the first path
+    /// (progress comes as `Event::File`, the result as `Event::Batch`).
+    SendFiles {
+        paths: Vec<String>,
+        folder: bool,
     },
+    /// Cancels the batches of files in progress, sending and receiving.
+    CancelFiles,
 }
 
 /// Writes one event line to stdout.
@@ -278,11 +282,47 @@ mod tests {
     }
 
     #[test]
-    fn send_file_command_roundtrips() {
-        let c = Command::SendFile { path: "/Users/a/문서.pdf".into() };
+    fn send_files_and_cancel_commands_roundtrip() {
+        let c = Command::SendFiles { paths: vec!["/Users/a/문서.pdf".into(), "/b".into()], folder: false };
         let s = serde_json::to_string(&c).unwrap();
-        assert_eq!(s, r#"{"type":"SendFile","path":"/Users/a/문서.pdf"}"#);
+        assert_eq!(s, r#"{"type":"SendFiles","paths":["/Users/a/문서.pdf","/b"],"folder":false}"#);
         assert_eq!(serde_json::from_str::<Command>(&s).unwrap(), c);
+        let c = Command::CancelFiles;
+        let s = serde_json::to_string(&c).unwrap();
+        assert_eq!(s, r#"{"type":"CancelFiles"}"#);
+        assert_eq!(serde_json::from_str::<Command>(&s).unwrap(), c);
+    }
+
+    #[test]
+    fn batch_event_roundtrips() {
+        let results = [
+            BatchResult::Done { path: Some("/d/사진".into()) },
+            BatchResult::Done { path: None },
+            BatchResult::Failed { reason: "too_many".into() },
+            BatchResult::Cancelled,
+        ];
+        for dir in [FileDir::Send, FileDir::Recv] {
+            for result in &results {
+                let ev = Event::Batch {
+                    dir,
+                    name: "사진".into(),
+                    folder: true,
+                    count: 12,
+                    ok: 11,
+                    failed: 1,
+                    result: result.clone(),
+                };
+                let s = serde_json::to_string(&ev).unwrap();
+                assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), ev);
+            }
+        }
+    }
+
+    #[test]
+    fn file_event_without_a_position_means_one_of_one() {
+        let s = r#"{"type":"File","dir":"Send","name":"a","state":{"Progress":{"done":1,"total":2}}}"#;
+        let Event::File { index, count, .. } = serde_json::from_str::<Event>(s).unwrap() else { panic!() };
+        assert_eq!((index, count), (1, 1));
     }
 
     #[test]

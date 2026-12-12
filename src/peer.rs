@@ -261,8 +261,12 @@ impl EngineLink for PeerLink {
         self.0.clip.set_enabled(on)
     }
 
-    fn send_file(&self, path: String) {
-        self.0.send_file(path)
+    fn send_files(&self, paths: Vec<String>, folder: bool) {
+        self.0.send_files(paths, folder)
+    }
+
+    fn cancel_files(&self) {
+        self.0.files.cancel()
     }
 
     fn set_hotkey_recording(&self, on: bool) {
@@ -377,9 +381,10 @@ impl Peer {
         }
     }
 
-    fn send_file(&self, path: String) {
+    fn send_files(&self, paths: Vec<String>, folder: bool) {
         let link = self.hook.lock().unwrap().link.as_ref().map(|l| l.tcp.clone());
-        self.files.send_files(vec![path.into()], false, link, !self.sharing.load(Ordering::SeqCst));
+        let paths = paths.into_iter().map(std::path::PathBuf::from).collect();
+        self.files.send_files(paths, folder, link, !self.sharing.load(Ordering::SeqCst));
     }
 
     fn set_sharing(&self, on: bool) {
