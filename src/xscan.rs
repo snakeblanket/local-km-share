@@ -39,7 +39,7 @@ pub struct Scan {
 pub enum ScanError {
     Unreadable,
     TooMany,
-    /// A file over `MAX_FILE` (its name), or the whole over `MAX_BATCH_BYTES` (empty).
+    /// A file over `MAX_FILE` (its name).
     TooLarge(String),
 }
 
@@ -116,7 +116,7 @@ fn add(out: &mut Scan, path: PathBuf, rel: String, len: u64, lim: &Limits) -> Re
     }
     out.total += len;
     if out.total > lim.bytes {
-        return Err(ScanError::TooLarge(String::new()));
+        return Err(ScanError::TooMany);
     }
     if out.items.len() + 1 > lim.files {
         return Err(ScanError::TooMany);
@@ -296,7 +296,11 @@ mod tests {
         put(&d, "f/a", 6);
         put(&d, "f/b", 6);
         let lim = Limits { bytes: 10, ..Limits::default() };
-        assert_eq!(scan_with(&[d.join("f")], true, lim), Err(ScanError::TooLarge(String::new())));
+        assert_eq!(
+            scan_with(&[d.join("f")], true, lim),
+            Err(ScanError::TooMany),
+            "reads as 'too many files or too big'"
+        );
         let _ = fs::remove_dir_all(d);
     }
 

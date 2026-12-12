@@ -181,6 +181,15 @@ fn file_event(dir: FileDir, name: &str, state: FileState, index: u32, count: u32
     Event::File { dir, name: name.to_string(), state, index, count }
 }
 
+/// A reason the other computer gave: its pause is not ours (ours makes no notification).
+fn peer_reason(reason: String) -> String {
+    if reason == "paused" {
+        "peer_paused".into()
+    } else {
+        reason
+    }
+}
+
 fn last_component(rel: &str) -> String {
     rel.rsplit('/').next().unwrap_or(rel).to_string()
 }
@@ -433,7 +442,7 @@ impl Worker {
                         b.offered_at = None;
                     }
                 } else if waiting {
-                    let reason = reason.unwrap_or_else(|| "refused".into());
+                    let reason = peer_reason(reason.unwrap_or_else(|| "refused".into()));
                     self.end_send(BatchResult::Failed { reason });
                 }
             }
@@ -446,7 +455,7 @@ impl Worker {
                 // No reason or "cancelled": a user cancelled. Anything else is a failure.
                 let result = match reason.filter(|r| r != "cancelled") {
                     None => BatchResult::Cancelled,
-                    Some(reason) => BatchResult::Failed { reason },
+                    Some(reason) => BatchResult::Failed { reason: peer_reason(reason) },
                 };
                 if self.recv.as_ref().is_some_and(|b| b.id == batch) {
                     self.end_recv(result.clone(), 0);
@@ -482,7 +491,7 @@ impl Worker {
             return answer(false, Some("too_many"));
         }
         if total > MAX_BATCH_BYTES {
-            return answer(false, Some("too_large"));
+            return answer(false, Some("too_many")); // "too many files or too big"
         }
         let dirs: Option<Vec<Vec<String>>> = empty_dirs.iter().map(|d| xfile::safe_components(d)).collect();
         let Some(dirs) = dirs else { return answer(false, Some("invalid")) };
@@ -589,7 +598,7 @@ impl Worker {
                 return cancel();
             }
         };
-        self.receiver.set_file_dir(target);
+        self.receiver.set_final_dir(target);
         match self.receiver.on_start(id, BlobKind::File { batch: *batch, path: name.clone() }, len, now) {
             RecvOutcome::None => {
                 info!("file transfer: receiving {name} ({len} bytes)");
@@ -645,6 +654,13 @@ impl Worker {
             }
             other => other,
         };
+        if !matches!(result, BatchResult::Done { .. }) && b.ok == 0 {
+            // Nothing arrived: its folder (made empty by us a moment ago, or holding only
+            // empty folders of ours) is not left behind.
+            if let Some(root) = &b.root {
+                let _ = std::fs::remove_dir_all(root);
+            }
+        }
         let failed = b.failed.max(peer_failed);
         self.batch_event(FileDir::Recv, &b.name, b.root.is_some(), [b.count, b.ok, failed], result);
     }
@@ -922,7 +938,7 @@ mod tests {
         let dirs: Vec<String> = (0..=MAX_BATCH_DIRS).map(|i| format!("d{i}")).collect();
         let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
         assert_eq!(reason(r.offer(2, Some("a"), 1, 1, &refs)), "too_many");
-        assert_eq!(reason(r.offer(3, Some("a"), 1, MAX_BATCH_BYTES + 1, &[])), "too_large");
+        assert_eq!(reason(r.offer(3, Some("a"), 1, MAX_BATCH_BYTES + 1, &[])), "too_many");
         assert_eq!(reason(r.offer(4, None, 0, 0, &[])), "invalid", "nothing to receive and no folder");
         assert!(std::fs::read_dir(&r.dir).unwrap().next().is_none(), "a refused offer leaves nothing");
         rm(&[&r.dir]);
@@ -1258,6 +1274,60 @@ mod tests {
         }
         assert!(ended, "the folder cap never applied");
         assert_eq!(final_batch(&r.rx, 5).6, BatchResult::Failed { reason: "too_many".into() });
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn the_other_computer_pausing_is_not_our_own_pause() {
+        let (s, _) = sender("fx-peerpause", |d| (files(d, &[("a", 1)]), false));
+        s.fs.blob_msg(
+            Msg::FilesReply { batch: s.batch, accept: false, reason: Some("paused".into()) },
+            s.reply.clone(),
+        );
+        assert_eq!(final_batch(&s.rx, 3).6, BatchResult::Failed { reason: "peer_paused".into() });
+        rm(&[&s.dir]);
+        let r = receiver("fx-peerpause-recv");
+        assert!(r.offer(1, Some("f"), 1, 1, &[]).0);
+        r.fs.blob_msg(Msg::FilesCancel { batch: 1, reason: Some("paused".into()) }, r.reply.clone());
+        assert_eq!(final_batch(&r.rx, 3).6, BatchResult::Failed { reason: "peer_paused".into() });
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn a_batch_that_ends_with_nothing_received_leaves_no_folder_behind() {
+        let r = receiver("fx-noroot-left");
+        assert!(r.offer(1, Some("f"), 1, 1, &["leer/x"]).0);
+        assert!(r.dir.join("f").is_dir());
+        r.fs.blob_msg(Msg::FilesCancel { batch: 1, reason: None }, r.reply.clone());
+        final_batch(&r.rx, 3);
+        assert!(!r.dir.join("f").exists(), "an empty root and its empty folders go again");
+        // With a file saved the folder stays.
+        assert!(r.offer(2, Some("g"), 1, 1, &[]).0);
+        r.file(1, 2, "a.txt", b"x");
+        r.fs.blob_msg(Msg::FilesCancel { batch: 2, reason: None }, r.reply.clone());
+        final_batch(&r.rx, 3);
+        assert!(r.dir.join("g/a.txt").is_file());
+        // And an empty folder that was sent on purpose stays.
+        assert!(r.offer(3, Some("leer"), 0, 0, &[]).0);
+        r.done(3, 0, 0);
+        final_batch(&r.rx, 3);
+        assert!(r.dir.join("leer").is_dir());
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn the_part_file_of_a_file_in_a_subfolder_lives_at_the_top() {
+        let r = receiver("fx-parttop");
+        assert!(r.offer(1, Some("f"), 1, 10, &[]).0);
+        r.start(2, 1, "sub/deeper/b.bin", 10);
+        r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 2, data: vec![1; 4] }, r.reply.clone());
+        thread::sleep(Duration::from_millis(200));
+        assert!(xfile::temp_path(&r.dir, FILE_ID_BIT | 2).exists());
+        assert!(no_part_files(&r.dir.join("f")), "nothing a restart would never look at");
+        r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 2, data: vec![1; 6] }, r.reply.clone());
+        r.fs.blob_msg(Msg::BlobEnd { id: FILE_ID_BIT | 2 }, r.reply.clone());
+        assert!(matches!(msg(&r.replies), Msg::BlobAck { received: 10, .. }));
+        assert!(r.dir.join("f/sub/deeper/b.bin").is_file());
         rm(&[&r.dir]);
     }
 
@@ -1819,7 +1889,7 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
         p.a.abort("paused");
         assert_eq!(final_batch(&p.ra, 5).6, BatchResult::Failed { reason: "paused".into() });
-        assert_eq!(final_batch(&p.rb, 5).6, BatchResult::Failed { reason: "paused".into() }, "told why");
+        assert_eq!(final_batch(&p.rb, 5).6, BatchResult::Failed { reason: "peer_paused".into() }, "told why");
         assert!(no_part_files(&db));
         rm(&[&da, &db]);
     }

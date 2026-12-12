@@ -480,7 +480,12 @@ impl Model {
                         }
                         self.push_log(format!("{verb} {name}: {ok} of {count} files, {failed} failed"));
                         if dir == FileDir::Recv && (ok > 0 || count == 0) {
-                            self.notices.push(Notice::Received { batch: batch.clone() });
+                            // Some files short of the whole is not good news.
+                            self.notices.push(if failed > 0 {
+                                Notice::Failed { dir, batch: batch.clone(), reason: "partial".into() }
+                            } else {
+                                Notice::Received { batch: batch.clone() }
+                            });
                         }
                         FileState::Done { path }
                     }
@@ -1615,7 +1620,19 @@ mod tests {
         assert!(matches!(&notes[0], Notice::Failed { reason, .. } if reason == "failed"), "{notes:?}");
         m.apply(batch_ev(FileDir::Recv, "사진", true, (12, 11, 1), done_at("/d/사진")), t0);
         let notes = m.take_notices();
-        assert_eq!(notes[0].text(Ko), "받았어요: 사진 (11/12개, 1개 실패)");
+        assert_eq!(notes[0].text(Ko), "받지 못함: 사진 (11/12개, 1개 실패) · 일부 파일은 받지 못했어요");
+        assert!(matches!(&notes[0], Notice::Failed { reason, .. } if reason == "partial"), "not worded as a success");
+        assert_eq!(m.file_lines(Ko, t0), ["받았어요: 사진 (11/12개, 1개 실패)"], "the tray still shows what arrived");
+    }
+
+    #[test]
+    fn the_other_computer_pausing_raises_a_notice_but_our_own_pause_does_not() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        m.apply(batch_ev(FileDir::Send, "a.pdf", false, (1, 0, 0), failed("paused")), t0);
+        assert!(m.take_notices().is_empty());
+        m.apply(batch_ev(FileDir::Send, "a.pdf", false, (1, 0, 0), failed("peer_paused")), t0);
+        assert_eq!(m.take_notices().len(), 1);
     }
 
     #[test]

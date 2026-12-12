@@ -62,6 +62,8 @@ pub fn file_error(reason: &str) -> T {
         "timeout" => T::FileFailTimeout,
         "too_many" => T::FileFailTooMany,
         "invalid" => T::FileFailInvalid,
+        "peer_paused" => T::FileFailPeerPaused,
+        "partial" => T::FileFailPartial,
         _ => T::FileFailed,
     }
 }
@@ -264,6 +266,8 @@ tr! {
     FileFailDisk => ("저장하지 못했어요", "Couldn't save it"),
     FileFailTimeout => ("응답이 없어요", "No answer"),
     FileFailTooMany => ("파일이 너무 많아요 (최대 5,000개 · 2GB)", "Too many files (5,000 files or 2 GB at most)"),
+    FileFailPeerPaused => ("상대 컴퓨터가 일시 중지 중이에요", "The other computer has paused sharing"),
+    FileFailPartial => ("일부 파일은 받지 못했어요", "Some files did not arrive"),
     FileFailInvalid => ("받을 수 없는 구성이에요", "The other side sent something invalid"),
     FileFailed => ("전송에 실패했어요", "The transfer failed"),
     FirewallFailed => ("방화벽 규칙을 추가하지 못했어요", "Couldn't add the firewall rule"),

@@ -32,9 +32,8 @@ pub fn sanitize_name(name: &str) -> String {
     if cleaned.is_empty() {
         return "file".into();
     }
-    let stem = cleaned.split('.').next().unwrap_or("");
-    let mut out =
-        if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) { format!("_{cleaned}") } else { cleaned.to_string() };
+    let stem = cleaned.split('.').next().unwrap_or("").trim_end();
+    let mut out = if is_device(stem) { format!("_{cleaned}") } else { cleaned.to_string() };
     if out.len() > MAX_NAME {
         let (stem, ext) = split_ext(&out);
         let ext = if ext.len() <= MAX_EXT { ext } else { "" };
@@ -45,6 +44,16 @@ pub fn sanitize_name(name: &str) -> String {
         out = format!("{}{ext}", &stem[..end]);
     }
     out
+}
+
+/// Whether `stem` (a name without its extension) is a Windows device name, which opens the
+/// device instead of making a file: `CON`, `COM1`, `COM¹`, `CONIN$`...
+fn is_device(stem: &str) -> bool {
+    let base = stem.trim_end_matches(['\u{b9}', '\u{b2}', '\u{b3}']);
+    let superscript = base.len() != stem.len();
+    RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem))
+        || ["CONIN$", "CONOUT$"].iter().any(|r| r.eq_ignore_ascii_case(stem))
+        || (superscript && ["COM", "LPT"].iter().any(|r| r.eq_ignore_ascii_case(base)))
 }
 
 /// `("name", ".ext")`; a leading dot alone does not start an extension.
@@ -333,6 +342,15 @@ mod tests {
         assert!(!outside.join("b").exists(), "nothing was created through the link");
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn more_windows_device_names_are_caught() {
+        for bad in ["CONIN$", "conout$.txt", "COM\u{b9}", "LPT\u{b2}.log", "CON .txt", "aux  "] {
+            assert!(sanitize_name(bad).starts_with('_'), "{bad:?} -> {:?}", sanitize_name(bad));
+        }
+        assert_eq!(sanitize_name("CONSOLE.txt"), "CONSOLE.txt");
+        assert_eq!(sanitize_name("COM10"), "COM10");
     }
 
     #[test]
