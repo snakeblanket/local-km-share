@@ -82,6 +82,56 @@ pub fn claim_final(dir: &Path, name: &str) -> io::Result<PathBuf> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free file name"))
 }
 
+/// The path components of a relative path from the other machine (`/` separated), each
+/// made safe with `sanitize_name`; `None` if the path is empty, has an empty, `.` or `..`
+/// component, a backslash or colon, or is deeper than `MAX_PATH_DEPTH`.
+pub fn safe_components(rel: &str) -> Option<Vec<String>> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() > crate::protocol::MAX_PATH_DEPTH {
+        return None;
+    }
+    let bad = |p: &&str| p.is_empty() || *p == "." || *p == ".." || p.contains(['\\', ':']);
+    if parts.iter().any(bad) {
+        return None;
+    }
+    Some(parts.iter().map(|p| sanitize_name(p)).collect())
+}
+
+/// Creates a folder called `name` in `parent`, or `name (1)`, `name (2)`... if that is
+/// taken, and returns its path. Creating it is what claims the name.
+pub fn claim_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    for n in 0..1000 {
+        let path = parent.join(if n == 0 { name.to_string() } else { format!("{name} ({n})") });
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free folder name"))
+}
+
+/// Makes the folders `comps` below `root` (those that exist already are fine, but a file
+/// or a symbolic link in the way is an error) and returns the innermost one.
+pub fn ensure_subdir(root: &Path, comps: &[String]) -> io::Result<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for c in comps {
+        cur.push(c);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "not a folder")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir(&cur)?,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(cur)
+}
+
+/// Names of files that are never sent along with a folder.
+pub fn is_junk(name: &str) -> bool {
+    [".DS_Store", "Thumbs.db", "desktop.ini"].iter().any(|j| j.eq_ignore_ascii_case(name))
+}
+
 /// The temporary file transfer `id` is received into.
 pub fn temp_path(dir: &Path, id: u32) -> PathBuf {
     dir.join(format!("{PART_PREFIX}{id}{PART_SUFFIX}"))
@@ -185,5 +235,78 @@ mod tests {
         assert!(dir.join("notes.txt").exists());
         assert!(dir.join("other.lkvm-part").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn safe_components_rejects_traversal_and_odd_paths() {
+        for bad in ["", "..", "a/../b", "../a", "/abs/x", "C:/x", "a\\b", "a//b", "a/./b", "a/", "."] {
+            assert_eq!(safe_components(bad), None, "{bad:?}");
+        }
+        let deep = vec!["d"; crate::protocol::MAX_PATH_DEPTH + 1].join("/");
+        assert_eq!(safe_components(&deep), None);
+        let ok = vec!["d"; crate::protocol::MAX_PATH_DEPTH].join("/");
+        assert_eq!(safe_components(&ok).map(|v| v.len()), Some(crate::protocol::MAX_PATH_DEPTH));
+        assert_eq!(safe_components("a/b/c.txt"), Some(vec!["a".into(), "b".into(), "c.txt".into()]));
+        assert_eq!(safe_components("사진 폴더/문서.pdf"), Some(vec!["사진 폴더".into(), "문서.pdf".into()]));
+    }
+
+    #[test]
+    fn safe_components_sanitizes_each_component() {
+        assert_eq!(safe_components("CON/aux.txt"), Some(vec!["_CON".into(), "_aux.txt".into()]));
+        assert_eq!(safe_components("a/b?.txt"), Some(vec!["a".into(), "b_.txt".into()]));
+    }
+
+    #[test]
+    fn claim_dir_never_reuses_an_existing_folder() {
+        let dir = test_dir("claimdir");
+        let first = claim_dir(&dir, "d").unwrap();
+        let second = claim_dir(&dir, "d").unwrap();
+        let third = claim_dir(&dir, "d").unwrap();
+        assert_eq!(first, dir.join("d"));
+        assert_eq!(second, dir.join("d (1)"));
+        assert_eq!(third, dir.join("d (2)"));
+        assert!(first.is_dir() && second.is_dir() && third.is_dir());
+        std::fs::write(dir.join("f"), b"x").unwrap();
+        assert_eq!(claim_dir(&dir, "f").unwrap(), dir.join("f (1)"), "a file of that name counts too");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ensure_subdir_creates_nested_folders_inside_root() {
+        let root = test_dir("subdir");
+        let p = ensure_subdir(&root, &["a".into(), "b".into()]).unwrap();
+        assert_eq!(p, root.join("a").join("b"));
+        assert!(p.is_dir());
+        assert_eq!(ensure_subdir(&root, &["a".into(), "b".into()]).unwrap(), p, "existing folders are fine");
+        assert_eq!(ensure_subdir(&root, &[]).unwrap(), root);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ensure_subdir_refuses_a_file_in_the_way() {
+        let root = test_dir("subdir-file");
+        std::fs::write(root.join("a"), b"x").unwrap();
+        assert!(ensure_subdir(&root, &["a".into(), "b".into()]).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_subdir_refuses_a_symlink() {
+        let root = test_dir("subdir-link");
+        let outside = test_dir("subdir-outside");
+        std::os::unix::fs::symlink(&outside, root.join("a")).unwrap();
+        assert!(ensure_subdir(&root, &["a".into(), "b".into()]).is_err());
+        assert!(!outside.join("b").exists(), "nothing was created through the link");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn is_junk_ignores_case() {
+        for j in [".DS_Store", "thumbs.db", "Thumbs.DB", "DESKTOP.INI"] {
+            assert!(is_junk(j), "{j}");
+        }
+        assert!(!is_junk("a.txt") && !is_junk(".gitignore"));
     }
 }
