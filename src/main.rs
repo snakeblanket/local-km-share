@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod blob;
 mod clipboard;
 mod config;
 mod conn;
