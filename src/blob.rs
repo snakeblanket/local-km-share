@@ -112,7 +112,7 @@ impl BlobReceiver {
         }
         let sink = match &kind {
             BlobKind::ClipboardImage => Sink::Memory(Vec::new()),
-            BlobKind::File { name } => {
+            BlobKind::File { path: name, .. } => {
                 let Some(dir) = &self.file_dir else { return RecvOutcome::Cancel };
                 let tmp = xfile::temp_path(dir, id);
                 // `create_new`: never write through an existing file or a symlink.
@@ -289,8 +289,15 @@ pub fn spawn_send(id: u32, kind: BlobKind, data: Vec<u8>, link: Sender<Msg>) -> 
 
 /// Like `spawn_send`, for the file `file` of `len` bytes called `name`; it is read chunk by
 /// chunk. If the file turns out shorter than `len` the transfer is cancelled.
-pub fn spawn_send_file(id: u32, name: String, file: fs::File, len: u64, link: Sender<Msg>) -> SendHandle {
-    spawn_send_with(id, BlobKind::File { name }, Source::File(file, len), link, BLOB_ACK_TIMEOUT)
+pub fn spawn_send_file(
+    id: u32,
+    batch: u32,
+    path: String,
+    file: fs::File,
+    len: u64,
+    link: Sender<Msg>,
+) -> SendHandle {
+    spawn_send_with(id, BlobKind::File { batch, path }, Source::File(file, len), link, BLOB_ACK_TIMEOUT)
 }
 
 fn spawn_send_with(id: u32, kind: BlobKind, src: Source, link: Sender<Msg>, ack_timeout: Duration) -> SendHandle {
@@ -496,7 +503,7 @@ mod tests {
     fn receiver_rejects_file_oversize_and_overlap() {
         let now = Instant::now();
         let mut r = BlobReceiver::new(100);
-        assert_eq!(r.on_start(1, BlobKind::File { name: "a.txt".into() }, 10, now), RecvOutcome::Cancel);
+        assert_eq!(r.on_start(1, BlobKind::File { batch: 0, path: "a.txt".into() }, 10, now), RecvOutcome::Cancel);
         assert_eq!(r.on_start(2, IMG, 101, now), RecvOutcome::Cancel);
         assert_eq!(r.active_id(), None);
         assert_eq!(r.on_start(3, IMG, 50, now), RecvOutcome::None);
@@ -554,7 +561,7 @@ mod tests {
     }
 
     fn file(name: &str) -> BlobKind {
-        BlobKind::File { name: name.into() }
+        BlobKind::File { batch: 0, path: name.into() }
     }
 
     fn file_receiver(dir: &std::path::Path, max: u64) -> BlobReceiver {
@@ -694,12 +701,12 @@ mod tests {
     fn file_source_sends_the_same_bytes_as_memory() {
         let (dir, f, len) = temp_file(5, 100);
         let (tx, rx) = mpsc::channel();
-        let h = spawn_send_file(1, "a.bin".into(), f, len, tx);
+        let h = spawn_send_file(1, 0, "a.bin".into(), f, len, tx);
         let (mut got, mut chunks) = (Vec::new(), 0);
         loop {
             match rx.recv_timeout(Duration::from_secs(2)).expect("sender stalled") {
                 Msg::BlobStart { kind, len: l, .. } => {
-                    assert_eq!(kind, BlobKind::File { name: "a.bin".into() });
+                    assert_eq!(kind, BlobKind::File { batch: 0, path: "a.bin".into() });
                     assert_eq!(l, len);
                 }
                 Msg::BlobChunk { data, .. } => {
@@ -725,7 +732,7 @@ mod tests {
     fn file_source_respects_window() {
         let (dir, f, len) = temp_file(10, 0);
         let (tx, rx) = mpsc::channel();
-        let h = spawn_send_file(1, "a".into(), f, len, tx);
+        let h = spawn_send_file(1, 0, "a".into(), f, len, tx);
         assert_eq!(first_window(&rx), BLOB_WINDOW_CHUNKS);
         assert_eq!(h.sent(), (BLOB_WINDOW_CHUNKS * BLOB_CHUNK) as u64);
         h.event(SendEvent::Cancel);
@@ -738,7 +745,7 @@ mod tests {
         let (dir, f, len) = temp_file(1, 10);
         let (tx, rx) = mpsc::channel();
         // Claims 4 chunks more than the file has.
-        let h = spawn_send_file(1, "a".into(), f, len + 4 * BLOB_CHUNK as u64, tx);
+        let h = spawn_send_file(1, 0, "a".into(), f, len + 4 * BLOB_CHUNK as u64, tx);
         let mut chunks = 0;
         loop {
             match rx.recv_timeout(Duration::from_secs(2)).expect("no BlobCancel") {

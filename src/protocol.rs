@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-pub const VERSION: u8 = 8;
+pub const VERSION: u8 = 9;
 
 /// Largest TCP frame accepted; bounds the allocation a peer can cause.
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
@@ -17,6 +17,16 @@ pub const MAX_CLIPBOARD: usize = 1024 * 1024;
 /// Largest total of a shared clipboard bundle (text, HTML and RTF); over this only the text
 /// is shared. Stays below `MAX_FRAME` with room for the message overhead.
 pub const MAX_CLIPBOARD_RICH: usize = 3 * 1024 * 1024;
+
+/// Most files, empty folders, bytes and folder depth of one batch of files (`Msg::FilesOffer`).
+pub const MAX_BATCH_FILES: usize = 5_000;
+pub const MAX_BATCH_DIRS: usize = 5_000;
+pub const MAX_BATCH_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_PATH_DEPTH: usize = 32;
+/// A receiver drops an open batch after this long without any message of it.
+pub const BATCH_IDLE: Duration = Duration::from_secs(30);
+/// A sender waits this long for the answer to its `FilesOffer`.
+pub const OFFER_REPLY: Duration = Duration::from_secs(10);
 
 /// Format names of a `Msg::ClipboardRich` item.
 pub const FMT_TEXT: &str = "text";
@@ -61,8 +71,9 @@ pub const BLOB_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum BlobKind {
     /// The sender's clipboard image, as PNG.
     ClipboardImage,
-    /// A file (not accepted yet: a receiver answers `BlobCancel`).
-    File { name: String },
+    /// A file of batch `batch`; `path` is its path inside the batch, `/` separated (just the
+    /// file name when the batch has no root folder).
+    File { batch: u32, path: String },
 }
 
 /// Operating system of a peer; modifier keys are swapped only when the two sides differ.
@@ -210,6 +221,32 @@ pub enum Msg {
     ClipboardRich {
         items: Vec<ClipItem>,
     },
+    /// Sender -> receiver: a batch of files (v9). `root` is the folder's name when a folder
+    /// is sent; `count` files of `total` bytes in all follow as `BlobStart{File{batch, path}}`,
+    /// and `empty_dirs` are the empty sub-folders (paths inside the root).
+    FilesOffer {
+        batch: u32,
+        root: Option<String>,
+        count: u32,
+        total: u64,
+        empty_dirs: Vec<String>,
+    },
+    /// Receiver -> sender: the answer to `FilesOffer`; `reason` when refused.
+    FilesReply {
+        batch: u32,
+        accept: bool,
+        reason: Option<String>,
+    },
+    /// Sender -> receiver: the batch is complete (`sent` files, `failed` skipped).
+    FilesDone {
+        batch: u32,
+        sent: u32,
+        failed: u32,
+    },
+    /// Either way: the whole batch is abandoned.
+    FilesCancel {
+        batch: u32,
+    },
 }
 
 /// True if `seq` is newer than `last` (wrapping comparison).
@@ -352,11 +389,23 @@ mod tests {
             Msg::PairFailed,
             Msg::Clipboard { text: "한글 ✓\n".repeat(20_000) }, // > 64 KiB: needs the u32 length
             Msg::BlobStart { id: 7, kind: BlobKind::ClipboardImage, len: 123_456 },
-            Msg::BlobStart { id: 8, kind: BlobKind::File { name: "문서.pdf".into() }, len: 1 },
+            Msg::BlobStart { id: 8, kind: BlobKind::File { batch: 0, path: "문서.pdf".into() }, len: 1 },
             Msg::BlobChunk { id: 7, data: vec![1; BLOB_CHUNK] },
             Msg::BlobAck { id: 7, received: 65_536 },
             Msg::BlobEnd { id: 7 },
             Msg::BlobCancel { id: 7 },
+            Msg::FilesOffer {
+                batch: 3,
+                root: Some("사진 폴더".into()),
+                count: 12,
+                total: 1 << 33,
+                empty_dirs: vec!["빈/폴더".into(), String::new()],
+            },
+            Msg::FilesOffer { batch: 4, root: None, count: 1, total: 5, empty_dirs: vec![] },
+            Msg::FilesReply { batch: 3, accept: false, reason: Some("too_many".into()) },
+            Msg::FilesReply { batch: 3, accept: true, reason: None },
+            Msg::FilesDone { batch: 3, sent: 11, failed: 1 },
+            Msg::FilesCancel { batch: 3 },
             Msg::ClipboardRich {
                 items: vec![
                     ClipItem { format: FMT_TEXT.into(), data: "한글 text".as_bytes().to_vec() },
@@ -412,7 +461,13 @@ mod tests {
             18
         );
         let cancel = postcard::to_stdvec(&Msg::BlobCancel { id: 0 }).unwrap()[0];
-        assert_eq!(postcard::to_stdvec(&Msg::ClipboardRich { items: vec![] }).unwrap()[0], cancel + 1);
+        let first = |m: Msg| postcard::to_stdvec(&m).unwrap()[0];
+        assert_eq!(first(Msg::ClipboardRich { items: vec![] }), cancel + 1);
+        let offer = Msg::FilesOffer { batch: 0, root: None, count: 0, total: 0, empty_dirs: vec![] };
+        assert_eq!(first(offer), cancel + 2);
+        assert_eq!(first(Msg::FilesReply { batch: 0, accept: true, reason: None }), cancel + 3);
+        assert_eq!(first(Msg::FilesDone { batch: 0, sent: 0, failed: 0 }), cancel + 4);
+        assert_eq!(first(Msg::FilesCancel { batch: 0 }), cancel + 5);
     }
 
     #[test]

@@ -183,7 +183,7 @@ impl Worker {
         let id = FILE_ID_BIT | self.side_bit | (self.next_id & !(FILE_ID_BIT | SIDE_BIT));
         self.next_id = self.next_id.wrapping_add(1);
         info!("file transfer: sending {name} ({} bytes)", meta.len());
-        let handle = spawn_send_file(id, name.clone(), file, meta.len(), link.clone());
+        let handle = spawn_send_file(id, 0, name.clone(), file, meta.len(), link.clone());
         self.emit(FileDir::Send, &name, FileState::Progress { done: 0, total: meta.len() });
         self.sending = Some(Outgoing { id, name, total: meta.len(), handle, link, acked: None, sent_all_at: None });
     }
@@ -227,7 +227,7 @@ impl Worker {
         let cancel = |reply: &Sender<Msg>| {
             let _ = reply.send(Msg::BlobCancel { id });
         };
-        let BlobKind::File { name } = &kind else { return cancel(reply) };
+        let BlobKind::File { path: name, .. } = &kind else { return cancel(reply) };
         let name = xfile::sanitize_name(name);
         if !is_file_id(id) || self.receiver.active_id().is_some() {
             return cancel(reply); // not ours, or busy: the transfer running now carries on
@@ -515,7 +515,7 @@ mod tests {
         let fs = FileSync::new_with(ev, dir.clone());
         let (reply, _keep) = mpsc::channel();
         fs.blob_msg(
-            Msg::BlobStart { id: FILE_ID_BIT | 5, kind: BlobKind::File { name: "in.bin".into() }, len: 100 },
+            Msg::BlobStart { id: FILE_ID_BIT | 5, kind: BlobKind::File { batch: 0, path: "in.bin".into() }, len: 100 },
             reply.clone(),
         );
         fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 5, data: vec![1; 10] }, reply);
@@ -658,7 +658,7 @@ mod tests {
         let Ok(Msg::BlobStart { id: out_id, .. }) = link_rx.recv_timeout(Duration::from_secs(2)) else { panic!() };
         let in_id = out_id | 0x4000_0000; // what the other side would use for its first file
         let (reply, _keep) = mpsc::channel();
-        fs.blob_msg(Msg::BlobStart { id: in_id, kind: BlobKind::File { name: "in".into() }, len: 100 }, reply.clone());
+        fs.blob_msg(Msg::BlobStart { id: in_id, kind: BlobKind::File { batch: 0, path: "in".into() }, len: 100 }, reply.clone());
         fs.blob_msg(Msg::BlobCancel { id: in_id }, reply);
         let evs = quiet_for(&rx, 600);
         assert!(evs.iter().any(|e| e.0 == FileDir::Recv && is_final(e)), "{evs:?}");
@@ -720,7 +720,7 @@ mod tests {
         let fs = FileSync::new_with(ev, dir.clone());
         let (reply, replies) = mpsc::channel();
         let id = FILE_ID_BIT | 3;
-        fs.blob_msg(Msg::BlobStart { id, kind: BlobKind::File { name: "a".into() }, len: 5 }, reply.clone());
+        fs.blob_msg(Msg::BlobStart { id, kind: BlobKind::File { batch: 0, path: "a".into() }, len: 5 }, reply.clone());
         fs.blob_msg(Msg::BlobChunk { id, data: vec![1; 5] }, reply.clone());
         fs.blob_msg(Msg::BlobEnd { id }, reply);
         assert!(
@@ -737,7 +737,7 @@ mod tests {
         // Receiving: the sender must hear about it.
         let (reply, replies) = mpsc::channel();
         let id = FILE_ID_BIT | 3;
-        fs.blob_msg(Msg::BlobStart { id, kind: BlobKind::File { name: "a".into() }, len: 100 }, reply.clone());
+        fs.blob_msg(Msg::BlobStart { id, kind: BlobKind::File { batch: 0, path: "a".into() }, len: 100 }, reply.clone());
         fs.blob_msg(Msg::BlobChunk { id, data: vec![1; 5] }, reply);
         fs.abort("paused");
         assert!(matches!(replies.recv_timeout(Duration::from_secs(2)), Ok(Msg::BlobCancel { id: i }) if i == id));
@@ -759,7 +759,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let (reply, replies) = mpsc::channel();
         let id = FILE_ID_BIT | 1;
-        fs.blob_msg(Msg::BlobStart { id, kind: BlobKind::File { name: "../x.pdf".into() }, len: 10 }, reply);
+        fs.blob_msg(Msg::BlobStart { id, kind: BlobKind::File { batch: 0, path: "../x.pdf".into() }, len: 10 }, reply);
         assert_eq!(outcome(&rx, 3), (FileDir::Recv, "x.pdf".into(), FileState::Failed { reason: "disk".into() }));
         assert!(matches!(replies.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobCancel { .. })));
     }
@@ -771,7 +771,7 @@ mod tests {
         let fs = FileSync::new_with(ev, dir.clone());
         let (reply, replies) = mpsc::channel();
         let id = FILE_ID_BIT | 1;
-        fs.blob_msg(Msg::BlobStart { id, kind: BlobKind::File { name: "big".into() }, len: MAX_FILE + 1 }, reply);
+        fs.blob_msg(Msg::BlobStart { id, kind: BlobKind::File { batch: 0, path: "big".into() }, len: MAX_FILE + 1 }, reply);
         assert_eq!(outcome(&rx, 3).2, FileState::Failed { reason: "too_large".into() });
         assert!(matches!(replies.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobCancel { .. })));
         let _ = std::fs::remove_dir_all(dir);
@@ -783,7 +783,7 @@ mod tests {
         let (ev, _rx) = mpsc::channel();
         let fs = FileSync::new_with(ev, dir.clone());
         let (reply, replies) = mpsc::channel();
-        fs.blob_msg(Msg::BlobStart { id: 5, kind: BlobKind::File { name: "a".into() }, len: 10 }, reply);
+        fs.blob_msg(Msg::BlobStart { id: 5, kind: BlobKind::File { batch: 0, path: "a".into() }, len: 10 }, reply);
         assert!(matches!(replies.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobCancel { id: 5 })));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -796,7 +796,7 @@ mod tests {
         let (reply, _keep) = mpsc::channel();
         let id = FILE_ID_BIT | 1;
         fs.blob_msg(
-            Msg::BlobStart { id, kind: BlobKind::File { name: "../../etc/x".into() }, len: 100 },
+            Msg::BlobStart { id, kind: BlobKind::File { batch: 0, path: "../../etc/x".into() }, len: 100 },
             reply.clone(),
         );
         fs.blob_msg(Msg::BlobChunk { id, data: vec![1; 10] }, reply);
@@ -816,7 +816,7 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         assert!(stale.exists(), "the folder is not read before a file comes");
         let (reply, _keep) = mpsc::channel();
-        fs.blob_msg(Msg::BlobStart { id: FILE_ID_BIT | 1, kind: BlobKind::File { name: "a".into() }, len: 10 }, reply);
+        fs.blob_msg(Msg::BlobStart { id: FILE_ID_BIT | 1, kind: BlobKind::File { batch: 0, path: "a".into() }, len: 10 }, reply);
         thread::sleep(Duration::from_millis(300));
         assert!(!stale.exists());
         let _ = std::fs::remove_dir_all(dir);
