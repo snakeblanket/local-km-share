@@ -78,6 +78,9 @@ pub struct SessionInfo {
     pub peer_os: Os,
     /// Edge of this screen the peer is on.
     pub edge: Edge,
+    /// Who keeps control when both cursors cross at the same moment: the smaller `device_id`
+    /// (the same side that dials the connection).
+    pub wins_ties: bool,
     /// Call to end the session (e.g. UDP sequence numbers used up); conn then re-handshakes.
     pub close: Closer,
 }
@@ -1015,6 +1018,7 @@ impl Core {
                 keys: udp,
                 peer_os: rec.os,
                 edge,
+                wins_ties: self.id.device_id < rec.id,
                 close,
             });
             *live = Some(Live { gen, tcp: tcp.clone(), stream: s.try_clone()? });

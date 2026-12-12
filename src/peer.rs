@@ -13,6 +13,8 @@
 //! FORWARDING --(LeaveScreen received)----------------> LOCAL       (cursor put back on `edge`)
 //! FORWARDING --(failsafe Ctrl+Alt+Shift+Q)-----------> LOCAL       (ReleaseAll sent)
 //! LOCAL      --(EnterScreen received)----------------> CONTROLLED
+//! FORWARDING --(EnterScreen received, tie loser)-----> CONTROLLED  (both crossed at once; the
+//!                                                       smaller device_id keeps forwarding)
 //! CONTROLLED --(injected cursor pushed out of `edge`)-> LOCAL      (LeaveScreen sent)
 //! CONTROLLED --(own physical input)------------------> LOCAL       (LeaveScreen sent: take back)
 //! CONTROLLED --(ReleaseAll received)-----------------> LOCAL
@@ -59,6 +61,13 @@ const DISPLAY_POLL: Duration = Duration::from_secs(2);
 fn changed_desktop(cur: &Desktop, screens: Vec<Rect>) -> Option<Desktop> {
     let desk = Desktop::new(screens);
     (desk.screens != cur.screens).then_some(desk)
+}
+
+/// An `EnterScreen` arrives while we are forwarding too: both cursors crossed at the same
+/// moment. Exactly one side must give way, otherwise both become Controlled and neither
+/// cursor is anywhere. The side that wins keeps forwarding and ignores the other's request.
+fn ignores_enter(mode: u8, wins_ties: bool) -> bool {
+    mode == FORWARDING && wins_ties
 }
 
 /// No UDP (not even keepalives) from the other machine for this long while connected:
@@ -138,6 +147,8 @@ pub struct Peer {
     /// The other machine's OS (`os_code`); modifier keys are remapped only if it differs
     /// from ours. Read on every injected key, so an atomic rather than a lock.
     peer_os: AtomicU8,
+    /// This side keeps control when both cursors cross at the same moment (see `SessionInfo`).
+    wins_ties: AtomicBool,
     /// Last accepted UDP `seq`, tagged with `SEQ_VALID`; 0 = none yet this session.
     last_seq: AtomicU64,
     /// When the last UDP datagram from the other machine arrived, in ms since `epoch`.
@@ -178,6 +189,7 @@ impl Peer {
             udp_started: Once::new(),
             udp_port: AtomicU64::new(0),
             peer_os: AtomicU8::new(os_code(Os::current())),
+            wins_ties: AtomicBool::new(false),
             last_seq: AtomicU64::new(0),
             udp_seen: AtomicU64::new(0),
             epoch: Instant::now(),
@@ -256,6 +268,7 @@ impl Peer {
         let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.peer_os.store(os_code(s.peer_os), Ordering::SeqCst);
         self.edge.store(edge_code(s.edge), Ordering::SeqCst);
+        self.wins_ties.store(s.wins_ties, Ordering::SeqCst);
         self.last_seq.store(0, Ordering::SeqCst);
         self.mark_udp_seen();
         self.motion_over_tcp.store(false, Ordering::SeqCst);
@@ -604,6 +617,10 @@ impl Peer {
         if !self.sharing.load(Ordering::SeqCst) {
             // Paused: hand control straight back so the other cursor is not left locked.
             send_tcp(&self.hook.lock().unwrap(), Msg::LeaveScreen { ratio });
+            return;
+        }
+        if ignores_enter(self.mode.load(Ordering::SeqCst), self.wins_ties.load(Ordering::SeqCst)) {
+            info!("both cursors crossed at the same moment: this side keeps control");
             return;
         }
         self.release_injected();
@@ -966,6 +983,18 @@ mod tests {
         let new = changed_desktop(&cur, two).expect("a second display was added");
         assert_eq!(new.screens.len(), 2);
         assert!(changed_desktop(&new, new.screens.clone()).is_none());
+    }
+
+    #[test]
+    fn simultaneous_crossing_has_exactly_one_winner() {
+        // Both sides forwarding and receiving EnterScreen: only the tie winner ignores it.
+        assert!(ignores_enter(FORWARDING, true));
+        assert!(!ignores_enter(FORWARDING, false));
+        // Without a conflict the request is always accepted.
+        for wins in [true, false] {
+            assert!(!ignores_enter(LOCAL, wins));
+            assert!(!ignores_enter(CONTROLLED, wins));
+        }
     }
 
     #[test]
