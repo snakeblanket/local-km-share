@@ -114,18 +114,28 @@ pub fn claim_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
 
 /// Makes the folders `comps` below `root` (those that exist already are fine, but a file
 /// or a symbolic link in the way is an error) and returns the innermost one.
+#[cfg(test)]
 pub fn ensure_subdir(root: &Path, comps: &[String]) -> io::Result<PathBuf> {
+    ensure_subdir_n(root, comps).map(|(p, _)| p)
+}
+
+/// Like `ensure_subdir`, and says how many folders it had to make.
+pub fn ensure_subdir_n(root: &Path, comps: &[String]) -> io::Result<(PathBuf, usize)> {
     let mut cur = root.to_path_buf();
+    let mut made = 0;
     for c in comps {
         cur.push(c);
         match std::fs::symlink_metadata(&cur) {
             Ok(m) if m.is_dir() => {}
             Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "not a folder")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir(&cur)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)?;
+                made += 1;
+            }
             Err(e) => return Err(e),
         }
     }
-    Ok(cur)
+    Ok((cur, made))
 }
 
 /// Names of files that are never sent along with a folder.
@@ -292,6 +302,16 @@ mod tests {
         assert!(p.is_dir());
         assert_eq!(ensure_subdir(&root, &["a".into(), "b".into()]).unwrap(), p, "existing folders are fine");
         assert_eq!(ensure_subdir(&root, &[]).unwrap(), root);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ensure_subdir_n_counts_the_folders_it_made() {
+        let root = test_dir("subdir-n");
+        let (p, n) = ensure_subdir_n(&root, &["a".into(), "b".into()]).unwrap();
+        assert_eq!((p, n), (root.join("a/b"), 2));
+        assert_eq!(ensure_subdir_n(&root, &["a".into(), "c".into(), "d".into()]).unwrap().1, 2, "a existed");
+        assert_eq!(ensure_subdir_n(&root, &["a".into(), "b".into()]).unwrap().1, 0);
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -4,7 +4,10 @@
 //! left out of folders, and the limits of a batch (`protocol::MAX_BATCH_*`) are checked here,
 //! before anything is offered to the other machine.
 
-use crate::protocol::{MAX_BATCH_BYTES, MAX_BATCH_DIRS, MAX_BATCH_FILES, MAX_FILE, MAX_PATH_DEPTH};
+use crate::protocol::{
+    MAX_BATCH_BYTES, MAX_BATCH_DIRS, MAX_BATCH_DIRS_TOTAL, MAX_BATCH_FILES, MAX_FILE, MAX_OFFER_DIR_BYTES,
+    MAX_PATH_DEPTH,
+};
 use crate::xfile::is_junk;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +30,9 @@ pub struct Scan {
     pub empty_dirs: Vec<String>,
     pub total: u64,
     pub skipped_links: u32,
+    /// Folders walked below the root, and the bytes of the empty-folder paths so far.
+    dirs_seen: usize,
+    dir_bytes: usize,
 }
 
 #[derive(Debug, PartialEq)]
@@ -44,6 +50,10 @@ pub struct Limits {
     pub bytes: u64,
     pub file: u64,
     pub depth: usize,
+    /// All folders, empty or not.
+    pub dirs_total: usize,
+    /// Bytes the empty-folder paths may add up to.
+    pub dir_bytes: usize,
 }
 
 impl Default for Limits {
@@ -54,6 +64,8 @@ impl Default for Limits {
             bytes: MAX_BATCH_BYTES,
             file: MAX_FILE,
             depth: MAX_PATH_DEPTH,
+            dirs_total: MAX_BATCH_DIRS_TOTAL,
+            dir_bytes: MAX_OFFER_DIR_BYTES,
         }
     }
 }
@@ -64,7 +76,15 @@ pub fn scan(paths: &[PathBuf], folder: bool) -> Result<Scan, ScanError> {
 }
 
 pub fn scan_with(paths: &[PathBuf], folder: bool, lim: Limits) -> Result<Scan, ScanError> {
-    let mut out = Scan { root: None, items: Vec::new(), empty_dirs: Vec::new(), total: 0, skipped_links: 0 };
+    let mut out = Scan {
+        root: None,
+        items: Vec::new(),
+        empty_dirs: Vec::new(),
+        total: 0,
+        skipped_links: 0,
+        dirs_seen: 0,
+        dir_bytes: 0,
+    };
     if folder {
         let dir = paths.first().ok_or(ScanError::Unreadable)?;
         if !std::fs::metadata(dir).map_err(|_| ScanError::Unreadable)?.is_dir() {
@@ -121,6 +141,10 @@ fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Scan, lim: &Limits) -> Re
                 return Err(ScanError::TooMany);
             }
             any = true;
+            out.dirs_seen += 1;
+            if out.dirs_seen > lim.dirs_total {
+                return Err(ScanError::TooMany);
+            }
             walk(&e.path(), &child, depth + 1, out, lim)?;
         } else if meta.is_file() && !is_junk(&name) {
             if depth + 1 > lim.depth {
@@ -132,6 +156,10 @@ fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Scan, lim: &Limits) -> Re
     }
     if !any && !rel.is_empty() {
         if out.empty_dirs.len() + 1 > lim.dirs {
+            return Err(ScanError::TooMany);
+        }
+        out.dir_bytes += rel.len() + 8;
+        if out.dir_bytes > lim.dir_bytes {
             return Err(ScanError::TooMany);
         }
         out.empty_dirs.push(rel.to_string());
@@ -269,6 +297,30 @@ mod tests {
         put(&d, "f/b", 6);
         let lim = Limits { bytes: 10, ..Limits::default() };
         assert_eq!(scan_with(&[d.join("f")], true, lim), Err(ScanError::TooLarge(String::new())));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_counts_every_folder_not_only_empty_ones() {
+        let d = test_dir("scan-alldirs");
+        put(&d, "f/a/1.txt", 1);
+        put(&d, "f/b/1.txt", 1);
+        put(&d, "f/c/1.txt", 1);
+        let lim = Limits { dirs_total: 2, ..Limits::default() };
+        assert_eq!(scan_with(&[d.join("f")], true, lim), Err(ScanError::TooMany));
+        let lim = Limits { dirs_total: 3, ..Limits::default() };
+        assert!(scan_with(&[d.join("f")], true, lim).is_ok());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_refuses_an_offer_that_would_not_fit_a_message() {
+        let d = test_dir("scan-offerbytes");
+        for i in 0..3 {
+            fs::create_dir_all(d.join(format!("f/{i}-{}", "x".repeat(20)))).unwrap();
+        }
+        let lim = Limits { dir_bytes: 50, ..Limits::default() };
+        assert_eq!(scan_with(&[d.join("f")], true, lim), Err(ScanError::TooMany));
         let _ = fs::remove_dir_all(d);
     }
 

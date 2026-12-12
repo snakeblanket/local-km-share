@@ -23,6 +23,10 @@ pub const MAX_BATCH_FILES: usize = 5_000;
 pub const MAX_BATCH_DIRS: usize = 5_000;
 pub const MAX_BATCH_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_PATH_DEPTH: usize = 32;
+/// Most folders (empty or not) a batch may make, and most bytes the empty-folder paths of
+/// an offer may add up to (so the offer always fits a message).
+pub const MAX_BATCH_DIRS_TOTAL: usize = MAX_BATCH_DIRS + MAX_BATCH_FILES;
+pub const MAX_OFFER_DIR_BYTES: usize = 1 << 20;
 /// A receiver drops an open batch after this long without any message of it.
 pub const BATCH_IDLE: Duration = Duration::from_secs(30);
 /// A sender waits this long for the answer to its `FilesOffer`.

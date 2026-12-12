@@ -11,7 +11,7 @@ use crate::blob::{spawn_send_file, BlobReceiver, RecvOutcome, SendEvent, SendHan
 use crate::ipc::{BatchResult, Event, FileDir, FileState};
 use crate::protocol::{
     is_file_id, BlobKind, Msg, BATCH_IDLE, BLOB_ACK_TIMEOUT, FILE_ID_BIT, MAX_BATCH_BYTES, MAX_BATCH_DIRS,
-    MAX_BATCH_FILES, MAX_FILE, OFFER_REPLY,
+    MAX_BATCH_DIRS_TOTAL, MAX_BATCH_FILES, MAX_FILE, MAX_OFFER_DIR_BYTES, OFFER_REPLY,
 };
 use crate::xfile;
 use crate::xscan::{self, Item, ScanError};
@@ -151,6 +151,8 @@ struct RecvBatch {
     /// Files started and bytes announced so far, against `count` and `total`.
     files: u32,
     bytes: u64,
+    /// Folders made so far, against `MAX_BATCH_DIRS_TOTAL`.
+    dirs: usize,
     ok: u32,
     failed: u32,
     saved: Option<PathBuf>,
@@ -475,7 +477,8 @@ impl Worker {
         if self.recv.is_some() || self.receiver.active_id().is_some() {
             return answer(false, Some("busy"));
         }
-        if count as usize > MAX_BATCH_FILES || empty_dirs.len() > MAX_BATCH_DIRS {
+        let dir_bytes: usize = empty_dirs.iter().map(|d| d.len() + 8).sum();
+        if count as usize > MAX_BATCH_FILES || empty_dirs.len() > MAX_BATCH_DIRS || dir_bytes > MAX_OFFER_DIR_BYTES {
             return answer(false, Some("too_many"));
         }
         if total > MAX_BATCH_BYTES {
@@ -503,11 +506,14 @@ impl Worker {
             }
             None => (None, String::new()),
         };
+        let mut made = 0;
         if let Some(rp) = &root_path {
             for d in &dirs {
-                if xfile::ensure_subdir(rp, d).is_err() {
+                let n = xfile::ensure_subdir_n(rp, d).map(|(_, n)| n);
+                made += n.as_ref().copied().unwrap_or(0);
+                if n.is_err() || made > MAX_BATCH_DIRS_TOTAL {
                     let _ = std::fs::remove_dir_all(rp); // made by us a moment ago: only our folders in it
-                    return answer(false, Some("disk"));
+                    return answer(false, Some(if n.is_err() { "disk" } else { "too_many" }));
                 }
             }
         }
@@ -520,6 +526,7 @@ impl Worker {
             total,
             files: 0,
             bytes: 0,
+            dirs: made,
             ok: 0,
             failed: 0,
             saved: None,
@@ -565,8 +572,17 @@ impl Worker {
                 return cancel(); // folders need a root
             }
         };
-        let target = match xfile::ensure_subdir(&base, &comps) {
-            Ok(t) => t,
+        let target = match xfile::ensure_subdir_n(&base, &comps) {
+            Ok((t, made)) => {
+                b.dirs += made;
+                if b.dirs > MAX_BATCH_DIRS_TOTAL {
+                    // A sender making this many folders is not sending a folder: drop it all.
+                    let _ = reply.send(Msg::FilesCancel { batch: b.id, reason: Some("too_many".into()) });
+                    cancel();
+                    return self.end_recv(BatchResult::Failed { reason: "too_many".into() }, 0);
+                }
+                t
+            }
             Err(e) => {
                 warn!("file transfer: cannot make the folder for {name}: {e}");
                 b.failed += 1;
@@ -1193,6 +1209,58 @@ mod tests {
         assert_eq!(r.offer(1, Some("f"), 1, 1, &[]), (false, Some("disk".into())));
     }
 
+    #[test]
+    fn an_offer_too_big_for_a_message_is_refused() {
+        let r = receiver("fx-offerbytes");
+        let long = "x".repeat(250);
+        let dirs: Vec<String> = (0..MAX_BATCH_DIRS).map(|i| format!("{i}{long}")).collect();
+        let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        assert_eq!(r.offer(1, Some("f"), 1, 1, &refs), (false, Some("too_many".into())));
+        assert!(std::fs::read_dir(&r.dir).unwrap().next().is_none());
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn an_offer_whose_empty_folders_would_make_too_many_folders_is_refused_and_cleaned_up() {
+        let r = receiver("fx-offerdirs");
+        // Short names, 32 levels each, all different: about 32 folders per entry.
+        let deep = |i: usize| format!("{i}{}", "/b".repeat(31));
+        let dirs: Vec<String> = (0..MAX_BATCH_DIRS).map(deep).collect();
+        let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        assert_eq!(r.offer(1, Some("f"), 1, 1, &refs), (false, Some("too_many".into())));
+        assert!(std::fs::read_dir(&r.dir).unwrap().next().is_none(), "what was made is removed again");
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn files_that_make_too_many_folders_end_the_batch() {
+        let r = receiver("fx-filedirs");
+        let n = MAX_BATCH_FILES as u32;
+        assert!(r.offer(1, Some("f"), n, n as u64, &[]).0);
+        let mut ended = false;
+        'files: for i in 0..n {
+            let id = FILE_ID_BIT | (i + 1);
+            r.start(i + 1, 1, &format!("{i}/y/z/f"), 1);
+            r.fs.blob_msg(Msg::BlobChunk { id, data: vec![1] }, r.reply.clone());
+            r.fs.blob_msg(Msg::BlobEnd { id }, r.reply.clone());
+            loop {
+                match msg(&r.replies) {
+                    Msg::BlobAck { received: 1, .. } => break,
+                    Msg::FilesCancel { reason: Some(why), .. } => {
+                        assert_eq!(why, "too_many");
+                        ended = true;
+                        break 'files;
+                    }
+                    Msg::BlobCancel { .. } => panic!("refused one file instead of the batch"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(ended, "the folder cap never applied");
+        assert_eq!(final_batch(&r.rx, 5).6, BatchResult::Failed { reason: "too_many".into() });
+        rm(&[&r.dir]);
+    }
+
     // ---- sending, against a receiver played by hand ----
 
     struct Send {
@@ -1416,9 +1484,11 @@ mod tests {
         };
         assert_eq!(next.1, "b");
         loop {
+            // (Leftovers of the first file's sender thread may still arrive: other ids.)
             match msg(&s.link) {
                 Msg::BlobChunk { .. } | Msg::BlobCancel { .. } => {}
-                Msg::BlobEnd { .. } => break,
+                Msg::BlobEnd { id } if id == next.0 => break,
+                Msg::BlobEnd { .. } => {}
                 other => panic!("unexpected {other:?}"),
             }
         }
@@ -1426,7 +1496,7 @@ mod tests {
         // (The first sender thread's own BlobCancel may still arrive.)
         let done = loop {
             match msg(&s.link) {
-                Msg::BlobCancel { .. } => {}
+                Msg::BlobCancel { .. } | Msg::BlobChunk { .. } | Msg::BlobEnd { .. } => {}
                 other => break other,
             }
         };
