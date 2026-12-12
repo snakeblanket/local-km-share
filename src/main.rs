@@ -19,6 +19,7 @@ mod protocol;
 mod secure;
 mod status;
 mod udpcrypt;
+mod update_sig;
 
 use anyhow::{Context, Result};
 use clap::Parser;

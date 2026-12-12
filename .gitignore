@@ -10,3 +10,4 @@ dist
 # Local release settings (signing identity, notary profile, Apple ID) and certificates
 scripts/release.local.env
 certs/
+/tools/*/target

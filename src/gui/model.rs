@@ -131,6 +131,8 @@ pub struct Model {
     pub error: Option<String>,
     /// A newer release found by the update check (set by the shell).
     pub update: Option<super::update::Release>,
+    /// The download of that release's package (set by the shell).
+    pub update_pkg: super::update::PkgState,
     /// Where a check the user asked for ([Check now]) stands (set by the shell).
     pub update_check: super::update::CheckState,
     pub log: VecDeque<String>,
@@ -171,6 +173,7 @@ impl Model {
             engine_running: false,
             error: None,
             update: None,
+            update_pkg: super::update::PkgState::None,
             update_check: super::update::CheckState::Idle,
             log: VecDeque::new(),
             repair: false,

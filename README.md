@@ -169,6 +169,8 @@ How to make the signed, notarized macOS DMG and the Windows exe is described in 
 
 Local KVM checks GitHub for a newer release about once a day (it sends a plain request to the GitHub API for the latest release of this repository, nothing else) and shows "Update available" in the menu when there is one. Turn it off with **Check for updates** in Settings > General, or press **Check now** there to check at once and see whether you have the latest version.
 
+When the release carries a package signed by the project's update key, the app also downloads it in the background (from this repository's releases only), checks the signature with the key built into the app, and the menu then offers **Update and restart**. Nothing is installed or restarted until you choose it. If the check fails, the file is not installed and the menu opens the release page as before. A version run from `target/` or ad-hoc signed cannot update itself.
+
 Set the log level with the environment variable `RUST_LOG=debug` (the engine log is shown on the Troubleshooting tab in Settings).
 
 ## Key mapping

@@ -28,6 +28,8 @@ pub enum TrayItem {
     Clipboard(bool),
     /// "Update available: {version}…": opens the release page.
     Update(String),
+    /// "Update and restart: {version}…": installs the downloaded, verified package.
+    Install(String),
     Settings,
     Quit,
     Separator,
@@ -80,7 +82,8 @@ pub fn tray_view(m: &Model, lang: Lang, now: Instant) -> TrayView {
         items.push(TrayItem::Clipboard(m.prefs.clipboard));
     }
     if let Some(u) = &m.update {
-        items.push(TrayItem::Update(u.version.clone()));
+        let ready = m.update_pkg == crate::gui::update::PkgState::Ready;
+        items.push(if ready { TrayItem::Install(u.version.clone()) } else { TrayItem::Update(u.version.clone()) });
     }
     items.push(TrayItem::Settings);
     items.push(TrayItem::Separator);
@@ -130,6 +133,7 @@ const ID_REPAIR: &str = "repair";
 const ID_SHARING: &str = "sharing";
 const ID_CLIPBOARD: &str = "clipboard";
 const ID_UPDATE: &str = "update";
+const ID_INSTALL: &str = "install";
 const ID_SETTINGS: &str = "settings";
 const ID_QUIT: &str = "quit";
 
@@ -147,6 +151,9 @@ fn build_menu(items: &[TrayItem], lang: Lang) -> Menu {
             }
             TrayItem::Update(version) => {
                 Box::new(MenuItem::with_id(ID_UPDATE, fill(T::MenuUpdate.s(lang), version), true, None))
+            }
+            TrayItem::Install(version) => {
+                Box::new(MenuItem::with_id(ID_INSTALL, fill(T::MenuInstall.s(lang), version), true, None))
             }
             TrayItem::Settings => Box::new(MenuItem::with_id(ID_SETTINGS, T::MenuSettings.s(lang), true, None)),
             TrayItem::Quit => Box::new(MenuItem::with_id(ID_QUIT, T::MenuQuit.s(lang), true, None)),
@@ -226,6 +233,14 @@ impl Tray {
                     });
                     let Some(v) = shown else { continue };
                     TrayItem::Update(v)
+                }
+                ID_INSTALL => {
+                    let shown = self.view.items.iter().find_map(|i| match i {
+                        TrayItem::Install(v) => Some(v.clone()),
+                        _ => None,
+                    });
+                    let Some(v) = shown else { continue };
+                    TrayItem::Install(v)
                 }
                 ID_QUIT => TrayItem::Quit,
                 ID_SHARING | ID_CLIPBOARD => {
@@ -324,12 +339,30 @@ mod tests {
     }
 
     #[test]
+    fn tray_offers_the_install_only_once_the_package_is_ready() {
+        use crate::gui::update::{PkgState, Release};
+        let mut m = running(None);
+        m.update = Some(Release { version: "v0.6.0".into(), url: "https://github.com/x".into(), package: None });
+        for state in [PkgState::None, PkgState::Downloading, PkgState::Installing] {
+            m.update_pkg = state;
+            let items = tray_view(&m, Ko, Instant::now()).items;
+            assert!(items.contains(&TrayItem::Update("v0.6.0".into())), "{state:?}");
+            assert!(!items.iter().any(|i| matches!(i, TrayItem::Install(_))), "{state:?}");
+        }
+        m.update_pkg = PkgState::Ready;
+        let items = tray_view(&m, Ko, Instant::now()).items;
+        assert!(items.contains(&TrayItem::Install("v0.6.0".into())));
+        assert!(!items.iter().any(|i| matches!(i, TrayItem::Update(_))), "one entry, not two");
+    }
+
+    #[test]
     fn tray_update_available() {
         let mut m = running(None);
         assert!(!tray_view(&m, Ko, Instant::now()).items.iter().any(|i| matches!(i, TrayItem::Update(_))));
         m.update = Some(crate::gui::update::Release {
             version: "v0.3.0".into(),
             url: "https://github.com/snakeblanket/local-km-share/releases/tag/v0.3.0".into(),
+            package: None,
         });
         let v = tray_view(&m, Ko, Instant::now());
         assert_eq!(
