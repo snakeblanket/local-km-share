@@ -29,6 +29,7 @@
 //! macOS backend marks them), so only real local input can take control back.
 
 use crate::clipboard::ClipSync;
+use crate::clipbundle::Bundle;
 use crate::config::Settings;
 use crate::conn::{Closer, EngineLink, SessionInfo};
 use crate::filexfer::FileSync;
@@ -319,6 +320,11 @@ impl Peer {
             Msg::Key { vk, down } => self.inject_key(vk, down),
             Msg::MouseButton { button, down } => self.inject_button(button, down),
             Msg::Clipboard { text } => self.clip.apply(text),
+            Msg::ClipboardRich { items } => {
+                if let Some(b) = Bundle::from_items(&items) {
+                    self.clip.apply_rich(b);
+                }
+            }
             Msg::BlobStart { .. }
             | Msg::BlobChunk { .. }
             | Msg::BlobAck { .. }

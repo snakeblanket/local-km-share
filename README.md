@@ -58,6 +58,7 @@ Settings are saved automatically: `config.toml` and the device key `identity.key
 - **Layout sync:** a layout changed while disconnected is sent to the other computer at the next connection. If both sides changed it, the layout of the computer with the smaller device ID wins. Reconnecting aligns both to the layout of the computer that asked to reconnect.
 - **Code guessing protection:** every failed attempt waits one second, and after 10 failed attempts in total while **Connect a new device** is open, the computer stops accepting requests on its own. Only a computer with **Connect a new device** open accepts requests; any other computer silently refuses them.
 - The GUI starts the same executable as its engine process (`local-kvm --supervised --config <path>`). The engine runs only in this form; there is no CLI mode.
+- **v8 does not talk to v7 or older.** Update both computers to the same version. If one side is older, they don't connect and the log says "peer runs an older version".
 - **v7 does not talk to v6 or older.** Update both computers to the same version. If one side is older, they don't connect and the log says "peer runs an older version".
 - **v6 does not talk to v5.** Update both computers to the same version. If one side is older, they don't connect and the log says "peer runs an older version". The v5 `role`/`peer` settings are ignored, so pair once after updating.
 
@@ -83,7 +84,7 @@ Each computer is always in one of three states.
 - **Using the Controlled computer's own mouse or keyboard** takes control back at once (moving the mouse 3 px or more, a click, a key press, a scroll). The other computer returns to Local.
 - Injected input is never mistaken for local input. Windows tells them apart by the OS injected flag, macOS by a marker on injected events (`kCGEventSourceUserData`). That is also why cursor injection on Windows uses `SendInput` (absolute coordinates) instead of `SetCursorPos`.
 - Key and button releases for keys or buttons pressed locally before the switch are passed through, not blocked, so no key stays stuck down.
-- Clipboard: when the cursor moves to the other computer, the clipboard text of the computer it leaves goes into the other computer's clipboard. Text is shared (up to 1 MiB, line endings converted for the OS: CRLF/LF), and so is an image such as a screenshot copied to the clipboard (as PNG, up to 16 MiB and 64 million pixels). An image is sent only when the clipboard holds no text. Input is not held up while an image is sent. To turn it off, set `clipboard = false` or turn off **Share clipboard** in the menu. The clipboard, too, is sent only over the encrypted channel.
+- Clipboard: when the cursor moves to the other computer, the clipboard text of the computer it leaves goes into the other computer's clipboard. Text is shared (up to 1 MiB, line endings converted for the OS: CRLF/LF), together with its formatting when the source provides it (HTML and RTF, from a web page, mail, Word or Pages; the formats travel together and the receiving app picks the one it knows; over 3 MiB in total only the text is sent). An image such as a screenshot copied to the clipboard is shared too (as PNG, up to 16 MiB and 64 million pixels). An image is sent only when the clipboard holds no text. Input is not held up while an image is sent. To turn it off, set `clipboard = false` or turn off **Share clipboard** in the menu. The clipboard, too, is sent only over the encrypted channel.
 - The emergency escape is `Ctrl+Alt+Shift+Q` (Control+Option+Shift+Q on a Mac) on the keyboard of the Forwarding computer. Control comes back at once and the other computer releases every pressed key and button.
 - If nothing arrives over TCP for 5 seconds or the connection drops, both sides return to Local and release injected keys and buttons. Of the two paired computers, the one with the smaller `device_id` reconnects every 2 seconds.
 
@@ -105,7 +106,9 @@ src/
   input.rs           Edge, RawEvent, HookHandler, emergency escape shortcut detection
   keymap.rs          Windows VK <-> macOS keycode table, modifier remapping, Korean/English and Hanja keys
   net.rs             encrypted TCP writer (with heartbeats)
-  clipboard.rs       clipboard (text and image) sharing worker
+  clipboard.rs       clipboard (text, formatting and image) sharing worker
+  clipbundle.rs      a clipboard item as it travels: text + HTML + RTF, limits, wire items
+  cliprtf.rs         RTF on the system clipboard (Windows, macOS)
   blob.rs            chunked transfers: windowed sender, receiver state machine
   filexfer.rs        file sending and receiving worker (own thread, ids with the top bit set)
   xfile.rs           where received files go: safe names, free names, Downloads folder
@@ -116,7 +119,7 @@ src/
   platform/macos.rs    CGEventTapCreate, CGEventCreate*Event + CGEventPost, Accessibility check
 ```
 
-### Protocol (v7)
+### Protocol (v8)
 
 Both sides listen on TCP and UDP 24800. A connection starts with a plaintext `Hello` exchange; every message after that is encrypted.
 
@@ -126,10 +129,10 @@ Both sides listen on TCP and UDP 24800. A connection starts with a plaintext `He
 | Plaintext | `Accepted` / `PairRejected` | The listener's answer. `PairRejected` if it isn't in pairing mode or doesn't trust the device |
 | Pairing | `PairSpake`, `PairSealed`, `PairFailed` | SPAKE2 with the 6-digit code; each side's device info is sealed under the key from the code and exchanged (at most 3 tries) |
 | Handshake | Noise `KK_25519_ChaChaPoly_BLAKE2s` | Authenticated with the static keys saved at pairing. The dialer is the initiator |
-| Encrypted TCP | `Heartbeat`, `EnterScreen`, `LeaveScreen`, `MouseButton`, `Key`, `ReleaseAll`, `Clipboard`, `UdpStatus`, `Motion` | Same meaning as in v5. Split into 64 KiB records (at most 4 MiB) |
+| Encrypted TCP | `Heartbeat`, `EnterScreen`, `LeaveScreen`, `MouseButton`, `Key`, `ReleaseAll`, `Clipboard`, `ClipboardRich{items}`, `UdpStatus`, `Motion` | Same meaning as in v5. Split into 64 KiB records (at most 4 MiB) |
 | Encrypted TCP | `SetLayout{edge}` | Where the other computer is, from the sender's view. The receiver stores the opposite side |
 | Encrypted TCP | `Unpair` | The sender forgets this device; the receiver forgets the sender too |
-| Encrypted TCP | `BlobStart{id, kind, len}`, `BlobChunk{id, data}`, `BlobAck{id, received}`, `BlobEnd{id}`, `BlobCancel{id}` | A chunked transfer (a clipboard image as PNG). Chunks are 32 KiB and at most 4 are unacknowledged, so keys and heartbeats queued behind them are not held up. One transfer per direction; a receiver refuses it while clipboard sharing is off or paused. `kind = File` is reserved and refused for now |
+| Encrypted TCP | `BlobStart{id, kind, len}`, `BlobChunk{id, data}`, `BlobAck{id, received}`, `BlobEnd{id}`, `BlobCancel{id}` | A chunked transfer (a clipboard image as PNG). Chunks are 32 KiB and at most 4 are unacknowledged, so keys and heartbeats queued behind them are not held up. One transfer per direction; a receiver refuses it while clipboard sharing is off or paused. `kind = File { name }` is a file (up to 256 MiB); its id has the top bit set, which tells it apart from the `Blob*` messages of an image |
 | UDP | `session \| seq \| ChaCha20-Poly1305` | Mouse movement/scroll. Keys derived from the handshake, new keys per session |
 | UDP | Encrypted packet with zero movement | Keepalive every second (keeps firewall state and confirms UDP arrives). Only authenticated packets count as UDP received |
 

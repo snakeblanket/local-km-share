@@ -8,12 +8,27 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-pub const VERSION: u8 = 7;
+pub const VERSION: u8 = 8;
 
 /// Largest TCP frame accepted; bounds the allocation a peer can cause.
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 /// Largest clipboard text that is shared (bytes of UTF-8).
 pub const MAX_CLIPBOARD: usize = 1024 * 1024;
+/// Largest total of a shared clipboard bundle (text, HTML and RTF); over this only the text
+/// is shared. Stays below `MAX_FRAME` with room for the message overhead.
+pub const MAX_CLIPBOARD_RICH: usize = 3 * 1024 * 1024;
+
+/// Format names of a `Msg::ClipboardRich` item.
+pub const FMT_TEXT: &str = "text";
+pub const FMT_HTML: &str = "html";
+pub const FMT_RTF: &str = "rtf";
+
+/// One format of a clipboard item: `FMT_TEXT` and `FMT_HTML` are UTF-8, `FMT_RTF` raw bytes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ClipItem {
+    pub format: String,
+    pub data: Vec<u8>,
+}
 
 /// Chunked transfers (`Msg::Blob*`): bytes per `BlobChunk`.
 pub const BLOB_CHUNK: usize = 32 * 1024;
@@ -191,6 +206,10 @@ pub enum Msg {
     BlobCancel {
         id: u32,
     },
+    /// Clipboard with formatting: the text plus HTML and/or RTF, as one item (v8).
+    ClipboardRich {
+        items: Vec<ClipItem>,
+    },
 }
 
 /// True if `seq` is newer than `last` (wrapping comparison).
@@ -338,6 +357,13 @@ mod tests {
             Msg::BlobAck { id: 7, received: 65_536 },
             Msg::BlobEnd { id: 7 },
             Msg::BlobCancel { id: 7 },
+            Msg::ClipboardRich {
+                items: vec![
+                    ClipItem { format: FMT_TEXT.into(), data: "한글 text".as_bytes().to_vec() },
+                    ClipItem { format: FMT_HTML.into(), data: b"<b>x</b>".to_vec() },
+                    ClipItem { format: FMT_RTF.into(), data: vec![0x7b, 0xff, 0x00, 0x7d] },
+                ],
+            },
         ];
         let mut buf = Vec::new();
         for m in &msgs {
@@ -385,6 +411,8 @@ mod tests {
             postcard::to_stdvec(&Msg::BlobStart { id: 0, kind: BlobKind::ClipboardImage, len: 0 }).unwrap()[0],
             18
         );
+        let cancel = postcard::to_stdvec(&Msg::BlobCancel { id: 0 }).unwrap()[0];
+        assert_eq!(postcard::to_stdvec(&Msg::ClipboardRich { items: vec![] }).unwrap()[0], cancel + 1);
     }
 
     #[test]
