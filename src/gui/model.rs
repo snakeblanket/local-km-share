@@ -124,6 +124,8 @@ pub struct Model {
     pub file_in: Option<FileStatus>,
     /// Where the last received file was saved.
     pub last_received: Option<PathBuf>,
+    /// News for the shell to show as OS notifications (`take_notices`).
+    notices: Vec<Notice>,
     pub screen: Screen,
     pub state: Option<State>,
     /// This device's (id, name), from `Ready`.
@@ -151,6 +153,26 @@ pub struct Model {
     /// The user already agreed to replace the stored peer in this pairing session (via
     /// `NewDevice` + confirm, or `Repair`); ends when the session ends.
     replace_ok: bool,
+}
+
+/// Something the user should hear about even with the tray hidden (an OS notification).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notice {
+    Received { name: String },
+    Failed { dir: FileDir, name: String, reason: String },
+}
+
+impl Notice {
+    /// The notification text.
+    pub fn text(&self, lang: Lang) -> String {
+        match self {
+            Notice::Received { name } => fill(T::FileReceived.s(lang), name),
+            Notice::Failed { dir, name, reason } => {
+                let failed = if *dir == FileDir::Send { T::FileSendFailed } else { T::FileReceiveFailed };
+                format!("{} · {}", fill(failed.s(lang), name), file_error(reason).s(lang))
+            }
+        }
+    }
 }
 
 /// How long a finished or failed file transfer stays in the tray.
@@ -223,6 +245,7 @@ impl Model {
             file_out: None,
             file_in: None,
             last_received: None,
+            notices: Vec::new(),
             log: VecDeque::new(),
             repair: false,
             find_since: None,
@@ -393,9 +416,16 @@ impl Model {
                     FileState::Done { path: Some(p) } => {
                         self.last_received = Some(PathBuf::from(p));
                         self.push_log(format!("received {name}: {p}"));
+                        self.notices.push(Notice::Received { name: name.clone() });
                     }
                     FileState::Done { path: None } => self.push_log(format!("sent {name}")),
-                    FileState::Failed { reason } => self.push_log(format!("file {name} failed: {reason}")),
+                    FileState::Failed { reason } => {
+                        self.push_log(format!("file {name} failed: {reason}"));
+                        // Pausing is the user's own doing: no news.
+                        if reason != "paused" {
+                            self.notices.push(Notice::Failed { dir, name: name.clone(), reason: reason.clone() });
+                        }
+                    }
                     FileState::Progress { .. } => {}
                 }
                 let slot = FileStatus { name, state, at: now };
@@ -624,6 +654,11 @@ impl Model {
     /// `TrustBroken` or `Status{NeedsRepair}` seen; cleared by `Paired`, `Unpaired` and `Ready`.
     pub fn needs_repair(&self) -> bool {
         self.repair
+    }
+
+    /// The notices raised since the last call, oldest first.
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        std::mem::take(&mut self.notices)
     }
 
     /// Forgets transfers that were still going (their result will not come).
@@ -1388,5 +1423,53 @@ mod tests {
         m.apply(file_ev(FileDir::Send, "b.pdf", FileState::Done { path: None }), t0);
         assert_eq!(m.last_received, Some(std::path::PathBuf::from("/d/a.pdf")), "sending does not replace it");
         assert!(m.log.iter().any(|l| l.contains("a.pdf")), "the log notes the received file");
+    }
+
+    #[test]
+    fn a_received_file_raises_one_notice() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        m.apply(file_ev(FileDir::Recv, "a.pdf", FileState::Progress { done: 1, total: 2 }), t0);
+        assert!(m.take_notices().is_empty(), "progress is not news");
+        m.apply(file_ev(FileDir::Recv, "a.pdf", FileState::Done { path: Some("/d/a.pdf".into()) }), t0);
+        assert_eq!(m.take_notices(), [Notice::Received { name: "a.pdf".into() }]);
+        assert!(m.take_notices().is_empty(), "taken once");
+    }
+
+    #[test]
+    fn a_finished_send_raises_no_notice() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        m.apply(file_ev(FileDir::Send, "a.pdf", FileState::Done { path: None }), t0);
+        assert!(m.take_notices().is_empty(), "the user started it and sees the tray line");
+    }
+
+    #[test]
+    fn failures_raise_a_notice_except_for_the_users_own_pause() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        let fail = |dir, reason: &str| file_ev(dir, "a.pdf", FileState::Failed { reason: reason.into() });
+        m.apply(fail(FileDir::Send, "too_large"), t0);
+        m.apply(fail(FileDir::Recv, "disk"), t0);
+        m.apply(fail(FileDir::Send, "paused"), t0);
+        m.apply(fail(FileDir::Recv, "paused"), t0);
+        assert_eq!(
+            m.take_notices(),
+            [
+                Notice::Failed { dir: FileDir::Send, name: "a.pdf".into(), reason: "too_large".into() },
+                Notice::Failed { dir: FileDir::Recv, name: "a.pdf".into(), reason: "disk".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn notice_texts_follow_the_language() {
+        use super::super::i18n::Lang::{En, Ko};
+        let got = Notice::Received { name: "문서.pdf".into() };
+        assert_eq!(got.text(Ko), "받았어요: 문서.pdf");
+        assert_eq!(got.text(En), "Received: 문서.pdf");
+        let bad = Notice::Failed { dir: FileDir::Send, name: "a".into(), reason: "too_large".into() };
+        assert_eq!(bad.text(Ko), "보내지 못함: a · 파일이 너무 커요 (최대 256MB)");
+        assert_eq!(bad.text(En), "Not sent: a · The file is too large (256 MB at most)");
     }
 }
