@@ -59,7 +59,15 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: 
 
 [Run]
 Filename: "{app}\local-kvm.exe"; Description: "{cm:LaunchProgram,Local KVM}"; Flags: nowait postinstall skipifsilent
+; The app updating itself runs this installer silently with /RELAUNCH=1 and wants to be back afterwards.
+Filename: "{app}\local-kvm.exe"; Flags: nowait runasoriginaluser; Check: RelaunchRequested
 
 [UninstallRun]
 ; Stop the app and its engine so their files can be removed.
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM local-kvm.exe"; Flags: runhidden; RunOnceId: "StopLocalKVM"
+
+[Code]
+function RelaunchRequested: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;

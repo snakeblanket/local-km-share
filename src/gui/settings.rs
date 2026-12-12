@@ -5,7 +5,7 @@ use super::model::{short_id, Action, Model, Screen, Tab};
 use super::sys;
 use super::theme::palette;
 use super::tray::header_text;
-use super::update::CheckState;
+use super::update::{CheckState, PkgState};
 use super::widgets::{danger, layout_canvas, primary, secondary, toggle};
 use crate::config::{Language, Prefs};
 use crate::input::{Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT};
@@ -43,6 +43,8 @@ pub struct SettingsUi {
     inset: Option<i32>,
     /// [Check now] was clicked; taken by the shell.
     check_now: bool,
+    /// [Update now] was clicked; taken by the shell.
+    install_now: bool,
     /// Since when the switch hotkey is being recorded (`None`: not recording).
     recording: Option<Instant>,
     /// Why the last recorded key combination was refused.
@@ -90,6 +92,11 @@ impl SettingsUi {
         }
         self.inset = None;
         (value != p.edge_inset).then(|| Prefs { edge_inset: value, ..p.clone() })
+    }
+
+    /// Whether [Update now] was clicked since the last call.
+    pub fn take_install_now(&mut self) -> bool {
+        std::mem::take(&mut self.install_now)
     }
 
     /// Whether [Check now] was clicked since the last call.
@@ -466,8 +473,23 @@ fn general(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi, out: &mut Ve
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(fill(T::UpdateAvailable.s(lang), &u.version)).color(c.ok));
-            if primary(ui, T::Download.s(lang)).clicked() {
-                sys::open_url(&u.url);
+            match m.update_pkg {
+                PkgState::Ready => {
+                    if primary(ui, T::UpdateNow.s(lang)).clicked() {
+                        st.install_now = true;
+                    }
+                }
+                PkgState::Installing => {
+                    ui.label(muted(ui, T::UpdateInstalling.s(lang)));
+                }
+                PkgState::Downloading => {
+                    ui.label(muted(ui, T::UpdateDownloading.s(lang)));
+                }
+                PkgState::None => {
+                    if primary(ui, T::Download.s(lang)).clicked() {
+                        sys::open_url(&u.url);
+                    }
+                }
             }
         });
     }

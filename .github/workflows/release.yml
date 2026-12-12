@@ -168,3 +168,36 @@ jobs:
           name: windows
           path: dist/LocalKVM-*-windows-x64*.exe
           if-no-files-found: error
+
+  sign:
+    name: Sign update files
+    needs: [macos, windows]
+    # Tag runs only: the key lives in the release environment, and a trial run keeps no release.
+    if: github.ref_type == 'tag' || github.event.inputs.tag != ''
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Sign the files the app installs and check the signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          # No key yet: the release is complete, but the app cannot install it by itself.
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "::warning::secret UPDATE_SIGNING_KEY is not set: the update files are not signed (docs/RELEASE.md)"
+            exit 0
+          fi
+          public=$(tr -d '[:space:]' < src/gui/update_key.hex)
+          [ ${#public} -eq 64 ] || { echo "::error::src/gui/update_key.hex is not a 64-digit public key"; exit 1; }
+          mkdir "$RUNNER_TEMP/update"
+          cd "$RUNNER_TEMP/update"
+          gh release download "$TAG" --pattern 'LocalKVM-*.dmg' --pattern 'LocalKVM-*-windows-x64-setup.exe'
+          [ "$(ls | wc -l)" -eq 2 ] || { echo "::error::expected the DMG and the setup exe on the release"; ls; exit 1; }
+          cd "$GITHUB_WORKSPACE"
+          cargo run --locked --example update_sign -- sign "$RUNNER_TEMP"/update/LocalKVM-*
+          cargo run --locked --example update_sign -- verify "$public" "$RUNNER_TEMP"/update/LocalKVM-*.dmg "$RUNNER_TEMP"/update/LocalKVM-*.exe
+          gh release upload "$TAG" "$RUNNER_TEMP"/update/*.sig --clobber

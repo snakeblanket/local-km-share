@@ -11,6 +11,7 @@ mod sys;
 mod theme;
 mod tray;
 mod update;
+mod updater;
 mod widgets;
 
 use crate::config::{self, Prefs, Settings};
@@ -171,6 +172,14 @@ struct App {
     update_check: Option<Receiver<update::Outcome>>,
     /// [Check now] was clicked: check at once, and report the result in the settings window.
     manual_update_check: bool,
+    /// The package of the newer release being downloaded and verified.
+    update_download: Option<Receiver<Result<PathBuf, String>>>,
+    /// The verified package, ready to install (the version it belongs to, its file).
+    update_file: Option<(String, PathBuf)>,
+    /// The version whose download was tried this run: a failed one is not retried in a loop.
+    update_tried: Option<String>,
+    /// The installer being prepared on a background thread (`Err`: the reason it failed).
+    update_install: Option<Receiver<Result<(), String>>>,
     /// The engine exited by itself; handled once the permission probe returns.
     exit_pending: bool,
     engine: Option<EngineProcess>,
@@ -222,6 +231,10 @@ impl App {
             last_update_check: None,
             update_check: None,
             manual_update_check: false,
+            update_download: None,
+            update_file: None,
+            update_tried: None,
+            update_install: None,
             exit_pending: false,
             engine: None,
             engine_gen: 0,
@@ -376,6 +389,9 @@ impl App {
             self.manual_update_check = false;
             self.model.update = None;
             self.model.update_check = update::CheckState::Idle;
+            self.update_download = None;
+            self.update_file = None;
+            self.model.update_pkg = update::PkgState::None;
             return;
         }
         if let Some(rx) = &self.update_check {
@@ -387,6 +403,7 @@ impl App {
                         update::Outcome::Newer(r) => {
                             self.model.update = Some(r);
                             self.model.update_check = update::CheckState::Idle;
+                            self.start_download();
                         }
                         update::Outcome::Current if manual => self.model.update_check = update::CheckState::Current,
                         update::Outcome::Failed if manual => self.model.update_check = update::CheckState::Failed,
@@ -414,6 +431,103 @@ impl App {
             });
             self.update_check = Some(rx);
         }
+    }
+
+    /// Starts downloading the newer release's package, when this build can install it: a
+    /// public key is built in, the release has a signed package for this system, and this
+    /// version was not tried yet.
+    fn start_download(&mut self) {
+        let (Some(key), Some(r)) = (updater::public_key(), self.model.update.clone()) else { return };
+        let Some(pkg) = r.package else { return };
+        if self.update_download.is_some()
+            || self.update_file.as_ref().is_some_and(|(v, _)| *v == r.version)
+            || self.update_tried.as_ref() == Some(&r.version)
+            || self.model.update_pkg == update::PkgState::Installing
+        {
+            return;
+        }
+        self.update_tried = Some(r.version.clone());
+        self.model.update_pkg = update::PkgState::Downloading;
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::fetch(&pkg, key, &updater::update_dir()));
+            ctx.request_repaint();
+        });
+        self.update_download = Some(rx);
+    }
+
+    /// Takes the result of a finished download or installer preparation.
+    fn poll_update_work(&mut self) {
+        if let Some(rx) = &self.update_download {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.update_download = None;
+                    let version = self.model.update.as_ref().map(|r| r.version.clone());
+                    match (result, version) {
+                        (Ok(file), Some(v)) => {
+                            self.model.push_log(format!("update {v} downloaded and verified"));
+                            self.update_file = Some((v, file));
+                            self.model.update_pkg = update::PkgState::Ready;
+                        }
+                        (Err(e), _) => {
+                            self.model.push_log(format!("update download failed: {e}"));
+                            self.model.update_pkg = update::PkgState::None;
+                        }
+                        (Ok(_), None) => self.model.update_pkg = update::PkgState::None,
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_download = None;
+                    self.model.update_pkg = update::PkgState::None;
+                }
+            }
+        }
+        if let Some(rx) = &self.update_install {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.update_install = None;
+                    self.quit();
+                }
+                Ok(Err(e)) => {
+                    self.update_install = None;
+                    self.model.push_log(format!("update install failed: {e}; opening the release page"));
+                    self.model.update_pkg = update::PkgState::None;
+                    self.update_file = None;
+                    if let Some(r) = &self.model.update {
+                        sys::open_url(&r.url);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_install = None;
+                    self.model.update_pkg = update::PkgState::None;
+                }
+            }
+        }
+    }
+
+    /// [Update now] / the tray's "Update and restart": installs the verified package (on a
+    /// background thread: the macOS copy takes seconds) and quits once the installer has it.
+    fn install_update(&mut self) {
+        if self.update_install.is_some() {
+            return;
+        }
+        let (Some(key), Some(r), Some((v, file))) =
+            (updater::public_key(), self.model.update.clone(), self.update_file.clone())
+        else {
+            return;
+        };
+        let Some(pkg) = r.package.filter(|_| v == r.version) else { return };
+        self.model.update_pkg = update::PkgState::Installing;
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::install(&file, &pkg, key));
+            ctx.request_repaint();
+        });
+        self.update_install = Some(rx);
     }
 
     /// [Check now]: check at once instead of waiting for the daily check; a check already
@@ -488,6 +602,7 @@ impl App {
                         sys::open_url(&u.url);
                     }
                 }
+                TrayItem::Install(_) => self.install_update(),
                 TrayItem::Settings => self.show_window(),
                 TrayItem::Quit => self.quit(),
                 TrayItem::Header(_) | TrayItem::Separator => {}
@@ -599,6 +714,7 @@ impl eframe::App for App {
         self.poll_engine();
         self.poll_probe();
         self.poll_update(now);
+        self.poll_update_work();
         let hidden = self.model.screen == Screen::Hidden;
         if !hidden {
             self.probe_every = PROBE_EVERY;
@@ -663,6 +779,9 @@ impl eframe::App for App {
         }
         if self.settings.take_check_now() {
             self.check_updates_now();
+        }
+        if self.settings.take_install_now() {
+            self.install_update();
         }
         if self.settings.take_restart() {
             self.restart_engine();
