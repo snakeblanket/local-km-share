@@ -26,7 +26,8 @@ impl Bundle {
         }
         self.html = self.html.filter(|h| !h.is_empty());
         self.rtf = self.rtf.filter(|r| !r.is_empty());
-        let total = self.text.len() + self.html.as_ref().map_or(0, |h| h.len()) + self.rtf.as_ref().map_or(0, |r| r.len());
+        let total =
+            self.text.len() + self.html.as_ref().map_or(0, |h| h.len()) + self.rtf.as_ref().map_or(0, |r| r.len());
         if total > MAX_CLIPBOARD_RICH {
             self.html = None;
             self.rtf = None;

@@ -207,7 +207,9 @@ pub enum Msg {
         id: u32,
     },
     /// Clipboard with formatting: the text plus HTML and/or RTF, as one item (v8).
-    ClipboardRich { items: Vec<ClipItem> },
+    ClipboardRich {
+        items: Vec<ClipItem>,
+    },
 }
 
 /// True if `seq` is newer than `last` (wrapping comparison).

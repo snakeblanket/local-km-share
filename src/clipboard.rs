@@ -9,8 +9,9 @@
 //! input hook) only queue commands.
 
 use crate::blob::{spawn_send, BlobReceiver, RecvOutcome, SendEvent, SendHandle};
+use crate::clipbundle::Bundle;
 use crate::clipimg::{self, Rgba};
-use crate::protocol::{BlobKind, Msg, Os, FILE_ID_BIT, MAX_CLIPBOARD, MAX_IMAGE_PNG};
+use crate::protocol::{BlobKind, Msg, Os, FILE_ID_BIT, MAX_CLIPBOARD, MAX_CLIPBOARD_RICH, MAX_IMAGE_PNG};
 use log::{debug, info, warn};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -188,9 +189,9 @@ fn worker(rx: Receiver<Cmd>) {
             Cmd::Push(link) => {
                 let text = cb.get_text().unwrap_or_default();
                 if !text.is_empty() {
-                    if let Some(text) = state.outgoing(text) {
-                        debug!("clipboard: sending {} bytes", text.len());
-                        let _ = link.send(Msg::Clipboard { text });
+                    if let Some(b) = state.outgoing(Bundle { text, ..Default::default() }) {
+                        debug!("clipboard: sending {} bytes", b.text.len());
+                        let _ = link.send(b.to_msg());
                     }
                     continue;
                 }
@@ -221,7 +222,7 @@ fn worker(rx: Receiver<Cmd>) {
                 match cb.set_text(text.clone()) {
                     Ok(()) => {
                         info!("clipboard: received {} bytes", text.len());
-                        state.received(text);
+                        state.received(Bundle { text, ..Default::default() });
                     }
                     Err(e) => warn!("clipboard: cannot set text: {e}"),
                 }
@@ -308,29 +309,32 @@ fn handle_blob(
 /// sent back and forth on every switch.
 #[derive(Default)]
 struct SyncState {
-    shared: Option<String>,
+    shared: Option<Bundle>,
     /// Hash of the image both sides are known to share (see `clipimg::hash`). At most one of
     /// `shared` and `shared_image` is set: the last thing shared wins.
     shared_image: Option<[u8; 32]>,
 }
 
 impl SyncState {
-    /// Returns the text to send, or `None` if it is empty, too large or already shared.
-    fn outgoing(&mut self, text: String) -> Option<String> {
-        if text.is_empty() || self.shared.as_deref() == Some(text.as_str()) {
+    /// Returns what to send (limits applied), or `None` if it is empty, too large for the
+    /// text limit or already shared. Formatting counts: the same text with other HTML is new.
+    fn outgoing(&mut self, b: Bundle) -> Option<Bundle> {
+        if b.text.len() > MAX_CLIPBOARD {
+            warn!("clipboard: {} bytes is over the {} byte limit, not shared", b.text.len(), MAX_CLIPBOARD);
+        }
+        let b = b.fit()?;
+        if self.shared.as_ref() == Some(&b) {
             return None;
         }
-        if text.len() > MAX_CLIPBOARD {
-            warn!("clipboard: {} bytes is over the {} byte limit, not shared", text.len(), MAX_CLIPBOARD);
-            return None;
-        }
-        self.shared = Some(text.clone());
+        self.shared = Some(b.clone());
         self.shared_image = None;
-        Some(text)
+        Some(b)
     }
 
-    fn received(&mut self, text: String) {
-        self.shared = Some(text);
+    /// The peer's bundle is on our clipboard now; pass what was read back from it, since the
+    /// system may have rewritten it and that form must not travel back.
+    fn received(&mut self, b: Bundle) {
+        self.shared = Some(b);
         self.shared_image = None;
     }
 
@@ -395,12 +399,12 @@ mod tests {
     #[test]
     fn text_and_image_dedup_do_not_interfere() {
         let mut s = SyncState::default();
-        assert_eq!(s.outgoing("a".into()), Some("a".into()));
+        assert_eq!(s.outgoing(tb("a")), Some(tb("a")));
         assert!(s.outgoing_image([1; 32]));
-        assert_eq!(s.outgoing("a".into()), Some("a".into()), "the image replaced the shared text");
+        assert_eq!(s.outgoing(tb("a")), Some(tb("a")), "the image replaced the shared text");
         assert!(s.outgoing_image([1; 32]), "and the text replaced the shared image");
         s.received_image([4; 32]);
-        assert_eq!(s.outgoing("a".into()), Some("a".into()));
+        assert_eq!(s.outgoing(tb("a")), Some(tb("a")));
     }
 
     fn transfers() -> Transfers {
@@ -551,12 +555,52 @@ mod tests {
     #[test]
     fn sends_only_changes() {
         let mut s = SyncState::default();
-        assert_eq!(s.outgoing("hi".into()), Some("hi".into()));
-        assert_eq!(s.outgoing("hi".into()), None); // unchanged
-        s.received("from peer".into());
-        assert_eq!(s.outgoing("from peer".into()), None); // peer already has it
-        assert_eq!(s.outgoing(String::new()), None);
-        assert_eq!(s.outgoing("x".repeat(MAX_CLIPBOARD + 1)), None);
-        assert_eq!(s.outgoing("new".into()), Some("new".into()));
+        assert_eq!(s.outgoing(tb("hi")), Some(tb("hi")));
+        assert_eq!(s.outgoing(tb("hi")), None); // unchanged
+        s.received(tb("from peer"));
+        assert_eq!(s.outgoing(tb("from peer")), None); // peer already has it
+        assert_eq!(s.outgoing(tb("")), None);
+        assert_eq!(s.outgoing(tb(&"x".repeat(MAX_CLIPBOARD + 1))), None);
+        assert_eq!(s.outgoing(tb("new")), Some(tb("new")));
+    }
+
+    fn tb(t: &str) -> Bundle {
+        Bundle { text: t.into(), ..Default::default() }
+    }
+
+    fn with_html(t: &str, h: &str) -> Bundle {
+        Bundle { text: t.into(), html: Some(h.into()), rtf: None }
+    }
+
+    #[test]
+    fn same_text_with_different_html_is_new() {
+        let mut s = SyncState::default();
+        assert!(s.outgoing(tb("a")).is_some());
+        assert!(s.outgoing(with_html("a", "<b>a</b>")).is_some(), "bold copy of the same words");
+        assert!(s.outgoing(with_html("a", "<i>a</i>")).is_some());
+    }
+
+    #[test]
+    fn identical_rich_bundle_is_not_resent() {
+        let mut s = SyncState::default();
+        assert!(s.outgoing(with_html("a", "<b>a</b>")).is_some());
+        assert_eq!(s.outgoing(with_html("a", "<b>a</b>")), None);
+    }
+
+    #[test]
+    fn oversize_formats_are_stripped_before_comparing() {
+        let mut s = SyncState::default();
+        let big = Bundle { text: "a".into(), html: Some("h".repeat(MAX_CLIPBOARD_RICH)), rtf: None };
+        assert_eq!(s.outgoing(big.clone()), Some(tb("a")), "only the text goes");
+        assert_eq!(s.outgoing(big), None, "and it is not sent again");
+    }
+
+    #[test]
+    fn received_readback_suppresses_the_echo() {
+        let mut s = SyncState::default();
+        let readback = with_html("a", "<html><body>a</body></html>"); // what the OS made of it
+        s.received(readback.clone());
+        assert_eq!(s.outgoing(readback), None, "the rewritten form is the shared one");
+        assert!(s.outgoing(with_html("a", "<b>a</b>")).is_some(), "the original form now counts as new");
     }
 }
