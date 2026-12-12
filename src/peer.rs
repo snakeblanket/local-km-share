@@ -319,6 +319,7 @@ impl Peer {
             Msg::Key { vk, down } => self.inject_key(vk, down),
             Msg::MouseButton { button, down } => self.inject_button(button, down),
             Msg::Clipboard { text } => self.clip.apply(text),
+            Msg::ClipboardRich { .. } => {} // wired up in the clipboard worker (next step)
             Msg::BlobStart { .. }
             | Msg::BlobChunk { .. }
             | Msg::BlobAck { .. }
