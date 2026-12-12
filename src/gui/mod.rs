@@ -728,6 +728,10 @@ impl eframe::App for App {
                 Incoming::Line(line) => self.model.push_log(line),
             }
         }
+        let lang = self.lang();
+        for notice in self.model.take_notices() {
+            sys::notify("Local KVM", &notice.text(lang));
+        }
         let cmds = self.model.take_commands();
         self.send(cmds);
 

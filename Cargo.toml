@@ -32,6 +32,7 @@ mdns-sd = "0.22.1"
 flume = { version = "0.12.0", default-features = false }
 sys-locale = "0.3"
 rfd = { version = "0.18", default-features = false }
+notify-rust = { version = "4", default-features = false }
 
 [build-dependencies]
 embed-resource = "3"
