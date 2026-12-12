@@ -339,6 +339,51 @@ fn signal(port: u16) -> bool {
     BufReader::new(s).read_line(&mut line).is_ok() && line.trim() == ACK
 }
 
+/// The id the app's notifications are shown under: the macOS bundle id, and on Windows the
+/// AppUserModelID registered by `reg_app_id_args`.
+const APP_ID: &str = "kr.bainble.lkvm";
+
+/// `reg` arguments that register `APP_ID` with the name "Local KVM" for toast notifications.
+/// Without a registered id Windows may drop the toast; this works for the installed app and
+/// for the portable exe alike (no shortcut needed).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn reg_app_id_args() -> Vec<String> {
+    let key = format!(r"HKCU\Software\Classes\AppUserModelId\{APP_ID}");
+    ["add", key.as_str(), "/v", "DisplayName", "/t", "REG_SZ", "/d", "Local KVM", "/f"].map(String::from).to_vec()
+}
+
+/// Shows an OS notification (a banner in the notification center / a toast). It runs on
+/// its own thread and only logs when it fails (for example a dev build outside an app
+/// bundle on macOS, or notifications turned off by the user).
+pub fn notify(title: &str, body: &str) {
+    let (title, body) = (title.to_string(), body.to_string());
+    let spawned = std::thread::Builder::new().name("notify".into()).spawn(move || show_notification(&title, &body));
+    if let Err(e) = spawned {
+        log::warn!("cannot show a notification: {e}");
+    }
+}
+
+fn show_notification(title: &str, body: &str) {
+    static SETUP: std::sync::Once = std::sync::Once::new();
+    SETUP.call_once(|| {
+        #[cfg(target_os = "macos")]
+        if let Err(e) = notify_rust::set_application(APP_ID) {
+            log::warn!("notifications will not carry the app's name: {e}");
+        }
+        #[cfg(windows)]
+        if !reg(&reg_app_id_args()).is_ok_and(|s| s.success()) {
+            log::warn!("cannot register the notification id");
+        }
+    });
+    let mut n = notify_rust::Notification::new();
+    n.summary(title).body(body);
+    #[cfg(windows)]
+    n.app_id(APP_ID);
+    if let Err(e) = n.show() {
+        log::warn!("cannot show a notification: {e}");
+    }
+}
+
 /// The one argument that makes Explorer select `path`: Explorer wants `/select,"<path>"`
 /// (the quotes around the path only), which Rust's own argument quoting does not produce.
 #[cfg(any(windows, test))]
@@ -406,6 +451,24 @@ pub fn copy_to_clipboard(text: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn app_id_registration_args() {
+        assert_eq!(
+            super::reg_app_id_args(),
+            [
+                "add",
+                r"HKCU\Software\Classes\AppUserModelId\kr.bainble.lkvm",
+                "/v",
+                "DisplayName",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "Local KVM",
+                "/f"
+            ]
+        );
+    }
+
     #[test]
     fn explorer_select_argument_quotes_the_path_itself() {
         use super::explorer_select_arg;
