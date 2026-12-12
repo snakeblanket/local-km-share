@@ -9,9 +9,9 @@ use crate::protocol::{BlobKind, Msg, BLOB_ACK_EVERY, BLOB_ACK_TIMEOUT, BLOB_CHUN
 use crate::xfile;
 use log::warn;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -226,6 +226,7 @@ pub struct SendHandle {
     events: Sender<SendEvent>,
     thread: JoinHandle<()>,
     completed: Arc<AtomicBool>,
+    sent: Arc<AtomicU64>,
 }
 
 impl SendHandle {
@@ -242,44 +243,88 @@ impl SendHandle {
     pub fn completed(&self) -> bool {
         self.completed.load(Ordering::SeqCst)
     }
+
+    /// Bytes handed to the link so far.
+    #[allow(dead_code)] // TEMP: used by the file worker
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::SeqCst)
+    }
+}
+
+/// What a sender reads its chunks from.
+enum Source {
+    Bytes(Vec<u8>),
+    /// A file read from its start, and the length it had when the transfer began.
+    File(fs::File, u64),
+}
+
+impl Source {
+    fn len(&self) -> u64 {
+        match self {
+            Source::Bytes(b) => b.len() as u64,
+            Source::File(_, len) => *len,
+        }
+    }
+
+    /// The next `n` bytes after the `sent` already read; an error if a file ended early.
+    fn next(&mut self, sent: u64, n: usize) -> std::io::Result<Vec<u8>> {
+        match self {
+            Source::Bytes(b) => Ok(b[sent as usize..sent as usize + n].to_vec()),
+            Source::File(f, _) => {
+                let mut buf = vec![0; n];
+                f.read_exact(&mut buf)?;
+                Ok(buf)
+            }
+        }
+    }
 }
 
 /// Sends `data` as transfer `id` over `link`: `BlobStart`, chunks, `BlobEnd`, with at most
 /// `BLOB_WINDOW_CHUNKS` chunks unacknowledged. Ends on completion, `SendEvent::Cancel`, no
 /// acknowledgement for `BLOB_ACK_TIMEOUT` (it then sends `BlobCancel`) or a closed `link`.
 pub fn spawn_send(id: u32, kind: BlobKind, data: Vec<u8>, link: Sender<Msg>) -> SendHandle {
-    spawn_send_with(id, kind, data, link, BLOB_ACK_TIMEOUT)
+    spawn_send_with(id, kind, Source::Bytes(data), link, BLOB_ACK_TIMEOUT)
 }
 
-fn spawn_send_with(id: u32, kind: BlobKind, data: Vec<u8>, link: Sender<Msg>, ack_timeout: Duration) -> SendHandle {
+/// Like `spawn_send`, for the file `file` of `len` bytes called `name`; it is read chunk by
+/// chunk. If the file turns out shorter than `len` the transfer is cancelled.
+#[allow(dead_code)] // TEMP: used by the file worker
+pub fn spawn_send_file(id: u32, name: String, file: fs::File, len: u64, link: Sender<Msg>) -> SendHandle {
+    spawn_send_with(id, BlobKind::File { name }, Source::File(file, len), link, BLOB_ACK_TIMEOUT)
+}
+
+fn spawn_send_with(id: u32, kind: BlobKind, src: Source, link: Sender<Msg>, ack_timeout: Duration) -> SendHandle {
     let (events, rx) = mpsc::channel();
     let completed = Arc::new(AtomicBool::new(false));
-    let done = completed.clone();
+    let sent = Arc::new(AtomicU64::new(0));
+    let (done, progress) = (completed.clone(), sent.clone());
     let thread = thread::Builder::new()
         .name("blob-send".into())
         .spawn(move || {
-            if run_send(id, kind, data, link, rx, ack_timeout) {
+            if run_send(id, kind, src, link, rx, ack_timeout, &progress) {
                 done.store(true, Ordering::SeqCst);
             }
         })
         .expect("spawning the blob sender thread");
-    SendHandle { events, thread, completed }
+    SendHandle { events, thread, completed, sent }
 }
 
 fn run_send(
     id: u32,
     kind: BlobKind,
-    data: Vec<u8>,
+    mut src: Source,
     link: Sender<Msg>,
     events: Receiver<SendEvent>,
     ack_timeout: Duration,
+    progress: &AtomicU64,
 ) -> bool {
-    if link.send(Msg::BlobStart { id, kind, len: data.len() as u64 }).is_err() {
+    let len = src.len();
+    if link.send(Msg::BlobStart { id, kind, len }).is_err() {
         return false;
     }
-    let window = BLOB_WINDOW_CHUNKS * BLOB_CHUNK;
-    let (mut sent, mut acked) = (0usize, 0usize);
-    while sent < data.len() {
+    let window = (BLOB_WINDOW_CHUNKS * BLOB_CHUNK) as u64;
+    let (mut sent, mut acked) = (0u64, 0u64);
+    while sent < len {
         let event = if sent - acked >= window {
             match events.recv_timeout(ack_timeout) {
                 Ok(e) => Some(e),
@@ -289,17 +334,26 @@ fn run_send(
             events.try_recv().ok()
         };
         match event {
-            Some(SendEvent::Ack(n)) => acked = acked.max(n as usize),
+            Some(SendEvent::Ack(n)) => acked = acked.max(n),
             Some(SendEvent::Cancel) => {
                 let _ = link.send(Msg::BlobCancel { id });
                 return false;
             }
             None => {
-                let end = (sent + BLOB_CHUNK).min(data.len());
-                if link.send(Msg::BlobChunk { id, data: data[sent..end].to_vec() }).is_err() {
+                let n = (len - sent).min(BLOB_CHUNK as u64) as usize;
+                let data = match src.next(sent, n) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        warn!("file transfer: cannot read the file: {e}");
+                        let _ = link.send(Msg::BlobCancel { id });
+                        return false;
+                    }
+                };
+                if link.send(Msg::BlobChunk { id, data }).is_err() {
                     return false;
                 }
-                sent = end;
+                sent += n as u64;
+                progress.store(sent, Ordering::SeqCst);
             }
         }
     }
@@ -396,7 +450,7 @@ mod tests {
     #[test]
     fn sender_ack_timeout_cancels() {
         let (tx, rx) = mpsc::channel();
-        let h = spawn_send_with(1, IMG, data(10), tx, Duration::from_millis(50));
+        let h = spawn_send_with(1, IMG, Source::Bytes(data(10)), tx, Duration::from_millis(50));
         assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobStart { .. })));
         for _ in 0..BLOB_WINDOW_CHUNKS {
             assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobChunk { .. })));
@@ -624,5 +678,95 @@ mod tests {
         let mut r = file_receiver(&dir, 100);
         assert_eq!(r.on_start(1, file("a"), 10, Instant::now()), RecvOutcome::Cancel);
         assert_eq!(r.active_id(), None);
+    }
+
+    /// A temporary file holding `data(chunks)` plus `extra` bytes.
+    fn temp_file(chunks: usize, extra: usize) -> (std::path::PathBuf, std::fs::File, u64) {
+        let dir = crate::xfile::test_dir("send-src");
+        let mut bytes = data(chunks);
+        bytes.extend((0..extra).map(|i| i as u8));
+        let path = dir.join("src.bin");
+        std::fs::write(&path, &bytes).unwrap();
+        (dir, std::fs::File::open(&path).unwrap(), bytes.len() as u64)
+    }
+
+    #[test]
+    fn file_source_sends_the_same_bytes_as_memory() {
+        let (dir, f, len) = temp_file(5, 100);
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_send_file(1, "a.bin".into(), f, len, tx);
+        let (mut got, mut chunks) = (Vec::new(), 0);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(2)).expect("sender stalled") {
+                Msg::BlobStart { kind, len: l, .. } => {
+                    assert_eq!(kind, BlobKind::File { name: "a.bin".into() });
+                    assert_eq!(l, len);
+                }
+                Msg::BlobChunk { data, .. } => {
+                    got.extend_from_slice(&data);
+                    chunks += 1;
+                    if chunks % BLOB_ACK_EVERY == 0 {
+                        h.event(SendEvent::Ack(got.len() as u64));
+                    }
+                }
+                Msg::BlobEnd { .. } => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let mut want = data(5);
+        want.extend((0..100).map(|i| i as u8));
+        assert_eq!(got, want);
+        assert!(wait_finished(&h) && h.completed());
+        assert_eq!(h.sent(), len);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_source_respects_window() {
+        let (dir, f, len) = temp_file(10, 0);
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_send_file(1, "a".into(), f, len, tx);
+        assert_eq!(first_window(&rx), BLOB_WINDOW_CHUNKS);
+        assert_eq!(h.sent(), (BLOB_WINDOW_CHUNKS * BLOB_CHUNK) as u64);
+        h.event(SendEvent::Cancel);
+        assert!(wait_finished(&h));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_source_that_shrinks_cancels() {
+        let (dir, f, len) = temp_file(1, 10);
+        let (tx, rx) = mpsc::channel();
+        // Claims 4 chunks more than the file has.
+        let h = spawn_send_file(1, "a".into(), f, len + 4 * BLOB_CHUNK as u64, tx);
+        let mut chunks = 0;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(2)).expect("no BlobCancel") {
+                Msg::BlobStart { .. } => {}
+                Msg::BlobChunk { .. } => {
+                    chunks += 1;
+                    if chunks % BLOB_ACK_EVERY == 0 {
+                        h.event(SendEvent::Ack(u64::MAX));
+                    }
+                }
+                Msg::BlobCancel { id } => {
+                    assert_eq!(id, 1);
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(wait_finished(&h));
+        assert!(!h.completed());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sent_counts_bytes_of_memory_sends() {
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_send(1, IMG, data(10), tx);
+        assert_eq!(first_window(&rx), BLOB_WINDOW_CHUNKS);
+        assert_eq!(h.sent(), (BLOB_WINDOW_CHUNKS * BLOB_CHUNK) as u64);
+        h.event(SendEvent::Cancel);
     }
 }
