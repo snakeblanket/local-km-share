@@ -20,6 +20,8 @@ mod secure;
 mod status;
 mod udpcrypt;
 mod update_sig;
+#[allow(dead_code)] // TEMP: used by the receiver and the file worker in the next tasks
+mod xfile;
 
 use anyhow::{Context, Result};
 use clap::Parser;

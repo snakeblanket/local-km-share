@@ -6,6 +6,11 @@
 //! it messages and sends whatever it answers.
 
 use crate::protocol::{BlobKind, Msg, BLOB_ACK_EVERY, BLOB_ACK_TIMEOUT, BLOB_CHUNK, BLOB_STALL, BLOB_WINDOW_CHUNKS};
+use crate::xfile;
+use log::warn;
+use std::fs;
+use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -28,15 +33,38 @@ pub enum RecvOutcome {
     Ack(u64),
     /// The transfer is complete.
     Done(Completed),
+    /// A file is complete: it was saved as `path` (`name` is the file name it ended up with).
+    FileDone { name: String, path: PathBuf, len: u64 },
     /// Send `Msg::BlobCancel` for the transfer in question; the receiver already dropped it.
     Cancel,
+}
+
+/// Where the bytes of a transfer go.
+enum Sink {
+    Memory(Vec<u8>),
+    /// A file being received into the temporary `tmp`, which is deleted when this is dropped
+    /// unless `finish` took it.
+    File {
+        file: fs::File,
+        tmp: Option<PathBuf>,
+        name: String,
+    },
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        if let Sink::File { tmp: Some(tmp), .. } = self {
+            let _ = fs::remove_file(tmp);
+        }
+    }
 }
 
 struct Incoming {
     id: u32,
     kind: BlobKind,
     len: u64,
-    data: Vec<u8>,
+    sink: Sink,
+    received: u64,
     chunks: usize,
     last: Instant,
 }
@@ -44,39 +72,84 @@ struct Incoming {
 /// Receives one transfer at a time.
 pub struct BlobReceiver {
     max_len: u64,
+    /// Where files are received to; without it a `BlobKind::File` is refused.
+    file_dir: Option<PathBuf>,
     cur: Option<Incoming>,
 }
 
 impl BlobReceiver {
-    /// `max_len`: the largest transfer accepted (bytes).
+    /// A receiver of in-memory transfers (images); files are refused. `max_len`: the largest
+    /// transfer accepted (bytes).
     pub fn new(max_len: u64) -> BlobReceiver {
-        BlobReceiver { max_len, cur: None }
+        BlobReceiver { max_len, file_dir: None, cur: None }
+    }
+
+    /// A receiver that also takes files, saved in `dir`.
+    #[allow(dead_code)] // TEMP: used by the file worker
+    pub fn with_files(max_len: u64, dir: PathBuf) -> BlobReceiver {
+        BlobReceiver { max_len, file_dir: Some(dir), cur: None }
     }
 
     pub fn active_id(&self) -> Option<u32> {
         self.cur.as_ref().map(|c| c.id)
     }
 
+    #[allow(dead_code)] // TEMP: used by the file worker
+    /// The file being received: `(id, name, bytes received, total bytes)`.
+    pub fn progress(&self) -> Option<(u32, String, u64, u64)> {
+        let c = self.cur.as_ref()?;
+        match &c.sink {
+            Sink::File { name, .. } => Some((c.id, name.clone(), c.received, c.len)),
+            Sink::Memory(_) => None,
+        }
+    }
+
     pub fn on_start(&mut self, id: u32, kind: BlobKind, len: u64, now: Instant) -> RecvOutcome {
-        // Files are not accepted yet; a second transfer must not disturb the running one.
-        if matches!(kind, BlobKind::File { .. }) || len > self.max_len || self.cur.is_some() {
+        // A second transfer must not disturb the running one.
+        if len > self.max_len || self.cur.is_some() {
             return RecvOutcome::Cancel;
         }
-        self.cur = Some(Incoming { id, kind, len, data: Vec::new(), chunks: 0, last: now });
+        let sink = match &kind {
+            BlobKind::ClipboardImage => Sink::Memory(Vec::new()),
+            BlobKind::File { name } => {
+                let Some(dir) = &self.file_dir else { return RecvOutcome::Cancel };
+                let tmp = xfile::temp_path(dir, id);
+                match fs::File::create(&tmp) {
+                    Ok(file) => Sink::File { file, tmp: Some(tmp), name: name.clone() },
+                    Err(e) => {
+                        warn!("file transfer: cannot create {}: {e}", tmp.display());
+                        return RecvOutcome::Cancel;
+                    }
+                }
+            }
+        };
+        self.cur = Some(Incoming { id, kind, len, sink, received: 0, chunks: 0, last: now });
         RecvOutcome::None
     }
 
     pub fn on_chunk(&mut self, id: u32, data: &[u8], now: Instant) -> RecvOutcome {
         let Some(cur) = self.cur.as_mut().filter(|c| c.id == id) else { return RecvOutcome::None };
-        if cur.data.len() as u64 + data.len() as u64 > cur.len {
+        if cur.received + data.len() as u64 > cur.len {
             self.cur = None;
             return RecvOutcome::Cancel;
         }
-        cur.data.extend_from_slice(data);
+        let written = match &mut cur.sink {
+            Sink::Memory(buf) => {
+                buf.extend_from_slice(data);
+                Ok(())
+            }
+            Sink::File { file, .. } => file.write_all(data),
+        };
+        if let Err(e) = written {
+            warn!("file transfer: write failed: {e}");
+            self.cur = None;
+            return RecvOutcome::Cancel;
+        }
+        cur.received += data.len() as u64;
         cur.chunks += 1;
         cur.last = now;
         if cur.chunks % BLOB_ACK_EVERY == 0 {
-            RecvOutcome::Ack(cur.data.len() as u64)
+            RecvOutcome::Ack(cur.received)
         } else {
             RecvOutcome::None
         }
@@ -86,12 +159,36 @@ impl BlobReceiver {
         if self.cur.as_ref().map(|c| c.id) != Some(id) {
             return RecvOutcome::None;
         }
-        let cur = self.cur.take().expect("checked above");
-        if cur.data.len() as u64 == cur.len {
-            RecvOutcome::Done(Completed { kind: cur.kind, data: cur.data })
-        } else {
-            RecvOutcome::Cancel
+        let mut cur = self.cur.take().expect("checked above");
+        if cur.received != cur.len {
+            return RecvOutcome::Cancel;
         }
+        if let Sink::Memory(data) = &mut cur.sink {
+            return RecvOutcome::Done(Completed { kind: cur.kind.clone(), data: std::mem::take(data) });
+        }
+        match self.finish_file(cur.sink, cur.len) {
+            Ok(done) => done,
+            Err(e) => {
+                warn!("file transfer: cannot save the file: {e}");
+                RecvOutcome::Cancel
+            }
+        }
+    }
+
+    /// Gives the finished temporary file its final, free name.
+    fn finish_file(&self, mut sink: Sink, len: u64) -> std::io::Result<RecvOutcome> {
+        let dir = self.file_dir.as_ref().expect("a file sink exists only with a directory");
+        let Sink::File { file, tmp, name } = &mut sink else { unreachable!("checked by the caller") };
+        file.flush()?;
+        let tmp_path = tmp.clone().expect("not finished yet");
+        let path = xfile::claim_final(dir, &xfile::sanitize_name(name))?;
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        *tmp = None; // moved: nothing for `Drop` to delete
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok(RecvOutcome::FileDone { name, path, len })
     }
 
     pub fn on_cancel(&mut self, id: u32) {
@@ -399,6 +496,133 @@ mod tests {
         assert_eq!(r.active_id(), None);
         r.on_start(2, IMG, 10, t0);
         r.reset();
+        assert_eq!(r.active_id(), None);
+    }
+
+    fn file(name: &str) -> BlobKind {
+        BlobKind::File { name: name.into() }
+    }
+
+    fn file_receiver(dir: &std::path::Path, max: u64) -> BlobReceiver {
+        BlobReceiver::with_files(max, dir.to_path_buf())
+    }
+
+    fn left_in(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<_> =
+            std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn file_receive_writes_to_disk_and_renames_on_end() {
+        let dir = crate::xfile::test_dir("recv-ok");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 10 * BLOB_CHUNK as u64));
+        assert_eq!(r.on_start(1, file("문서.pdf"), 3 * BLOB_CHUNK as u64, now), RecvOutcome::None);
+        assert_eq!(left_in(&dir).len(), 1, "a temporary file while receiving");
+        for i in 0..3 {
+            r.on_chunk(1, &chunk(i), now);
+        }
+        assert_eq!(r.progress(), Some((1, "문서.pdf".to_string(), 3 * BLOB_CHUNK as u64, 3 * BLOB_CHUNK as u64)));
+        match r.on_end(1) {
+            RecvOutcome::FileDone { name, path, len } => {
+                assert_eq!(name, "문서.pdf");
+                assert_eq!(len, 3 * BLOB_CHUNK as u64);
+                let got = std::fs::read(&path).unwrap();
+                assert_eq!(got.len(), 3 * BLOB_CHUNK);
+                assert_eq!(got[BLOB_CHUNK], 1);
+            }
+            other => panic!("expected FileDone, got {other:?}"),
+        }
+        assert_eq!(left_in(&dir), ["문서.pdf"], "no temporary file is left");
+        assert_eq!(r.progress(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_unsafe_name_stays_in_dir() {
+        let dir = crate::xfile::test_dir("recv-name");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        r.on_start(1, file("../evil"), 3, now);
+        r.on_chunk(1, &[1, 2, 3], now);
+        match r.on_end(1) {
+            RecvOutcome::FileDone { path, .. } => assert_eq!(path.parent().unwrap(), dir),
+            other => panic!("expected FileDone, got {other:?}"),
+        }
+        assert_eq!(left_in(&dir), ["evil"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_same_name_gets_a_number() {
+        let dir = crate::xfile::test_dir("recv-twice");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        for id in 1..=2 {
+            r.on_start(id, file("a.txt"), 1, now);
+            r.on_chunk(id, &[9], now);
+            assert!(matches!(r.on_end(id), RecvOutcome::FileDone { .. }));
+        }
+        assert_eq!(left_in(&dir), ["a (1).txt", "a.txt"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_over_len_cancels_and_removes_temp() {
+        let dir = crate::xfile::test_dir("recv-over");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        r.on_start(1, file("a"), 10, now);
+        assert_eq!(r.on_chunk(1, &[0; 6], now), RecvOutcome::None);
+        assert_eq!(r.on_chunk(1, &[0; 6], now), RecvOutcome::Cancel);
+        assert!(left_in(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_short_end_cancels_and_removes_temp() {
+        let dir = crate::xfile::test_dir("recv-short");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        r.on_start(1, file("a"), 10, now);
+        r.on_chunk(1, &[0; 4], now);
+        assert_eq!(r.on_end(1), RecvOutcome::Cancel);
+        assert!(left_in(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_cancel_stall_and_reset_remove_temp() {
+        let dir = crate::xfile::test_dir("recv-drop");
+        let (t0, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        r.on_start(1, file("a"), 10, t0);
+        r.on_cancel(1);
+        assert!(left_in(&dir).is_empty(), "cancel");
+        r.on_start(2, file("a"), 10, t0);
+        assert_eq!(r.check_stall(t0 + BLOB_STALL + Duration::from_secs(1)), Some(2));
+        assert!(left_in(&dir).is_empty(), "stall");
+        r.on_start(3, file("a"), 10, t0);
+        r.reset();
+        assert!(left_in(&dir).is_empty(), "reset");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_rejects_over_max_and_second_start() {
+        let dir = crate::xfile::test_dir("recv-limits");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        assert_eq!(r.on_start(1, file("a"), 101, now), RecvOutcome::Cancel);
+        assert!(left_in(&dir).is_empty());
+        assert_eq!(r.on_start(2, file("a"), 50, now), RecvOutcome::None);
+        assert_eq!(r.on_start(3, file("b"), 10, now), RecvOutcome::Cancel);
+        assert_eq!(r.active_id(), Some(2));
+        assert_eq!(left_in(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_into_a_missing_dir_cancels() {
+        let dir = crate::xfile::test_dir("recv-gone");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut r = file_receiver(&dir, 100);
+        assert_eq!(r.on_start(1, file("a"), 10, Instant::now()), RecvOutcome::Cancel);
         assert_eq!(r.active_id(), None);
     }
 }
