@@ -37,6 +37,9 @@ pub enum RecvOutcome {
     FileDone { name: String, path: PathBuf, len: u64 },
     /// Send `Msg::BlobCancel` for the transfer in question; the receiver already dropped it.
     Cancel,
+    /// Like `Cancel`, because the file could not be written or saved (disk full, folder
+    /// missing, name taken by something else).
+    SaveFailed,
 }
 
 /// Where the bytes of a transfer go.
@@ -112,11 +115,12 @@ impl BlobReceiver {
             BlobKind::File { name } => {
                 let Some(dir) = &self.file_dir else { return RecvOutcome::Cancel };
                 let tmp = xfile::temp_path(dir, id);
-                match fs::File::create(&tmp) {
-                    Ok(file) => Sink::File { file, tmp: Some(tmp), name: name.clone() },
+                // `create_new`: never write through an existing file or a symlink.
+                match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                    Ok(file) => Sink::File { file, tmp: Some(tmp), name: xfile::sanitize_name(name) },
                     Err(e) => {
                         warn!("file transfer: cannot create {}: {e}", tmp.display());
-                        return RecvOutcome::Cancel;
+                        return RecvOutcome::SaveFailed;
                     }
                 }
             }
@@ -141,7 +145,7 @@ impl BlobReceiver {
         if let Err(e) = written {
             warn!("file transfer: write failed: {e}");
             self.cur = None;
-            return RecvOutcome::Cancel;
+            return RecvOutcome::SaveFailed;
         }
         cur.received += data.len() as u64;
         cur.chunks += 1;
@@ -168,7 +172,7 @@ impl BlobReceiver {
             Ok(done) => done,
             Err(e) => {
                 warn!("file transfer: cannot save the file: {e}");
-                RecvOutcome::Cancel
+                RecvOutcome::SaveFailed
             }
         }
     }
@@ -321,7 +325,7 @@ fn run_send(
     let window = (BLOB_WINDOW_CHUNKS * BLOB_CHUNK) as u64;
     let (mut sent, mut acked) = (0u64, 0u64);
     while sent < len {
-        let event = if sent - acked >= window {
+        let event = if sent.saturating_sub(acked) >= window {
             match events.recv_timeout(ack_timeout) {
                 Ok(e) => Some(e),
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => Some(SendEvent::Cancel),
@@ -672,7 +676,7 @@ mod tests {
         let dir = crate::xfile::test_dir("recv-gone");
         let _ = std::fs::remove_dir_all(&dir);
         let mut r = file_receiver(&dir, 100);
-        assert_eq!(r.on_start(1, file("a"), 10, Instant::now()), RecvOutcome::Cancel);
+        assert_eq!(r.on_start(1, file("a"), 10, Instant::now()), RecvOutcome::SaveFailed);
         assert_eq!(r.active_id(), None);
     }
 
@@ -764,5 +768,41 @@ mod tests {
         assert_eq!(first_window(&rx), BLOB_WINDOW_CHUNKS);
         assert_eq!(h.sent(), (BLOB_WINDOW_CHUNKS * BLOB_CHUNK) as u64);
         h.event(SendEvent::Cancel);
+    }
+
+    #[test]
+    fn file_receive_progress_shows_the_sanitized_name() {
+        let dir = crate::xfile::test_dir("recv-progress-name");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        r.on_start(1, file("../../etc/x\n"), 10, now);
+        assert_eq!(r.progress().map(|p| p.1), Some("x_".to_string()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_never_writes_through_an_existing_temp_file() {
+        let dir = crate::xfile::test_dir("recv-existing-temp");
+        let tmp = crate::xfile::temp_path(&dir, 1);
+        std::fs::write(&tmp, b"keep").unwrap();
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        assert_eq!(r.on_start(1, file("a"), 10, now), RecvOutcome::SaveFailed);
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"keep", "the existing file is untouched");
+        assert_eq!(r.active_id(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ack_beyond_what_was_sent_does_not_panic() {
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_send(1, IMG, data(10), tx);
+        h.event(SendEvent::Ack(u64::MAX));
+        let mut ended = false;
+        while let Ok(m) = rx.recv_timeout(Duration::from_secs(2)) {
+            if matches!(m, Msg::BlobEnd { .. }) {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended && wait_finished(&h) && h.completed(), "the sender must keep going");
     }
 }

@@ -339,7 +339,13 @@ fn signal(port: u16) -> bool {
     BufReader::new(s).read_line(&mut line).is_ok() && line.trim() == ACK
 }
 
-/// Opens `url` in the default browser (macOS `open`, Windows ShellExecuteW "open").
+/// The one argument that makes Explorer select `path`: Explorer wants `/select,"<path>"`
+/// (the quotes around the path only), which Rust's own argument quoting does not produce.
+#[cfg(any(windows, test))]
+fn explorer_select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", path.display())
+}
+
 /// Shows `path` in Finder / Explorer (selected, in its folder).
 pub fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "macos")]
@@ -350,10 +356,11 @@ pub fn reveal_in_file_manager(path: &Path) {
     }
     #[cfg(windows)]
     {
-        // `/select,<path>` is one argument for Explorer; no shell is involved.
-        let mut arg = std::ffi::OsString::from("/select,");
-        arg.push(path);
-        if let Err(e) = std::process::Command::new("explorer.exe").arg(arg).spawn() {
+        use std::os::windows::process::CommandExt;
+        // `raw_arg`: the argument is passed exactly as built; no shell is involved.
+        let mut cmd = std::process::Command::new("explorer.exe");
+        cmd.raw_arg(explorer_select_arg(path));
+        if let Err(e) = cmd.spawn() {
             log::warn!("cannot show {}: {e}", path.display());
         }
     }
@@ -363,6 +370,7 @@ pub fn reveal_in_file_manager(path: &Path) {
     }
 }
 
+/// Opens `url` in the default browser (macOS `open`, Windows ShellExecuteW "open").
 pub fn open_url(url: &str) {
     #[cfg(target_os = "macos")]
     {
@@ -398,6 +406,17 @@ pub fn copy_to_clipboard(text: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explorer_select_argument_quotes_the_path_itself() {
+        use super::explorer_select_arg;
+        use std::path::Path;
+        assert_eq!(
+            explorer_select_arg(Path::new(r"C:\Users\a\Downloads\report (1).pdf")),
+            r#"/select,"C:\Users\a\Downloads\report (1).pdf""#
+        );
+        assert_eq!(explorer_select_arg(Path::new(r"C:\a,b\c.txt")), r#"/select,"C:\a,b\c.txt""#);
+    }
+
     use super::*;
     use std::path::Path;
     use std::time::Duration;

@@ -282,6 +282,7 @@ impl Peer {
         *self.udp_rx.lock().unwrap() = Some(UdpRx { ip: s.udp_dest.ip(), session: s.session, key: s.keys.recv });
         self.clip.reset();
         self.files.abort("cancelled");
+        self.files.set_side(s.wins_ties);
         // Displays may have been plugged in or rearranged since the last connection.
         self.refresh_displays();
         if let Ok(a) = s.udp.local_addr() {

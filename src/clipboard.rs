@@ -293,7 +293,7 @@ fn handle_blob(
             let _ = reply.send(Msg::BlobCancel { id });
         }
         // This receiver takes no files (see `BlobReceiver::new`).
-        RecvOutcome::FileDone { .. } => {}
+        RecvOutcome::FileDone { .. } | RecvOutcome::SaveFailed => {}
         RecvOutcome::Done(done) => match apply(&done.data) {
             Ok(hash) => {
                 info!("clipboard: received an image ({} bytes as PNG)", done.data.len());
