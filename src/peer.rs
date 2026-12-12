@@ -310,6 +310,12 @@ impl Peer {
             Msg::Key { vk, down } => self.inject_key(vk, down),
             Msg::MouseButton { button, down } => self.inject_button(button, down),
             Msg::Clipboard { text } => self.clip.apply(text),
+            // Wired to the clipboard worker in a later task.
+            Msg::BlobStart { .. }
+            | Msg::BlobChunk { .. }
+            | Msg::BlobAck { .. }
+            | Msg::BlobEnd { .. }
+            | Msg::BlobCancel { .. } => {}
             Msg::Motion { dx, dy, scroll_x, scroll_y } => {
                 if self.controlled() {
                     self.apply_motion(dx, dy, scroll_x, scroll_y);

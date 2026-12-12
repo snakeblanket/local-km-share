@@ -6,13 +6,46 @@
 use crate::input::{Button, Edge};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
+use std::time::Duration;
 
-pub const VERSION: u8 = 6;
+pub const VERSION: u8 = 7;
 
 /// Largest TCP frame accepted; bounds the allocation a peer can cause.
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 /// Largest clipboard text that is shared (bytes of UTF-8).
 pub const MAX_CLIPBOARD: usize = 1024 * 1024;
+
+/// Chunked transfers (`Msg::Blob*`): bytes per `BlobChunk`.
+#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
+pub const BLOB_CHUNK: usize = 32 * 1024;
+/// A sender keeps at most this many unacknowledged chunks in flight, so input messages
+/// queued behind them wait for one window at most.
+#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
+pub const BLOB_WINDOW_CHUNKS: usize = 4;
+/// The receiver acknowledges every this many chunks.
+#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
+pub const BLOB_ACK_EVERY: usize = 2;
+/// Largest PNG of a shared clipboard image.
+#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
+pub const MAX_IMAGE_PNG: usize = 16 * 1024 * 1024;
+/// Largest decoded clipboard image (width x height).
+#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
+pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+/// A receiver drops a transfer that gets no chunk for this long.
+#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
+pub const BLOB_STALL: Duration = Duration::from_secs(15);
+/// A sender drops a transfer whose window stays full without an acknowledgement this long.
+#[allow(dead_code)] // TEMP(image-clipboard): used by later tasks
+pub const BLOB_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What a chunked transfer carries.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum BlobKind {
+    /// The sender's clipboard image, as PNG.
+    ClipboardImage,
+    /// A file (not accepted yet: a receiver answers `BlobCancel`).
+    File { name: String },
+}
 
 /// Operating system of a peer; modifier keys are swapped only when the two sides differ.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +164,30 @@ pub enum Msg {
     },
     /// Encrypted session: the sender forgot this device; the receiver forgets the sender too.
     Unpair,
+    /// Chunked transfer `id` of `len` bytes starts. Only one runs per direction.
+    BlobStart {
+        id: u32,
+        kind: BlobKind,
+        len: u64,
+    },
+    /// Up to `BLOB_CHUNK` bytes of transfer `id`, in order.
+    BlobChunk {
+        id: u32,
+        data: Vec<u8>,
+    },
+    /// Receiver -> sender: `received` bytes of `id` have arrived in total.
+    BlobAck {
+        id: u32,
+        received: u64,
+    },
+    /// Sender -> receiver: all bytes of `id` were sent.
+    BlobEnd {
+        id: u32,
+    },
+    /// Either way: transfer `id` is abandoned (refused, failed, timed out or switched off).
+    BlobCancel {
+        id: u32,
+    },
 }
 
 /// True if `seq` is newer than `last` (wrapping comparison).
@@ -264,6 +321,12 @@ mod tests {
             Msg::PairSealed { nonce: [9; 12], ct: vec![4, 5] },
             Msg::PairFailed,
             Msg::Clipboard { text: "한글 ✓\n".repeat(20_000) }, // > 64 KiB: needs the u32 length
+            Msg::BlobStart { id: 7, kind: BlobKind::ClipboardImage, len: 123_456 },
+            Msg::BlobStart { id: 8, kind: BlobKind::File { name: "문서.pdf".into() }, len: 1 },
+            Msg::BlobChunk { id: 7, data: vec![1; BLOB_CHUNK] },
+            Msg::BlobAck { id: 7, received: 65_536 },
+            Msg::BlobEnd { id: 7 },
+            Msg::BlobCancel { id: 7 },
         ];
         let mut buf = Vec::new();
         for m in &msgs {
@@ -292,6 +355,25 @@ mod tests {
             assert_eq!(&read_msg_buf(&mut cur, &mut rbuf).unwrap(), m);
             assert!(rbuf.capacity() <= KEEP_CAPACITY);
         }
+    }
+
+    #[test]
+    fn blob_chunk_fits_in_a_frame() {
+        let mut out = Vec::new();
+        encode_msg(&Msg::BlobChunk { id: 1, data: vec![0xAB; BLOB_CHUNK] }, &mut out).unwrap();
+        assert!(out.len() < 64 * 1024, "a chunk frame is {} bytes", out.len());
+        assert!(out.len() > BLOB_CHUNK);
+    }
+
+    #[test]
+    fn blob_variants_are_appended() {
+        // postcard numbers enum variants in declaration order: the new ones must come last.
+        assert_eq!(postcard::to_stdvec(&Msg::Clipboard { text: String::new() }).unwrap()[0], 8);
+        assert_eq!(postcard::to_stdvec(&Msg::Unpair).unwrap()[0], 17);
+        assert_eq!(
+            postcard::to_stdvec(&Msg::BlobStart { id: 0, kind: BlobKind::ClipboardImage, len: 0 }).unwrap()[0],
+            18
+        );
     }
 
     #[test]
