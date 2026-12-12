@@ -57,6 +57,7 @@ macOS는 메뉴 막대, Windows는 트레이의 아이콘으로 열고, 창을 �
 - **배치 동기화:** 연결이 끊긴 동안 바꾼 배치는 다음에 연결될 때 상대에 전해집니다. 양쪽이 모두 바꿨다면 기기 ID가 작은 쪽의 배치를 따릅니다. 다시 연결하면 요청한 쪽의 배치를 기준으로 맞춥니다.
 - **코드 추측 방지:** 실패한 시도마다 1초씩 기다리고, **새 기기 연결**을 연 동안 실패한 시도가 모두 10번이면 연결 요청 받기를 스스로 닫습니다. 요청은 **새 기기 연결**이 열려 있는 컴퓨터만 받고, 그렇지 않은 컴퓨터는 아무것도 띄우지 않고 거절합니다.
 - GUI는 같은 실행 파일을 엔진 프로세스(`local-kvm --supervised --config <경로>`)로 띄웁니다. 엔진은 이 형태로만 실행되며 CLI 모드는 없습니다.
+- **v8은 v7 이하와 통신하지 않습니다.** 양쪽 모두 같은 버전으로 업데이트하세요. 한쪽이 옛 버전이면 연결되지 않고 로그에 "peer runs an older version"이 남습니다.
 - **v7은 v6 이하와 통신하지 않습니다.** 양쪽 모두 같은 버전으로 업데이트하세요. 한쪽이 옛 버전이면 연결되지 않고 로그에 "peer runs an older version"이 남습니다.
 - **v6는 v5와 통신하지 않습니다.** 양쪽 모두 같은 버전으로 업데이트하세요. 한쪽이 옛 버전이면 연결되지 않고 로그에 "peer runs an older version"이 남습니다. v5의 `role`/`peer` 설정은 무시되므로 업데이트 후 한 번 연결해야 합니다.
 
@@ -82,7 +83,7 @@ macOS는 메뉴 막대, Windows는 트레이의 아이콘으로 열고, 창을 �
 - **Controlled 상태에서 그 컴퓨터의 마우스/키보드를 직접 쓰면** 즉시 제어권을 되찾습니다(마우스 3px 이상 이동, 클릭, 키 누름, 스크롤). 상대는 Local로 돌아갑니다.
 - 직접 주입한 입력은 로컬 입력으로 오인하지 않습니다. Windows는 OS의 injected 플래그로, macOS는 주입 이벤트에 붙인 표식(`kCGEventSourceUserData`)으로 구분합니다. 그래서 Windows의 커서 주입도 `SetCursorPos` 대신 `SendInput`(절대 좌표)을 씁니다.
 - 전환 전에 로컬에서 눌린 키나 버튼의 UP은 막지 않고 통과시킵니다(키가 눌린 채로 남는 것을 방지).
-- 클립보드: 커서가 다른 컴퓨터로 넘어갈 때 떠나는 쪽의 클립보드 텍스트를 상대 클립보드에 넣습니다. 텍스트(최대 1 MiB, 줄바꿈은 OS에 맞게 CRLF/LF로 변환)와, 클립보드에 복사한 스크린샷 같은 이미지(PNG, 최대 16 MiB·6400만 픽셀)를 공유합니다. 이미지는 클립보드에 텍스트가 없을 때만 보냅니다. 이미지를 보내는 동안에도 입력은 밀리지 않습니다. 끄려면 `clipboard = false` 또는 메뉴의 **클립보드 공유**를 끕니다. 클립보드도 암호화된 채널로만 전송됩니다.
+- 클립보드: 커서가 다른 컴퓨터로 넘어갈 때 떠나는 쪽의 클립보드 텍스트를 상대 클립보드에 넣습니다. 텍스트(최대 1 MiB, 줄바꿈은 OS에 맞게 CRLF/LF로 변환)는 원본이 제공하면 서식(HTML, RTF; 웹페이지, 메일, Word, Pages 등)과 함께 공유합니다(형식들이 함께 전달되고 받는 앱이 아는 형식을 고름. 합쳐서 3 MiB를 넘으면 텍스트만 보냄). 클립보드에 복사한 스크린샷 같은 이미지(PNG, 최대 16 MiB·6400만 픽셀)를 공유합니다. 이미지는 클립보드에 텍스트가 없을 때만 보냅니다. 이미지를 보내는 동안에도 입력은 밀리지 않습니다. 끄려면 `clipboard = false` 또는 메뉴의 **클립보드 공유**를 끕니다. 클립보드도 암호화된 채널로만 전송됩니다.
 - 긴급 탈출은 Forwarding 중인 컴퓨터의 키보드에서 `Ctrl+Alt+Shift+Q`(Mac은 Control+Option+Shift+Q)입니다. 제어권이 즉시 돌아오고 상대는 눌린 키/버튼을 모두 해제합니다.
 - 5초 동안 TCP로 아무것도 오지 않거나 연결이 끊기면 양쪽 모두 Local로 돌아가고 주입한 키/버튼을 해제합니다. 페어링된 두 컴퓨터 중 `device_id`가 작은 쪽이 2초마다 재접속합니다.
 
@@ -104,7 +105,9 @@ src/
   input.rs           Edge, RawEvent, HookHandler, 긴급 탈출 단축키 판정
   keymap.rs          Windows VK <-> macOS keycode 표, 수식키 리맵, 한/영·한자 키
   net.rs             암호화 TCP writer(하트비트 포함)
-  clipboard.rs       클립보드(텍스트·이미지) 공유 워커
+  clipboard.rs       클립보드(텍스트·서식·이미지) 공유 워커
+  clipbundle.rs      전송되는 클립보드 항목: 텍스트 + HTML + RTF, 상한, 와이어 항목
+  cliprtf.rs         시스템 클립보드의 RTF(Windows, macOS)
   blob.rs            조각 전송: 창을 두는 송신기, 수신 상태 머신
   filexfer.rs        파일 보내기·받기 워커(전용 스레드, 최상위 비트가 켜진 id)
   xfile.rs           받은 파일의 위치: 안전한 이름, 빈 이름 찾기, 다운로드 폴더
@@ -115,7 +118,7 @@ src/
   platform/macos.rs    CGEventTapCreate, CGEventCreate*Event + CGEventPost, Accessibility 확인
 ```
 
-### 프로토콜 (v7)
+### 프로토콜 (v8)
 
 양쪽 모두 TCP와 UDP 24800에서 기다립니다. 연결은 평문 `Hello` 교환으로 시작하고, 그 뒤의 모든 메시지는 암호화됩니다.
 
@@ -125,7 +128,7 @@ src/
 | 평문 | `Accepted` / `PairRejected` | 받는 쪽의 답. 페어링 모드가 아니거나 신뢰하지 않는 기기면 `PairRejected` |
 | 페어링 | `PairSpake`, `PairSealed`, `PairFailed` | 6자리 코드로 SPAKE2, 서로의 기기 정보를 코드에서 나온 키로 봉인해 교환 (최대 3회) |
 | 핸드셰이크 | Noise `KK_25519_ChaChaPoly_BLAKE2s` | 페어링 때 저장한 서로의 고정 키로 인증. 거는 쪽이 initiator |
-| 암호화 TCP | `Heartbeat`, `EnterScreen`, `LeaveScreen`, `MouseButton`, `Key`, `ReleaseAll`, `Clipboard`, `UdpStatus`, `Motion` | v5와 같은 의미. 64 KiB 단위 레코드로 나눠 보냄(최대 4 MiB) |
+| 암호화 TCP | `Heartbeat`, `EnterScreen`, `LeaveScreen`, `MouseButton`, `Key`, `ReleaseAll`, `Clipboard`, `ClipboardRich{items}`, `UdpStatus`, `Motion` | v5와 같은 의미. 64 KiB 단위 레코드로 나눠 보냄(최대 4 MiB) |
 | 암호화 TCP | `SetLayout{edge}` | 보낸 쪽 기준 상대 위치. 받는 쪽은 반대쪽을 저장 |
 | 암호화 TCP | `Unpair` | 보낸 쪽이 이 기기를 잊음. 받는 쪽도 잊음 |
 | 암호화 TCP | `BlobStart{id, kind, len}`, `BlobChunk{id, data}`, `BlobAck{id, received}`, `BlobEnd{id}`, `BlobCancel{id}` | 조각 전송(클립보드 이미지를 PNG로). 조각은 32 KiB이고 확인 응답 없는 조각은 최대 4개라서, 뒤에 줄 선 키 입력과 하트비트가 밀리지 않음. 방향당 한 건이며, 이미지는 클립보드 공유가 꺼져 있거나 일시 중지이면, 파일은 일시 중지일 때만 받는 쪽이 거절. `kind = File { name }`은 파일(최대 256 MiB)이며, 그 id는 최상위 비트가 켜져 있어 이미지의 `Blob*` 메시지와 구분됨 |
