@@ -83,18 +83,19 @@ pub fn claim_final(dir: &Path, name: &str) -> io::Result<PathBuf> {
 }
 
 /// The path components of a relative path from the other machine (`/` separated), each
-/// made safe with `sanitize_name`; `None` if the path is empty, has an empty, `.` or `..`
-/// component, a backslash or colon, or is deeper than `MAX_PATH_DEPTH`.
+/// made safe with `sanitize_name` (which also turns colons into underscores; a backslash is
+/// turned into one here, so it never splits a name); `None` if the path is empty, has an
+/// empty, `.` or `..` component, or is deeper than `MAX_PATH_DEPTH`.
 pub fn safe_components(rel: &str) -> Option<Vec<String>> {
     let parts: Vec<&str> = rel.split('/').collect();
     if parts.len() > crate::protocol::MAX_PATH_DEPTH {
         return None;
     }
-    let bad = |p: &&str| p.is_empty() || *p == "." || *p == ".." || p.contains(['\\', ':']);
+    let bad = |p: &&str| p.is_empty() || *p == "." || *p == "..";
     if parts.iter().any(bad) {
         return None;
     }
-    Some(parts.iter().map(|p| sanitize_name(p)).collect())
+    Some(parts.iter().map(|p| sanitize_name(&p.replace('\\', "_"))).collect())
 }
 
 /// Creates a folder called `name` in `parent`, or `name (1)`, `name (2)`... if that is
@@ -239,7 +240,7 @@ mod tests {
 
     #[test]
     fn safe_components_rejects_traversal_and_odd_paths() {
-        for bad in ["", "..", "a/../b", "../a", "/abs/x", "C:/x", "a\\b", "a//b", "a/./b", "a/", "."] {
+        for bad in ["", "..", "a/../b", "../a", "/abs/x", "a//b", "a/./b", "a/", "."] {
             assert_eq!(safe_components(bad), None, "{bad:?}");
         }
         let deep = vec!["d"; crate::protocol::MAX_PATH_DEPTH + 1].join("/");
@@ -248,6 +249,18 @@ mod tests {
         assert_eq!(safe_components(&ok).map(|v| v.len()), Some(crate::protocol::MAX_PATH_DEPTH));
         assert_eq!(safe_components("a/b/c.txt"), Some(vec!["a".into(), "b".into(), "c.txt".into()]));
         assert_eq!(safe_components("사진 폴더/문서.pdf"), Some(vec!["사진 폴더".into(), "문서.pdf".into()]));
+    }
+
+    #[test]
+    fn colons_and_backslashes_are_replaced_not_refused() {
+        // macOS stores a Finder name "2026/12/13 회의.pdf" with colons.
+        assert_eq!(safe_components("2026:12:13 회의.pdf"), Some(vec!["2026_12_13 회의.pdf".into()]));
+        assert_eq!(safe_components("a\\b/c"), Some(vec!["a_b".into(), "c".into()]));
+        assert_eq!(
+            safe_components("C:/x"),
+            Some(vec!["C_".into(), "x".into()]),
+            "a drive letter is just a folder name"
+        );
     }
 
     #[test]

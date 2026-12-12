@@ -233,6 +233,8 @@ pub struct SendHandle {
     events: Sender<SendEvent>,
     thread: JoinHandle<()>,
     completed: Arc<AtomicBool>,
+    /// The file could not be read to its end (it shrank or vanished).
+    read_failed: Arc<AtomicBool>,
     sent: Arc<AtomicU64>,
 }
 
@@ -249,6 +251,12 @@ impl SendHandle {
     /// gave up (cancelled, timed out or the link closed): the data did not arrive.
     pub fn completed(&self) -> bool {
         self.completed.load(Ordering::SeqCst)
+    }
+
+    /// True if the sender gave up because the file could not be read to its end, as opposed
+    /// to a link that stopped answering: only that one file is lost.
+    pub fn read_failed(&self) -> bool {
+        self.read_failed.load(Ordering::SeqCst)
     }
 
     /// Bytes handed to the link so far.
@@ -302,18 +310,20 @@ fn spawn_send_with(id: u32, kind: BlobKind, src: Source, link: Sender<Msg>, ack_
     let (events, rx) = mpsc::channel();
     let completed = Arc::new(AtomicBool::new(false));
     let sent = Arc::new(AtomicU64::new(0));
-    let (done, progress) = (completed.clone(), sent.clone());
+    let read_failed = Arc::new(AtomicBool::new(false));
+    let (done, progress, unreadable) = (completed.clone(), sent.clone(), read_failed.clone());
     let thread = thread::Builder::new()
         .name("blob-send".into())
         .spawn(move || {
-            if run_send(id, kind, src, link, rx, ack_timeout, &progress) {
+            if run_send(id, kind, src, link, rx, ack_timeout, &progress, &unreadable) {
                 done.store(true, Ordering::SeqCst);
             }
         })
         .expect("spawning the blob sender thread");
-    SendHandle { events, thread, completed, sent }
+    SendHandle { events, thread, completed, read_failed, sent }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_send(
     id: u32,
     kind: BlobKind,
@@ -322,6 +332,7 @@ fn run_send(
     events: Receiver<SendEvent>,
     ack_timeout: Duration,
     progress: &AtomicU64,
+    unreadable: &AtomicBool,
 ) -> bool {
     let len = src.len();
     if link.send(Msg::BlobStart { id, kind, len }).is_err() {
@@ -350,6 +361,7 @@ fn run_send(
                     Ok(d) => d,
                     Err(e) => {
                         warn!("file transfer: cannot read the file: {e}");
+                        unreadable.store(true, Ordering::SeqCst);
                         let _ = link.send(Msg::BlobCancel { id });
                         return false;
                     }
@@ -763,7 +775,17 @@ mod tests {
         }
         assert!(wait_finished(&h));
         assert!(!h.completed());
+        assert!(h.read_failed(), "a file that ended early is told from a link that gave up");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cancelled_or_unacknowledged_send_is_not_a_read_failure() {
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_send_with(1, IMG, Source::Bytes(vec![0; 10 * BLOB_CHUNK]), tx, Duration::from_millis(100));
+        while rx.recv_timeout(Duration::from_secs(2)).is_ok() {}
+        assert!(wait_finished(&h));
+        assert!(!h.completed() && !h.read_failed(), "no acknowledgement: it gave up, the file is fine");
     }
 
     #[test]

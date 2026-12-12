@@ -308,7 +308,7 @@ impl Worker {
             let Some(b) = self.send.as_mut() else { return };
             if let Some(at) = b.offered_at {
                 if at.elapsed() > self.offer_reply {
-                    let _ = b.link.send(Msg::FilesCancel { batch: b.id });
+                    let _ = b.link.send(Msg::FilesCancel { batch: b.id, reason: Some("timeout".into()) });
                     return self.end_send(BatchResult::Failed { reason: "timeout".into() });
                 }
                 return;
@@ -334,11 +334,18 @@ impl Worker {
                         b.ok += 1;
                         b.cur = None;
                     }
+                    Some(false) if o.handle.read_failed() => {
+                        // The file shrank or vanished (the sender thread told the receiver):
+                        // only this file is lost.
+                        warn!("file transfer: {} could not be read to its end, skipped", o.name);
+                        b.failed += 1;
+                        b.cur = None;
+                    }
                     Some(false) => {
                         // The link gave up on the file: nothing is getting through.
                         let o = b.cur.take().expect("checked above");
                         let _ = b.link.send(Msg::BlobCancel { id: o.id });
-                        let _ = b.link.send(Msg::FilesCancel { batch: b.id });
+                        let _ = b.link.send(Msg::FilesCancel { batch: b.id, reason: Some("timeout".into()) });
                         return self.end_send(BatchResult::Failed { reason: "timeout".into() });
                     }
                 }
@@ -433,12 +440,17 @@ impl Worker {
                     self.end_recv(BatchResult::Done { path: None }, failed);
                 }
             }
-            Msg::FilesCancel { batch } => {
+            Msg::FilesCancel { batch, reason } => {
+                // No reason or "cancelled": a user cancelled. Anything else is a failure.
+                let result = match reason.filter(|r| r != "cancelled") {
+                    None => BatchResult::Cancelled,
+                    Some(reason) => BatchResult::Failed { reason },
+                };
                 if self.recv.as_ref().is_some_and(|b| b.id == batch) {
-                    self.end_recv(BatchResult::Cancelled, 0);
+                    self.end_recv(result.clone(), 0);
                 }
                 if self.send.as_ref().is_some_and(|b| b.id == batch) {
-                    self.end_send(BatchResult::Cancelled);
+                    self.end_send(result);
                 }
             }
             _ => {}
@@ -530,7 +542,7 @@ impl Worker {
         }
         if b.files >= b.count {
             // More files than were offered: the sender is broken, drop the whole batch.
-            let _ = reply.send(Msg::FilesCancel { batch: b.id });
+            let _ = reply.send(Msg::FilesCancel { batch: b.id, reason: Some("invalid".into()) });
             cancel();
             return self.end_recv(BatchResult::Failed { reason: "invalid".into() }, 0);
         }
@@ -647,7 +659,7 @@ impl Worker {
         if self.recv.as_ref().is_some_and(|b| b.last_msg.elapsed() > self.batch_idle) {
             warn!("file transfer: the sender went quiet, batch dropped");
             if let (Some(reply), Some(b)) = (&self.reply, &self.recv) {
-                let _ = reply.send(Msg::FilesCancel { batch: b.id });
+                let _ = reply.send(Msg::FilesCancel { batch: b.id, reason: Some("timeout".into()) });
             }
             self.end_recv(BatchResult::Failed { reason: "timeout".into() }, 0);
         }
@@ -667,13 +679,13 @@ impl Worker {
                 // The sender thread says so itself while it runs; once it is done, we do.
                 let _ = b.link.send(Msg::BlobCancel { id: o.id });
             }
-            let _ = b.link.send(Msg::FilesCancel { batch: b.id });
+            let _ = b.link.send(Msg::FilesCancel { batch: b.id, reason: Some(reason.to_string()) });
             self.end_send(result());
         }
         if let Some(b) = &self.recv {
             if let (Some(reply), id) = (&self.reply, self.receiver.active_id()) {
                 // The batch first: told of the file alone, the sender would carry on without it.
-                let _ = reply.send(Msg::FilesCancel { batch: b.id });
+                let _ = reply.send(Msg::FilesCancel { batch: b.id, reason: Some(reason.to_string()) });
                 if let Some(id) = id {
                     let _ = reply.send(Msg::BlobCancel { id });
                 }
@@ -954,7 +966,7 @@ mod tests {
     fn a_bad_path_skips_only_that_file() {
         let r = receiver("fx-badpath");
         assert!(r.offer(1, Some("f"), 5, 100, &[]).0);
-        for (i, bad) in ["../x", "a/../../x", "/abs/x", "a//b", "C:/x"].iter().enumerate() {
+        for (i, bad) in ["../x", "a/../../x", "/abs/x", "a//b", "a/./b"].iter().enumerate() {
             r.start(i as u32 + 1, 1, bad, 1);
             r.expect_cancel(i as u32 + 1);
         }
@@ -1028,7 +1040,7 @@ mod tests {
         let mut saw_files_cancel = false;
         for _ in 0..3 {
             match r.replies.recv_timeout(Duration::from_secs(1)) {
-                Ok(Msg::FilesCancel { batch: 1 }) => saw_files_cancel = true,
+                Ok(Msg::FilesCancel { batch: 1, .. }) => saw_files_cancel = true,
                 Ok(_) => {}
                 Err(_) => break,
             }
@@ -1080,7 +1092,7 @@ mod tests {
         r.file(1, 1, "a.txt", b"done");
         r.start(2, 1, "sub/b.bin", 50);
         r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 2, data: vec![1; 10] }, r.reply.clone());
-        r.fs.blob_msg(Msg::FilesCancel { batch: 1 }, r.reply.clone());
+        r.fs.blob_msg(Msg::FilesCancel { batch: 1, reason: None }, r.reply.clone());
         let (.., ok, _, result) = final_batch(&r.rx, 3);
         assert_eq!((ok, result), (1, BatchResult::Cancelled));
         assert!(r.dir.join("f/a.txt").is_file());
@@ -1101,7 +1113,7 @@ mod tests {
         assert!(matches!(msg(&replies), Msg::FilesReply { accept: true, .. }));
         let (.., result) = final_batch(&rx, 3);
         assert_eq!(result, BatchResult::Failed { reason: "timeout".into() });
-        assert!(matches!(msg(&replies), Msg::FilesCancel { batch: 1 }));
+        assert!(matches!(msg(&replies), Msg::FilesCancel { batch: 1, reason: Some(r) } if r == "timeout"));
         // The next batch can come in.
         fs.blob_msg(
             Msg::FilesOffer { batch: 2, root: Some("g".into()), count: 1, total: 1, empty_dirs: vec![] },
@@ -1309,7 +1321,10 @@ mod tests {
         assert!(matches!(msg(&link), Msg::FilesOffer { .. }));
         let (.., result) = final_batch(&rx, 3);
         assert_eq!(result, BatchResult::Failed { reason: "timeout".into() });
-        assert!(matches!(msg(&link), Msg::FilesCancel { .. }), "the receiver is told");
+        assert!(
+            matches!(msg(&link), Msg::FilesCancel { reason: Some(r), .. } if r == "timeout"),
+            "the receiver is told why"
+        );
         rm(&[&dir]);
     }
 
@@ -1402,13 +1417,20 @@ mod tests {
         assert_eq!(next.1, "b");
         loop {
             match msg(&s.link) {
-                Msg::BlobChunk { .. } => {}
+                Msg::BlobChunk { .. } | Msg::BlobCancel { .. } => {}
                 Msg::BlobEnd { .. } => break,
                 other => panic!("unexpected {other:?}"),
             }
         }
         s.fs.blob_msg(Msg::BlobAck { id: next.0, received: 3 }, s.reply.clone());
-        assert!(matches!(msg(&s.link), Msg::FilesDone { sent: 1, failed: 1, .. }));
+        // (The first sender thread's own BlobCancel may still arrive.)
+        let done = loop {
+            match msg(&s.link) {
+                Msg::BlobCancel { .. } => {}
+                other => break other,
+            }
+        };
+        assert!(matches!(done, Msg::FilesDone { sent: 1, failed: 1, .. }), "{done:?}");
         let (.., ok, failed, _) = final_batch(&s.rx, 3);
         assert_eq!((ok, failed), (1, 1));
         rm(&[&s.dir]);
@@ -1455,7 +1477,7 @@ mod tests {
         let (s, _) = sender("fx-peercancel", |d| (files(d, &[("a", 10 * BLOB_CHUNK)]), false));
         s.accept();
         msg(&s.link); // BlobStart
-        s.fs.blob_msg(Msg::FilesCancel { batch: s.batch }, s.reply.clone());
+        s.fs.blob_msg(Msg::FilesCancel { batch: s.batch, reason: None }, s.reply.clone());
         let (.., result) = final_batch(&s.rx, 3);
         assert_eq!(result, BatchResult::Cancelled);
         rm(&[&s.dir]);
@@ -1494,7 +1516,7 @@ mod tests {
         );
         let mut told_receiver = false;
         while let Ok(m) = replies.try_recv() {
-            told_receiver |= matches!(m, Msg::BlobCancel { .. } | Msg::FilesCancel { batch: 5 });
+            told_receiver |= matches!(m, Msg::BlobCancel { .. } | Msg::FilesCancel { batch: 5, .. });
         }
         assert!(told_receiver);
         let mut told_sender = false;
@@ -1529,6 +1551,68 @@ mod tests {
         assert!(is_file_id(ia) && is_file_id(ib));
         assert_ne!(ia, ib, "the first file of each side must not share an id");
         rm(&[&da, &db]);
+    }
+
+    #[test]
+    fn a_failure_the_peer_ends_the_batch_with_is_not_shown_as_a_cancel() {
+        let r = receiver("fx-cancel-reason");
+        assert!(r.offer(1, Some("f"), 1, 1, &[]).0);
+        r.fs.blob_msg(Msg::FilesCancel { batch: 1, reason: Some("timeout".into()) }, r.reply.clone());
+        assert_eq!(final_batch(&r.rx, 3).6, BatchResult::Failed { reason: "timeout".into() });
+        assert!(r.offer(2, Some("g"), 1, 1, &[]).0);
+        r.fs.blob_msg(Msg::FilesCancel { batch: 2, reason: Some("cancelled".into()) }, r.reply.clone());
+        assert_eq!(final_batch(&r.rx, 3).6, BatchResult::Cancelled, "the user's own cancel stays one");
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn an_abort_for_a_lost_connection_is_a_failure_and_tells_the_peer_why() {
+        let (s, _) = sender("fx-lost", |d| (files(d, &[("a", 10 * BLOB_CHUNK)]), false));
+        s.accept();
+        msg(&s.link); // BlobStart
+        s.fs.abort("not_connected");
+        let (.., result) = final_batch(&s.rx, 3);
+        assert_eq!(result, BatchResult::Failed { reason: "not_connected".into() });
+        let mut why = None;
+        while let Ok(m) = s.link.try_recv() {
+            if let Msg::FilesCancel { reason, .. } = m {
+                why = reason;
+            }
+        }
+        assert_eq!(why.as_deref(), Some("not_connected"));
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn a_file_that_shrinks_while_it_is_sent_is_skipped_and_the_batch_goes_on() {
+        let (s, _) = sender("fx-shrink", |d| (files(d, &[("a", 3000 * BLOB_CHUNK), ("b", 3)]), false));
+        s.accept();
+        let Msg::BlobStart { id, .. } = msg(&s.link) else { panic!("no start") };
+        std::fs::OpenOptions::new().write(true).open(s.dir.join("a")).unwrap().set_len(2 * BLOB_CHUNK as u64).unwrap();
+        // Acknowledge like a receiver until the sender gives up on the file.
+        let mut got = 0u64;
+        let next = loop {
+            match msg(&s.link) {
+                Msg::BlobChunk { id: i, data } if i == id => {
+                    got += data.len() as u64;
+                    s.fs.blob_msg(Msg::BlobAck { id, received: got }, s.reply.clone());
+                }
+                Msg::BlobCancel { .. } => {}
+                Msg::BlobStart { id: i, kind: BlobKind::File { path, .. }, .. } => break (i, path),
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(next.1, "b", "the next file follows, the batch is not over");
+        loop {
+            match msg(&s.link) {
+                Msg::BlobChunk { .. } => {}
+                Msg::BlobEnd { .. } => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        s.fs.blob_msg(Msg::BlobAck { id: next.0, received: 3 }, s.reply.clone());
+        assert!(matches!(msg(&s.link), Msg::FilesDone { sent: 1, failed: 1, .. }));
+        rm(&[&s.dir]);
     }
 
     // ---- both ends together ----
@@ -1665,7 +1749,7 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
         p.a.abort("paused");
         assert_eq!(final_batch(&p.ra, 5).6, BatchResult::Failed { reason: "paused".into() });
-        assert_eq!(final_batch(&p.rb, 5).6, BatchResult::Cancelled);
+        assert_eq!(final_batch(&p.rb, 5).6, BatchResult::Failed { reason: "paused".into() }, "told why");
         assert!(no_part_files(&db));
         rm(&[&da, &db]);
     }

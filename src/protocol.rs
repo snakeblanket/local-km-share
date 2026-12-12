@@ -243,9 +243,11 @@ pub enum Msg {
         sent: u32,
         failed: u32,
     },
-    /// Either way: the whole batch is abandoned.
+    /// Either way: the whole batch is abandoned. `reason` is why when it was not the user's
+    /// own cancel ("cancelled" or none): "paused", "timeout", "not_connected", "invalid"...
     FilesCancel {
         batch: u32,
+        reason: Option<String>,
     },
 }
 
@@ -405,7 +407,8 @@ mod tests {
             Msg::FilesReply { batch: 3, accept: false, reason: Some("too_many".into()) },
             Msg::FilesReply { batch: 3, accept: true, reason: None },
             Msg::FilesDone { batch: 3, sent: 11, failed: 1 },
-            Msg::FilesCancel { batch: 3 },
+            Msg::FilesCancel { batch: 3, reason: Some("timeout".into()) },
+            Msg::FilesCancel { batch: 3, reason: None },
             Msg::ClipboardRich {
                 items: vec![
                     ClipItem { format: FMT_TEXT.into(), data: "한글 text".as_bytes().to_vec() },
@@ -467,7 +470,7 @@ mod tests {
         assert_eq!(first(offer), cancel + 2);
         assert_eq!(first(Msg::FilesReply { batch: 0, accept: true, reason: None }), cancel + 3);
         assert_eq!(first(Msg::FilesDone { batch: 0, sent: 0, failed: 0 }), cancel + 4);
-        assert_eq!(first(Msg::FilesCancel { batch: 0 }), cancel + 5);
+        assert_eq!(first(Msg::FilesCancel { batch: 0, reason: None }), cancel + 5);
     }
 
     #[test]

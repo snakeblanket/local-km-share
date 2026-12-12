@@ -109,9 +109,8 @@ fn add(out: &mut Scan, path: PathBuf, rel: String, len: u64, lim: &Limits) -> Re
 /// A sub-folder that cannot be read is left out.
 fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Scan, lim: &Limits) -> Result<(), ScanError> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
-    let mut any = false;
+    let mut any = false; // something below it is sent: it is not an empty folder
     for e in entries.flatten() {
-        any = true;
         let name = e.file_name().to_string_lossy().into_owned();
         let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
         let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
@@ -121,11 +120,13 @@ fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Scan, lim: &Limits) -> Re
             if depth + 1 > lim.depth {
                 return Err(ScanError::TooMany);
             }
+            any = true;
             walk(&e.path(), &child, depth + 1, out, lim)?;
         } else if meta.is_file() && !is_junk(&name) {
             if depth + 1 > lim.depth {
                 return Err(ScanError::TooMany);
             }
+            any = true;
             add(out, e.path(), child, meta.len(), lim)?;
         }
     }
@@ -211,6 +212,17 @@ mod tests {
         fs::create_dir_all(d.join("f/also")).unwrap();
         let s = scan(&[d.join("f")], true).unwrap();
         assert_eq!(s.empty_dirs, ["also", "empty/deeper"]);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_folder_holding_only_junk_or_links_is_reported_as_empty() {
+        let d = test_dir("scan-junkdir");
+        put(&d, "f/a.txt", 1);
+        put(&d, "f/only-junk/.DS_Store", 1);
+        let s = scan(&[d.join("f")], true).unwrap();
+        assert_eq!(s.empty_dirs, ["only-junk"]);
+        assert_eq!(s.items.len(), 1);
         let _ = fs::remove_dir_all(d);
     }
 

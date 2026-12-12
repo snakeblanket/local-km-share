@@ -286,7 +286,7 @@ impl Peer {
         self.motion_over_tcp.store(false, Ordering::SeqCst);
         *self.udp_rx.lock().unwrap() = Some(UdpRx { ip: s.udp_dest.ip(), session: s.session, key: s.keys.recv });
         self.clip.reset();
-        self.files.abort("cancelled");
+        self.files.abort("not_connected");
         self.files.set_side(s.wins_ties);
         // Displays may have been plugged in or rearranged since the last connection.
         self.refresh_displays();
@@ -464,7 +464,7 @@ impl Peer {
     pub fn disconnect(&self) {
         *self.udp_rx.lock().unwrap() = None;
         self.clip.abort_transfers();
-        self.files.abort("cancelled");
+        self.files.abort("not_connected");
         let prev = {
             let mut h = self.hook.lock().unwrap();
             h.link = None;
@@ -1066,7 +1066,7 @@ mod tests {
             Msg::FilesOffer { batch: 1, root: None, count: 1, total: 1, empty_dirs: vec![] },
             Msg::FilesReply { batch: 1, accept: true, reason: None },
             Msg::FilesDone { batch: 1, sent: 1, failed: 0 },
-            Msg::FilesCancel { batch: 1 },
+            Msg::FilesCancel { batch: 1, reason: None },
         ] {
             assert_eq!(route(&m), Route::File, "{m:?}");
         }
