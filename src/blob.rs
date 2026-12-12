@@ -7,8 +7,10 @@
 //! held up for long. A receiver (`BlobReceiver`) is a plain state machine: the caller feeds
 //! it messages and sends whatever it answers.
 
-use crate::protocol::{BlobKind, BLOB_ACK_EVERY, BLOB_STALL};
-use std::time::Instant;
+use crate::protocol::{BlobKind, Msg, BLOB_ACK_EVERY, BLOB_ACK_TIMEOUT, BLOB_CHUNK, BLOB_STALL, BLOB_WINDOW_CHUNKS};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// A finished transfer.
 #[derive(Debug, PartialEq)]
@@ -114,16 +116,190 @@ impl BlobReceiver {
     }
 }
 
+/// What the other side (or our own switch-off) tells a running sender.
+pub enum SendEvent {
+    /// The receiver has `n` bytes in total (`Msg::BlobAck`).
+    Ack(u64),
+    /// Abandon the transfer (the receiver cancelled, or sharing was switched off).
+    Cancel,
+}
+
+/// A running sender thread.
+pub struct SendHandle {
+    events: Sender<SendEvent>,
+    thread: JoinHandle<()>,
+}
+
+impl SendHandle {
+    pub fn event(&self, e: SendEvent) {
+        let _ = self.events.send(e);
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+}
+
+/// Sends `data` as transfer `id` over `link`: `BlobStart`, chunks, `BlobEnd`, with at most
+/// `BLOB_WINDOW_CHUNKS` chunks unacknowledged. Ends on completion, `SendEvent::Cancel`, no
+/// acknowledgement for `BLOB_ACK_TIMEOUT` (it then sends `BlobCancel`) or a closed `link`.
+pub fn spawn_send(id: u32, kind: BlobKind, data: Vec<u8>, link: Sender<Msg>) -> SendHandle {
+    spawn_send_with(id, kind, data, link, BLOB_ACK_TIMEOUT)
+}
+
+fn spawn_send_with(id: u32, kind: BlobKind, data: Vec<u8>, link: Sender<Msg>, ack_timeout: Duration) -> SendHandle {
+    let (events, rx) = mpsc::channel();
+    let thread = thread::Builder::new()
+        .name("blob-send".into())
+        .spawn(move || run_send(id, kind, data, link, rx, ack_timeout))
+        .expect("spawning the blob sender thread");
+    SendHandle { events, thread }
+}
+
+fn run_send(
+    id: u32,
+    kind: BlobKind,
+    data: Vec<u8>,
+    link: Sender<Msg>,
+    events: Receiver<SendEvent>,
+    ack_timeout: Duration,
+) {
+    if link.send(Msg::BlobStart { id, kind, len: data.len() as u64 }).is_err() {
+        return;
+    }
+    let window = BLOB_WINDOW_CHUNKS * BLOB_CHUNK;
+    let (mut sent, mut acked) = (0usize, 0usize);
+    while sent < data.len() {
+        let event = if sent - acked >= window {
+            match events.recv_timeout(ack_timeout) {
+                Ok(e) => Some(e),
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => Some(SendEvent::Cancel),
+            }
+        } else {
+            events.try_recv().ok()
+        };
+        match event {
+            Some(SendEvent::Ack(n)) => acked = acked.max(n as usize),
+            Some(SendEvent::Cancel) => {
+                let _ = link.send(Msg::BlobCancel { id });
+                return;
+            }
+            None => {
+                let end = (sent + BLOB_CHUNK).min(data.len());
+                if link.send(Msg::BlobChunk { id, data: data[sent..end].to_vec() }).is_err() {
+                    return;
+                }
+                sent = end;
+            }
+        }
+    }
+    let _ = link.send(Msg::BlobEnd { id });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{BlobKind, BLOB_ACK_EVERY, BLOB_CHUNK, BLOB_STALL};
+    use crate::protocol::{BlobKind, Msg, BLOB_ACK_EVERY, BLOB_CHUNK, BLOB_STALL, BLOB_WINDOW_CHUNKS};
+    use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
 
     const IMG: BlobKind = BlobKind::ClipboardImage;
 
     fn chunk(n: usize) -> Vec<u8> {
         vec![n as u8; BLOB_CHUNK]
+    }
+
+    fn data(chunks: usize) -> Vec<u8> {
+        (0..chunks * BLOB_CHUNK).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn wait_finished(h: &SendHandle) -> bool {
+        for _ in 0..100 {
+            if h.is_finished() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Receives `BlobStart` and then the chunks the window lets through (without answering).
+    fn first_window(rx: &Receiver<Msg>) -> usize {
+        assert!(
+            matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobStart { id: 1, len, .. }) if len == (10 * BLOB_CHUNK) as u64)
+        );
+        let mut n = 0;
+        while let Ok(m) = rx.recv_timeout(Duration::from_millis(150)) {
+            assert!(matches!(m, Msg::BlobChunk { id: 1, .. }), "unexpected {m:?}");
+            n += 1;
+        }
+        n
+    }
+
+    #[test]
+    fn sender_respects_window() {
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_send(1, IMG, data(10), tx);
+        assert_eq!(first_window(&rx), BLOB_WINDOW_CHUNKS);
+        h.event(SendEvent::Cancel);
+        assert!(wait_finished(&h));
+    }
+
+    #[test]
+    fn sender_completes_with_acks() {
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_send(1, IMG, data(10), tx);
+        let (mut got, mut chunks) = (Vec::new(), 0);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(2)).expect("sender stalled") {
+                Msg::BlobStart { .. } => {}
+                Msg::BlobChunk { data, .. } => {
+                    got.extend_from_slice(&data);
+                    chunks += 1;
+                    if chunks % BLOB_ACK_EVERY == 0 {
+                        h.event(SendEvent::Ack(got.len() as u64));
+                    }
+                }
+                Msg::BlobEnd { id } => {
+                    assert_eq!(id, 1);
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(got, data(10));
+        assert!(wait_finished(&h));
+    }
+
+    #[test]
+    fn sender_cancel_event_sends_blobcancel() {
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_send(1, IMG, data(10), tx);
+        assert_eq!(first_window(&rx), BLOB_WINDOW_CHUNKS);
+        h.event(SendEvent::Cancel);
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobCancel { id: 1 })));
+        assert!(wait_finished(&h));
+    }
+
+    #[test]
+    fn sender_ack_timeout_cancels() {
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_send_with(1, IMG, data(10), tx, Duration::from_millis(50));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobStart { .. })));
+        for _ in 0..BLOB_WINDOW_CHUNKS {
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobChunk { .. })));
+        }
+        // The window is full and no Ack comes: the sender gives up after the timeout.
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobCancel { id: 1 })));
+        assert!(wait_finished(&h));
+    }
+
+    #[test]
+    fn sender_stops_when_link_closed() {
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        let h = spawn_send(1, IMG, data(10), tx);
+        assert!(wait_finished(&h));
     }
 
     #[test]
