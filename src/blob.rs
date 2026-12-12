@@ -6,7 +6,12 @@
 //! it messages and sends whatever it answers.
 
 use crate::protocol::{BlobKind, Msg, BLOB_ACK_EVERY, BLOB_ACK_TIMEOUT, BLOB_CHUNK, BLOB_STALL, BLOB_WINDOW_CHUNKS};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::xfile;
+use log::warn;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -28,15 +33,41 @@ pub enum RecvOutcome {
     Ack(u64),
     /// The transfer is complete.
     Done(Completed),
+    /// A file is complete: it was saved as `path` (`name` is the file name it ended up with).
+    FileDone { name: String, path: PathBuf, len: u64 },
     /// Send `Msg::BlobCancel` for the transfer in question; the receiver already dropped it.
     Cancel,
+    /// Like `Cancel`, because the file could not be written or saved (disk full, folder
+    /// missing, name taken by something else).
+    SaveFailed,
+}
+
+/// Where the bytes of a transfer go.
+enum Sink {
+    Memory(Vec<u8>),
+    /// A file being received into the temporary `tmp`, which is deleted when this is dropped
+    /// unless `finish` took it.
+    File {
+        file: fs::File,
+        tmp: Option<PathBuf>,
+        name: String,
+    },
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        if let Sink::File { tmp: Some(tmp), .. } = self {
+            let _ = fs::remove_file(tmp);
+        }
+    }
 }
 
 struct Incoming {
     id: u32,
     kind: BlobKind,
     len: u64,
-    data: Vec<u8>,
+    sink: Sink,
+    received: u64,
     chunks: usize,
     last: Instant,
 }
@@ -44,39 +75,83 @@ struct Incoming {
 /// Receives one transfer at a time.
 pub struct BlobReceiver {
     max_len: u64,
+    /// Where files are received to; without it a `BlobKind::File` is refused.
+    file_dir: Option<PathBuf>,
     cur: Option<Incoming>,
 }
 
 impl BlobReceiver {
-    /// `max_len`: the largest transfer accepted (bytes).
+    /// A receiver of in-memory transfers (images); files are refused. `max_len`: the largest
+    /// transfer accepted (bytes).
     pub fn new(max_len: u64) -> BlobReceiver {
-        BlobReceiver { max_len, cur: None }
+        BlobReceiver { max_len, file_dir: None, cur: None }
+    }
+
+    /// A receiver that also takes files, saved in `dir`.
+    pub fn with_files(max_len: u64, dir: PathBuf) -> BlobReceiver {
+        BlobReceiver { max_len, file_dir: Some(dir), cur: None }
     }
 
     pub fn active_id(&self) -> Option<u32> {
         self.cur.as_ref().map(|c| c.id)
     }
 
+    /// The file being received: `(id, name, bytes received, total bytes)`.
+    pub fn progress(&self) -> Option<(u32, String, u64, u64)> {
+        let c = self.cur.as_ref()?;
+        match &c.sink {
+            Sink::File { name, .. } => Some((c.id, name.clone(), c.received, c.len)),
+            Sink::Memory(_) => None,
+        }
+    }
+
     pub fn on_start(&mut self, id: u32, kind: BlobKind, len: u64, now: Instant) -> RecvOutcome {
-        // Files are not accepted yet; a second transfer must not disturb the running one.
-        if matches!(kind, BlobKind::File { .. }) || len > self.max_len || self.cur.is_some() {
+        // A second transfer must not disturb the running one.
+        if len > self.max_len || self.cur.is_some() {
             return RecvOutcome::Cancel;
         }
-        self.cur = Some(Incoming { id, kind, len, data: Vec::new(), chunks: 0, last: now });
+        let sink = match &kind {
+            BlobKind::ClipboardImage => Sink::Memory(Vec::new()),
+            BlobKind::File { name } => {
+                let Some(dir) = &self.file_dir else { return RecvOutcome::Cancel };
+                let tmp = xfile::temp_path(dir, id);
+                // `create_new`: never write through an existing file or a symlink.
+                match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                    Ok(file) => Sink::File { file, tmp: Some(tmp), name: xfile::sanitize_name(name) },
+                    Err(e) => {
+                        warn!("file transfer: cannot create {}: {e}", tmp.display());
+                        return RecvOutcome::SaveFailed;
+                    }
+                }
+            }
+        };
+        self.cur = Some(Incoming { id, kind, len, sink, received: 0, chunks: 0, last: now });
         RecvOutcome::None
     }
 
     pub fn on_chunk(&mut self, id: u32, data: &[u8], now: Instant) -> RecvOutcome {
         let Some(cur) = self.cur.as_mut().filter(|c| c.id == id) else { return RecvOutcome::None };
-        if cur.data.len() as u64 + data.len() as u64 > cur.len {
+        if cur.received + data.len() as u64 > cur.len {
             self.cur = None;
             return RecvOutcome::Cancel;
         }
-        cur.data.extend_from_slice(data);
+        let written = match &mut cur.sink {
+            Sink::Memory(buf) => {
+                buf.extend_from_slice(data);
+                Ok(())
+            }
+            Sink::File { file, .. } => file.write_all(data),
+        };
+        if let Err(e) = written {
+            warn!("file transfer: write failed: {e}");
+            self.cur = None;
+            return RecvOutcome::SaveFailed;
+        }
+        cur.received += data.len() as u64;
         cur.chunks += 1;
         cur.last = now;
         if cur.chunks % BLOB_ACK_EVERY == 0 {
-            RecvOutcome::Ack(cur.data.len() as u64)
+            RecvOutcome::Ack(cur.received)
         } else {
             RecvOutcome::None
         }
@@ -86,12 +161,36 @@ impl BlobReceiver {
         if self.cur.as_ref().map(|c| c.id) != Some(id) {
             return RecvOutcome::None;
         }
-        let cur = self.cur.take().expect("checked above");
-        if cur.data.len() as u64 == cur.len {
-            RecvOutcome::Done(Completed { kind: cur.kind, data: cur.data })
-        } else {
-            RecvOutcome::Cancel
+        let mut cur = self.cur.take().expect("checked above");
+        if cur.received != cur.len {
+            return RecvOutcome::Cancel;
         }
+        if let Sink::Memory(data) = &mut cur.sink {
+            return RecvOutcome::Done(Completed { kind: cur.kind.clone(), data: std::mem::take(data) });
+        }
+        match self.finish_file(cur.sink, cur.len) {
+            Ok(done) => done,
+            Err(e) => {
+                warn!("file transfer: cannot save the file: {e}");
+                RecvOutcome::SaveFailed
+            }
+        }
+    }
+
+    /// Gives the finished temporary file its final, free name.
+    fn finish_file(&self, mut sink: Sink, len: u64) -> std::io::Result<RecvOutcome> {
+        let dir = self.file_dir.as_ref().expect("a file sink exists only with a directory");
+        let Sink::File { file, tmp, name } = &mut sink else { unreachable!("checked by the caller") };
+        file.flush()?;
+        let tmp_path = tmp.clone().expect("not finished yet");
+        let path = xfile::claim_final(dir, &xfile::sanitize_name(name))?;
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        *tmp = None; // moved: nothing for `Drop` to delete
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok(RecvOutcome::FileDone { name, path, len })
     }
 
     pub fn on_cancel(&mut self, id: u32) {
@@ -129,6 +228,7 @@ pub struct SendHandle {
     events: Sender<SendEvent>,
     thread: JoinHandle<()>,
     completed: Arc<AtomicBool>,
+    sent: Arc<AtomicU64>,
 }
 
 impl SendHandle {
@@ -145,45 +245,87 @@ impl SendHandle {
     pub fn completed(&self) -> bool {
         self.completed.load(Ordering::SeqCst)
     }
+
+    /// Bytes handed to the link so far.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::SeqCst)
+    }
+}
+
+/// What a sender reads its chunks from.
+enum Source {
+    Bytes(Vec<u8>),
+    /// A file read from its start, and the length it had when the transfer began.
+    File(fs::File, u64),
+}
+
+impl Source {
+    fn len(&self) -> u64 {
+        match self {
+            Source::Bytes(b) => b.len() as u64,
+            Source::File(_, len) => *len,
+        }
+    }
+
+    /// The next `n` bytes after the `sent` already read; an error if a file ended early.
+    fn next(&mut self, sent: u64, n: usize) -> std::io::Result<Vec<u8>> {
+        match self {
+            Source::Bytes(b) => Ok(b[sent as usize..sent as usize + n].to_vec()),
+            Source::File(f, _) => {
+                let mut buf = vec![0; n];
+                f.read_exact(&mut buf)?;
+                Ok(buf)
+            }
+        }
+    }
 }
 
 /// Sends `data` as transfer `id` over `link`: `BlobStart`, chunks, `BlobEnd`, with at most
 /// `BLOB_WINDOW_CHUNKS` chunks unacknowledged. Ends on completion, `SendEvent::Cancel`, no
 /// acknowledgement for `BLOB_ACK_TIMEOUT` (it then sends `BlobCancel`) or a closed `link`.
 pub fn spawn_send(id: u32, kind: BlobKind, data: Vec<u8>, link: Sender<Msg>) -> SendHandle {
-    spawn_send_with(id, kind, data, link, BLOB_ACK_TIMEOUT)
+    spawn_send_with(id, kind, Source::Bytes(data), link, BLOB_ACK_TIMEOUT)
 }
 
-fn spawn_send_with(id: u32, kind: BlobKind, data: Vec<u8>, link: Sender<Msg>, ack_timeout: Duration) -> SendHandle {
+/// Like `spawn_send`, for the file `file` of `len` bytes called `name`; it is read chunk by
+/// chunk. If the file turns out shorter than `len` the transfer is cancelled.
+pub fn spawn_send_file(id: u32, name: String, file: fs::File, len: u64, link: Sender<Msg>) -> SendHandle {
+    spawn_send_with(id, BlobKind::File { name }, Source::File(file, len), link, BLOB_ACK_TIMEOUT)
+}
+
+fn spawn_send_with(id: u32, kind: BlobKind, src: Source, link: Sender<Msg>, ack_timeout: Duration) -> SendHandle {
     let (events, rx) = mpsc::channel();
     let completed = Arc::new(AtomicBool::new(false));
-    let done = completed.clone();
+    let sent = Arc::new(AtomicU64::new(0));
+    let (done, progress) = (completed.clone(), sent.clone());
     let thread = thread::Builder::new()
         .name("blob-send".into())
         .spawn(move || {
-            if run_send(id, kind, data, link, rx, ack_timeout) {
+            if run_send(id, kind, src, link, rx, ack_timeout, &progress) {
                 done.store(true, Ordering::SeqCst);
             }
         })
         .expect("spawning the blob sender thread");
-    SendHandle { events, thread, completed }
+    SendHandle { events, thread, completed, sent }
 }
 
 fn run_send(
     id: u32,
     kind: BlobKind,
-    data: Vec<u8>,
+    mut src: Source,
     link: Sender<Msg>,
     events: Receiver<SendEvent>,
     ack_timeout: Duration,
+    progress: &AtomicU64,
 ) -> bool {
-    if link.send(Msg::BlobStart { id, kind, len: data.len() as u64 }).is_err() {
+    let len = src.len();
+    if link.send(Msg::BlobStart { id, kind, len }).is_err() {
         return false;
     }
-    let window = BLOB_WINDOW_CHUNKS * BLOB_CHUNK;
-    let (mut sent, mut acked) = (0usize, 0usize);
-    while sent < data.len() {
-        let event = if sent - acked >= window {
+    let window = (BLOB_WINDOW_CHUNKS * BLOB_CHUNK) as u64;
+    let (mut sent, mut acked) = (0u64, 0u64);
+    while sent < len {
+        let event = if sent.saturating_sub(acked) >= window {
             match events.recv_timeout(ack_timeout) {
                 Ok(e) => Some(e),
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => Some(SendEvent::Cancel),
@@ -192,17 +334,26 @@ fn run_send(
             events.try_recv().ok()
         };
         match event {
-            Some(SendEvent::Ack(n)) => acked = acked.max(n as usize),
+            Some(SendEvent::Ack(n)) => acked = acked.max(n),
             Some(SendEvent::Cancel) => {
                 let _ = link.send(Msg::BlobCancel { id });
                 return false;
             }
             None => {
-                let end = (sent + BLOB_CHUNK).min(data.len());
-                if link.send(Msg::BlobChunk { id, data: data[sent..end].to_vec() }).is_err() {
+                let n = (len - sent).min(BLOB_CHUNK as u64) as usize;
+                let data = match src.next(sent, n) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        warn!("file transfer: cannot read the file: {e}");
+                        let _ = link.send(Msg::BlobCancel { id });
+                        return false;
+                    }
+                };
+                if link.send(Msg::BlobChunk { id, data }).is_err() {
                     return false;
                 }
-                sent = end;
+                sent += n as u64;
+                progress.store(sent, Ordering::SeqCst);
             }
         }
     }
@@ -299,7 +450,7 @@ mod tests {
     #[test]
     fn sender_ack_timeout_cancels() {
         let (tx, rx) = mpsc::channel();
-        let h = spawn_send_with(1, IMG, data(10), tx, Duration::from_millis(50));
+        let h = spawn_send_with(1, IMG, Source::Bytes(data(10)), tx, Duration::from_millis(50));
         assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobStart { .. })));
         for _ in 0..BLOB_WINDOW_CHUNKS {
             assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobChunk { .. })));
@@ -400,5 +551,258 @@ mod tests {
         r.on_start(2, IMG, 10, t0);
         r.reset();
         assert_eq!(r.active_id(), None);
+    }
+
+    fn file(name: &str) -> BlobKind {
+        BlobKind::File { name: name.into() }
+    }
+
+    fn file_receiver(dir: &std::path::Path, max: u64) -> BlobReceiver {
+        BlobReceiver::with_files(max, dir.to_path_buf())
+    }
+
+    fn left_in(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<_> =
+            std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn file_receive_writes_to_disk_and_renames_on_end() {
+        let dir = crate::xfile::test_dir("recv-ok");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 10 * BLOB_CHUNK as u64));
+        assert_eq!(r.on_start(1, file("문서.pdf"), 3 * BLOB_CHUNK as u64, now), RecvOutcome::None);
+        assert_eq!(left_in(&dir).len(), 1, "a temporary file while receiving");
+        for i in 0..3 {
+            r.on_chunk(1, &chunk(i), now);
+        }
+        assert_eq!(r.progress(), Some((1, "문서.pdf".to_string(), 3 * BLOB_CHUNK as u64, 3 * BLOB_CHUNK as u64)));
+        match r.on_end(1) {
+            RecvOutcome::FileDone { name, path, len } => {
+                assert_eq!(name, "문서.pdf");
+                assert_eq!(len, 3 * BLOB_CHUNK as u64);
+                let got = std::fs::read(&path).unwrap();
+                assert_eq!(got.len(), 3 * BLOB_CHUNK);
+                assert_eq!(got[BLOB_CHUNK], 1);
+            }
+            other => panic!("expected FileDone, got {other:?}"),
+        }
+        assert_eq!(left_in(&dir), ["문서.pdf"], "no temporary file is left");
+        assert_eq!(r.progress(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_unsafe_name_stays_in_dir() {
+        let dir = crate::xfile::test_dir("recv-name");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        r.on_start(1, file("../evil"), 3, now);
+        r.on_chunk(1, &[1, 2, 3], now);
+        match r.on_end(1) {
+            RecvOutcome::FileDone { path, .. } => assert_eq!(path.parent().unwrap(), dir),
+            other => panic!("expected FileDone, got {other:?}"),
+        }
+        assert_eq!(left_in(&dir), ["evil"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_same_name_gets_a_number() {
+        let dir = crate::xfile::test_dir("recv-twice");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        for id in 1..=2 {
+            r.on_start(id, file("a.txt"), 1, now);
+            r.on_chunk(id, &[9], now);
+            assert!(matches!(r.on_end(id), RecvOutcome::FileDone { .. }));
+        }
+        assert_eq!(left_in(&dir), ["a (1).txt", "a.txt"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_over_len_cancels_and_removes_temp() {
+        let dir = crate::xfile::test_dir("recv-over");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        r.on_start(1, file("a"), 10, now);
+        assert_eq!(r.on_chunk(1, &[0; 6], now), RecvOutcome::None);
+        assert_eq!(r.on_chunk(1, &[0; 6], now), RecvOutcome::Cancel);
+        assert!(left_in(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_short_end_cancels_and_removes_temp() {
+        let dir = crate::xfile::test_dir("recv-short");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        r.on_start(1, file("a"), 10, now);
+        r.on_chunk(1, &[0; 4], now);
+        assert_eq!(r.on_end(1), RecvOutcome::Cancel);
+        assert!(left_in(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_cancel_stall_and_reset_remove_temp() {
+        let dir = crate::xfile::test_dir("recv-drop");
+        let (t0, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        r.on_start(1, file("a"), 10, t0);
+        r.on_cancel(1);
+        assert!(left_in(&dir).is_empty(), "cancel");
+        r.on_start(2, file("a"), 10, t0);
+        assert_eq!(r.check_stall(t0 + BLOB_STALL + Duration::from_secs(1)), Some(2));
+        assert!(left_in(&dir).is_empty(), "stall");
+        r.on_start(3, file("a"), 10, t0);
+        r.reset();
+        assert!(left_in(&dir).is_empty(), "reset");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_rejects_over_max_and_second_start() {
+        let dir = crate::xfile::test_dir("recv-limits");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        assert_eq!(r.on_start(1, file("a"), 101, now), RecvOutcome::Cancel);
+        assert!(left_in(&dir).is_empty());
+        assert_eq!(r.on_start(2, file("a"), 50, now), RecvOutcome::None);
+        assert_eq!(r.on_start(3, file("b"), 10, now), RecvOutcome::Cancel);
+        assert_eq!(r.active_id(), Some(2));
+        assert_eq!(left_in(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_into_a_missing_dir_cancels() {
+        let dir = crate::xfile::test_dir("recv-gone");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut r = file_receiver(&dir, 100);
+        assert_eq!(r.on_start(1, file("a"), 10, Instant::now()), RecvOutcome::SaveFailed);
+        assert_eq!(r.active_id(), None);
+    }
+
+    /// A temporary file holding `data(chunks)` plus `extra` bytes.
+    fn temp_file(chunks: usize, extra: usize) -> (std::path::PathBuf, std::fs::File, u64) {
+        let dir = crate::xfile::test_dir("send-src");
+        let mut bytes = data(chunks);
+        bytes.extend((0..extra).map(|i| i as u8));
+        let path = dir.join("src.bin");
+        std::fs::write(&path, &bytes).unwrap();
+        (dir, std::fs::File::open(&path).unwrap(), bytes.len() as u64)
+    }
+
+    #[test]
+    fn file_source_sends_the_same_bytes_as_memory() {
+        let (dir, f, len) = temp_file(5, 100);
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_send_file(1, "a.bin".into(), f, len, tx);
+        let (mut got, mut chunks) = (Vec::new(), 0);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(2)).expect("sender stalled") {
+                Msg::BlobStart { kind, len: l, .. } => {
+                    assert_eq!(kind, BlobKind::File { name: "a.bin".into() });
+                    assert_eq!(l, len);
+                }
+                Msg::BlobChunk { data, .. } => {
+                    got.extend_from_slice(&data);
+                    chunks += 1;
+                    if chunks % BLOB_ACK_EVERY == 0 {
+                        h.event(SendEvent::Ack(got.len() as u64));
+                    }
+                }
+                Msg::BlobEnd { .. } => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let mut want = data(5);
+        want.extend((0..100).map(|i| i as u8));
+        assert_eq!(got, want);
+        assert!(wait_finished(&h) && h.completed());
+        assert_eq!(h.sent(), len);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_source_respects_window() {
+        let (dir, f, len) = temp_file(10, 0);
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_send_file(1, "a".into(), f, len, tx);
+        assert_eq!(first_window(&rx), BLOB_WINDOW_CHUNKS);
+        assert_eq!(h.sent(), (BLOB_WINDOW_CHUNKS * BLOB_CHUNK) as u64);
+        h.event(SendEvent::Cancel);
+        assert!(wait_finished(&h));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_source_that_shrinks_cancels() {
+        let (dir, f, len) = temp_file(1, 10);
+        let (tx, rx) = mpsc::channel();
+        // Claims 4 chunks more than the file has.
+        let h = spawn_send_file(1, "a".into(), f, len + 4 * BLOB_CHUNK as u64, tx);
+        let mut chunks = 0;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(2)).expect("no BlobCancel") {
+                Msg::BlobStart { .. } => {}
+                Msg::BlobChunk { .. } => {
+                    chunks += 1;
+                    if chunks % BLOB_ACK_EVERY == 0 {
+                        h.event(SendEvent::Ack(u64::MAX));
+                    }
+                }
+                Msg::BlobCancel { id } => {
+                    assert_eq!(id, 1);
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(wait_finished(&h));
+        assert!(!h.completed());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sent_counts_bytes_of_memory_sends() {
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_send(1, IMG, data(10), tx);
+        assert_eq!(first_window(&rx), BLOB_WINDOW_CHUNKS);
+        assert_eq!(h.sent(), (BLOB_WINDOW_CHUNKS * BLOB_CHUNK) as u64);
+        h.event(SendEvent::Cancel);
+    }
+
+    #[test]
+    fn file_receive_progress_shows_the_sanitized_name() {
+        let dir = crate::xfile::test_dir("recv-progress-name");
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        r.on_start(1, file("../../etc/x\n"), 10, now);
+        assert_eq!(r.progress().map(|p| p.1), Some("x_".to_string()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_receive_never_writes_through_an_existing_temp_file() {
+        let dir = crate::xfile::test_dir("recv-existing-temp");
+        let tmp = crate::xfile::temp_path(&dir, 1);
+        std::fs::write(&tmp, b"keep").unwrap();
+        let (now, mut r) = (Instant::now(), file_receiver(&dir, 100));
+        assert_eq!(r.on_start(1, file("a"), 10, now), RecvOutcome::SaveFailed);
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"keep", "the existing file is untouched");
+        assert_eq!(r.active_id(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ack_beyond_what_was_sent_does_not_panic() {
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_send(1, IMG, data(10), tx);
+        h.event(SendEvent::Ack(u64::MAX));
+        let mut ended = false;
+        while let Ok(m) = rx.recv_timeout(Duration::from_secs(2)) {
+            if matches!(m, Msg::BlobEnd { .. }) {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended && wait_finished(&h) && h.completed(), "the sender must keep going");
     }
 }

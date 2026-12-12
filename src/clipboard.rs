@@ -10,7 +10,7 @@
 
 use crate::blob::{spawn_send, BlobReceiver, RecvOutcome, SendEvent, SendHandle};
 use crate::clipimg::{self, Rgba};
-use crate::protocol::{BlobKind, Msg, Os, MAX_CLIPBOARD, MAX_IMAGE_PNG};
+use crate::protocol::{BlobKind, Msg, Os, FILE_ID_BIT, MAX_CLIPBOARD, MAX_IMAGE_PNG};
 use log::{debug, info, warn};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -208,7 +208,7 @@ fn worker(rx: Receiver<Cmd>) {
                 }
                 match clipimg::encode_png(&img) {
                     Ok(png) => {
-                        let id = tr.next_id;
+                        let id = tr.next_id & !FILE_ID_BIT; // the file bit belongs to file transfers
                         tr.next_id = tr.next_id.wrapping_add(1);
                         debug!("clipboard: sending a {}x{} image ({} bytes as PNG)", img.width, img.height, png.len());
                         tr.sending = Some((id, hash, spawn_send(id, BlobKind::ClipboardImage, png, link)));
@@ -292,6 +292,8 @@ fn handle_blob(
         RecvOutcome::Cancel => {
             let _ = reply.send(Msg::BlobCancel { id });
         }
+        // This receiver takes no files (see `BlobReceiver::new`).
+        RecvOutcome::FileDone { .. } | RecvOutcome::SaveFailed => {}
         RecvOutcome::Done(done) => match apply(&done.data) {
             Ok(hash) => {
                 info!("clipboard: received an image ({} bytes as PNG)", done.data.len());

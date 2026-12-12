@@ -6,6 +6,7 @@ mod clipimg;
 mod config;
 mod conn;
 mod discovery;
+mod filexfer;
 mod gui;
 mod identity;
 mod input;
@@ -20,6 +21,7 @@ mod secure;
 mod status;
 mod udpcrypt;
 mod update_sig;
+mod xfile;
 
 use anyhow::{Context, Result};
 use clap::Parser;

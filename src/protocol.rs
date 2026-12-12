@@ -26,6 +26,16 @@ pub const BLOB_ACK_EVERY: usize = 2;
 pub const MAX_IMAGE_PNG: usize = 16 * 1024 * 1024;
 /// Largest decoded clipboard image (width x height).
 pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+/// Largest file that is sent (bytes).
+pub const MAX_FILE: u64 = 256 * 1024 * 1024;
+/// Transfer ids of files have this bit set, those of clipboard images do not. `Blob*`
+/// messages after the first one carry only an id, and this tells the two workers apart.
+pub const FILE_ID_BIT: u32 = 0x8000_0000;
+
+/// Whether transfer `id` belongs to a file (see `FILE_ID_BIT`).
+pub fn is_file_id(id: u32) -> bool {
+    id & FILE_ID_BIT != 0
+}
 /// A receiver drops a transfer that gets no chunk for this long.
 pub const BLOB_STALL: Duration = Duration::from_secs(15);
 /// A sender drops a transfer whose window stays full without an acknowledgement this long.
@@ -285,6 +295,14 @@ pub fn decode_motion(buf: &[u8]) -> Option<MotionPacket> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_ids_are_told_apart_from_image_ids() {
+        assert!(is_file_id(FILE_ID_BIT | 1));
+        assert!(is_file_id(u32::MAX));
+        assert!(!is_file_id(1));
+        assert!(!is_file_id(0x7fff_ffff));
+    }
 
     #[test]
     fn msg_roundtrip() {

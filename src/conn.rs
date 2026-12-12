@@ -96,6 +96,8 @@ pub trait EngineLink: Send + Sync {
     fn set_sharing(&self, _on: bool) {}
     /// The clipboard-sharing preference changed (`UpdatePrefs`).
     fn set_clipboard(&self, _on: bool) {}
+    /// `SendFile`: send the file at `path` to the peer.
+    fn send_file(&self, _path: String) {}
     /// `RecordingHotkey`: the settings window is capturing a new switch hotkey.
     fn set_hotkey_recording(&self, _on: bool) {}
 }
@@ -486,6 +488,7 @@ impl Core {
                 self.status();
             }
             Command::RecordingHotkey { on } => self.engine.set_hotkey_recording(on),
+            Command::SendFile { path } => self.engine.send_file(path),
             Command::CancelPair => {
                 // The dialer's code channel closes: it reports "cancelled" and hangs up.
                 *self.codes.lock().unwrap() = None;
@@ -1182,6 +1185,7 @@ mod tests {
         edges: Mutex<Vec<Edge>>,
         clipboard: Mutex<Vec<bool>>,
         hotkey_recording: Mutex<Vec<bool>>,
+        files: Mutex<Vec<String>>,
     }
 
     impl EngineLink for Fake {
@@ -1200,6 +1204,9 @@ mod tests {
         }
         fn set_hotkey_recording(&self, on: bool) {
             self.hotkey_recording.lock().unwrap().push(on);
+        }
+        fn send_file(&self, path: String) {
+            self.files.lock().unwrap().push(path);
         }
     }
 
@@ -1400,6 +1407,14 @@ mod tests {
         prefs.device_name = "Renamed".into();
         prefs.clipboard = false;
         prefs
+    }
+
+    #[test]
+    fn send_file_command_reaches_the_engine() {
+        let a = start(ident(), None);
+        a.cmd(Command::SendFile { path: "/x/a.pdf".into() });
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(a.engine.files.lock().unwrap().as_slice(), &["/x/a.pdf".to_string()]);
     }
 
     #[test]
