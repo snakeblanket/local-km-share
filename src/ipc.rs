@@ -135,6 +135,10 @@ pub enum Event {
         ok: u32,
         failed: u32,
         result: BatchResult,
+        /// It was a copied file list on its way to or from the clipboard (no "received"
+        /// notice; the paste is the news).
+        #[serde(default)]
+        clip: bool,
     },
 }
 
@@ -311,6 +315,7 @@ mod tests {
                     ok: 11,
                     failed: 1,
                     result: result.clone(),
+                    clip: false,
                 };
                 let s = serde_json::to_string(&ev).unwrap();
                 assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), ev);

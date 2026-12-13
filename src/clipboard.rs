@@ -12,9 +12,13 @@ use crate::blob::{spawn_send, BlobReceiver, RecvOutcome, SendEvent, SendHandle};
 use crate::clipbundle::{html_fragment, Bundle};
 use crate::clipimg::{self, Rgba};
 use crate::cliprtf;
+use crate::filexfer::FileSync;
 use crate::protocol::{BlobKind, Msg, Os, FILE_ID_BIT, MAX_CLIPBOARD, MAX_IMAGE_PNG};
+use crate::xfile;
 use log::{debug, info, warn};
 use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -27,6 +31,11 @@ enum Cmd {
     /// A clipboard item received from the peer (text, perhaps with HTML and RTF): put it on
     /// our clipboard.
     ApplyRich(Bundle),
+    /// A copied file list received from the peer (kept in the staging folder): put it on our
+    /// clipboard.
+    ApplyFiles(Vec<PathBuf>),
+    /// Our last file list did not reach the peer: send it again at the next handover.
+    ForgetFiles,
     /// New connection: the peer's clipboard is unknown again.
     Reset,
     /// A `Blob*` message from the peer, and the link to answer on.
@@ -43,11 +52,13 @@ pub struct ClipSync {
 }
 
 impl ClipSync {
-    /// Always starts the worker, so sharing can be turned on later with `set_enabled`.
-    pub fn new(enabled: bool) -> ClipSync {
+    /// Always starts the worker, so sharing can be turned on later with `set_enabled`. Copied
+    /// files are shared through `files`.
+    pub fn with_files(enabled: bool, files: FileSync) -> ClipSync {
+        let files = Some(files);
         let enabled = Arc::new(AtomicBool::new(enabled));
         let (tx, rx) = mpsc::channel();
-        match thread::Builder::new().name("clipboard".into()).spawn(move || worker(rx)) {
+        match thread::Builder::new().name("clipboard".into()).spawn(move || worker(rx, files)) {
             Ok(_) => ClipSync { tx: Some(tx), enabled },
             Err(e) => {
                 warn!("clipboard sharing disabled: {e}");
@@ -77,6 +88,23 @@ impl ClipSync {
 
     pub fn apply(&self, text: String) {
         self.apply_rich(Bundle { text, ..Default::default() });
+    }
+
+    /// A copied file list arrived (see `filexfer::ClipHooks`): put it on our clipboard.
+    pub fn apply_files(&self, paths: Vec<PathBuf>) {
+        if !self.enabled() {
+            return;
+        }
+        self.send(Cmd::ApplyFiles(paths));
+    }
+
+    /// Our copied file list did not get through: the next handover sends it again.
+    pub fn forget_files(&self) {
+        self.send(Cmd::ForgetFiles);
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled()
     }
 
     pub fn apply_rich(&self, b: Bundle) {
@@ -171,6 +199,10 @@ trait ClipIo {
     fn write_base(&mut self, b: &Bundle) -> Result<(), String>;
     /// Adds RTF to the item just written, keeping its other formats.
     fn append_rtf(&mut self, rtf: &[u8]) -> Result<(), String>;
+    /// The files and folders copied in the file manager, empty if there are none.
+    fn read_files(&mut self) -> Vec<PathBuf>;
+    /// Replaces the clipboard with a list of files to paste.
+    fn write_files(&mut self, paths: &[PathBuf]) -> Result<(), String>;
 }
 
 struct ArboardIo {
@@ -195,6 +227,57 @@ impl ClipIo for ArboardIo {
 
     fn append_rtf(&mut self, rtf: &[u8]) -> Result<(), String> {
         cliprtf::append_rtf(rtf)
+    }
+
+    fn read_files(&mut self) -> Vec<PathBuf> {
+        self.cb.get().file_list().unwrap_or_default()
+    }
+
+    fn write_files(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+        self.cb.set().file_list(paths).map_err(|e| e.to_string())
+    }
+}
+
+/// What identifies a copied file list: the paths, their sizes and modification times (a
+/// folder only by its own time).
+fn files_fingerprint(paths: &[PathBuf]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in paths {
+        p.hash(&mut h);
+        if let Ok(m) = std::fs::metadata(p) {
+            m.len().hash(&mut h);
+            m.modified().ok().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Sends a copied file list (through `send`) unless the peer already has it. Returns true
+/// when the clipboard holds a file list: then it is the file list that counts, not the file
+/// names the file manager also puts there as text, and the caller does nothing else.
+fn push_files(io: &mut dyn ClipIo, state: &mut SyncState, send: &mut dyn FnMut(Vec<PathBuf>)) -> bool {
+    let paths = io.read_files();
+    if paths.is_empty() {
+        return false;
+    }
+    if paths.iter().any(|p| xfile::in_clip_staging(p)) {
+        return true; // what the other computer sent us: it does not go back
+    }
+    if state.outgoing_files(files_fingerprint(&paths)) {
+        debug!("clipboard: sending {} copied file(s)", paths.len());
+        send(paths);
+    }
+    true
+}
+
+/// Puts the other computer's copied files on our clipboard.
+fn apply_files(io: &mut dyn ClipIo, state: &mut SyncState, paths: &[PathBuf]) {
+    match io.write_files(paths) {
+        Ok(()) => {
+            info!("clipboard: received {} copied file(s)", paths.len());
+            state.received_files();
+        }
+        Err(e) => warn!("clipboard: cannot put the files on the clipboard: {e}"),
     }
 }
 
@@ -233,7 +316,7 @@ fn apply_bundle(io: &mut dyn ClipIo, state: &mut SyncState, b: Bundle) {
     state.received(if back.text.is_empty() { b } else { back });
 }
 
-fn worker(rx: Receiver<Cmd>) {
+fn worker(rx: Receiver<Cmd>, files: Option<FileSync>) {
     let mut io = match arboard::Clipboard::new() {
         Ok(cb) => ArboardIo { cb },
         Err(e) => {
@@ -262,7 +345,14 @@ fn worker(rx: Receiver<Cmd>) {
                 tr.abort();
             }
             Cmd::Abort => tr.abort(),
+            Cmd::ForgetFiles => state.forget_files(),
+            Cmd::ApplyFiles(paths) => apply_files(&mut io, &mut state, &paths),
             Cmd::Push(link) => {
+                if let Some(files) = &files {
+                    if push_files(&mut io, &mut state, &mut |p| files.send_clip(p, link.clone())) {
+                        continue;
+                    }
+                }
                 if push_bundle(&mut io, &mut state, &link) {
                     continue;
                 }
@@ -375,9 +465,33 @@ struct SyncState {
     /// Hash of the image both sides are known to share (see `clipimg::hash`). At most one of
     /// `shared` and `shared_image` is set: the last thing shared wins.
     shared_image: Option<[u8; 32]>,
+    /// Fingerprint of the copied file list sent last (see `files_fingerprint`).
+    shared_files: Option<u64>,
 }
 
 impl SyncState {
+    /// True if the file list with this fingerprint should be sent; it is then remembered.
+    fn outgoing_files(&mut self, fp: u64) -> bool {
+        if self.shared_files == Some(fp) {
+            return false;
+        }
+        self.shared_files = Some(fp);
+        self.shared = None;
+        self.shared_image = None;
+        true
+    }
+
+    fn forget_files(&mut self) {
+        self.shared_files = None;
+    }
+
+    /// The other computer's files are on our clipboard now.
+    fn received_files(&mut self) {
+        self.shared_files = None;
+        self.shared = None;
+        self.shared_image = None;
+    }
+
     /// Returns what to send (limits applied), or `None` if it is empty, too large for the
     /// text limit or already shared. Formatting counts: the same text with other HTML is new.
     fn outgoing(&mut self, b: Bundle) -> Option<Bundle> {
@@ -390,6 +504,7 @@ impl SyncState {
         }
         self.shared = Some(b.clone());
         self.shared_image = None;
+        self.shared_files = None;
         Some(b)
     }
 
@@ -398,6 +513,7 @@ impl SyncState {
     fn received(&mut self, b: Bundle) {
         self.shared = b.fit();
         self.shared_image = None;
+        self.shared_files = None;
     }
 
     /// True if the image with hash `h` should be sent (it is not what the peer already has);
@@ -408,6 +524,7 @@ impl SyncState {
         }
         self.shared_image = Some(h);
         self.shared = None;
+        self.shared_files = None;
         true
     }
 
@@ -421,6 +538,7 @@ impl SyncState {
     fn received_image(&mut self, h: [u8; 32]) {
         self.shared_image = Some(h);
         self.shared = None;
+        self.shared_files = None;
     }
 }
 
@@ -558,7 +676,8 @@ mod tests {
 
     #[test]
     fn disabled_sharing_rejects_blob_start() {
-        let clip = ClipSync::new(false);
+        let (ev, _events) = mpsc::channel();
+        let clip = ClipSync::with_files(false, FileSync::new(ev));
         let (reply, rx) = mpsc::channel();
         clip.blob_msg(start(3, 10), reply.clone());
         assert!(matches!(rx.try_recv(), Ok(Msg::BlobCancel { id: 3 })));
@@ -670,6 +789,9 @@ mod tests {
     /// write, the way a system may rewrite what it is given.
     #[derive(Default)]
     struct FakeIo {
+        files: Vec<std::path::PathBuf>,
+        files_fail: bool,
+        written_files: Vec<Vec<std::path::PathBuf>>,
         content: Bundle,
         base_fails: bool,
         rtf_fails: bool,
@@ -689,6 +811,17 @@ mod tests {
             self.content = Bundle { text: b.text.clone(), html: b.html.clone(), rtf: None };
             Ok(())
         }
+        fn read_files(&mut self) -> Vec<std::path::PathBuf> {
+            self.files.clone()
+        }
+        fn write_files(&mut self, paths: &[std::path::PathBuf]) -> Result<(), String> {
+            if self.files_fail {
+                return Err("busy".into());
+            }
+            self.written_files.push(paths.to_vec());
+            self.files = paths.to_vec();
+            Ok(())
+        }
         fn append_rtf(&mut self, rtf: &[u8]) -> Result<(), String> {
             if self.rtf_fails {
                 return Err("busy".into());
@@ -703,6 +836,82 @@ mod tests {
 
     fn rich(t: &str, h: Option<&str>, r: Option<&[u8]>) -> Bundle {
         Bundle { text: t.into(), html: h.map(Into::into), rtf: r.map(<[u8]>::to_vec) }
+    }
+
+    fn push_list(io: &mut FakeIo, state: &mut SyncState) -> (bool, Vec<Vec<std::path::PathBuf>>) {
+        let mut sent = Vec::new();
+        let handled = push_files(io, state, &mut |p| sent.push(p));
+        (handled, sent)
+    }
+
+    #[test]
+    fn a_copied_file_list_is_sent_instead_of_the_file_names_as_text() {
+        let d = crate::xfile::test_dir("clip-list");
+        let f = d.join("a.txt");
+        std::fs::write(&f, b"x").unwrap();
+        // Finder also puts the names on the clipboard as text; they are not what is wanted.
+        let mut io = FakeIo { files: vec![f.clone()], content: tb("a.txt"), ..Default::default() };
+        let (handled, sent) = push_list(&mut io, &mut SyncState::default());
+        assert!(handled);
+        assert_eq!(sent, [vec![f]]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_same_list_is_not_sent_twice_but_a_changed_one_is() {
+        let d = crate::xfile::test_dir("clip-list-twice");
+        let f = d.join("a.txt");
+        std::fs::write(&f, b"x").unwrap();
+        let mut io = FakeIo { files: vec![f.clone()], ..Default::default() };
+        let mut st = SyncState::default();
+        assert_eq!(push_list(&mut io, &mut st).1.len(), 1);
+        let (handled, again) = push_list(&mut io, &mut st);
+        assert!(handled && again.is_empty(), "handled, but nothing to send; the text path is not tried");
+        std::fs::write(&f, b"longer now").unwrap();
+        assert_eq!(push_list(&mut io, &mut st).1.len(), 1, "a changed file is new");
+        st.forget_files();
+        assert_eq!(push_list(&mut io, &mut st).1.len(), 1, "after a failed send it is tried again");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn files_that_came_from_the_other_side_do_not_go_back() {
+        let staged = crate::xfile::clip_staging_dir().join("clip/a.txt");
+        let mut io = FakeIo { files: vec![staged], ..Default::default() };
+        let (handled, sent) = push_list(&mut io, &mut SyncState::default());
+        assert!(handled && sent.is_empty());
+    }
+
+    #[test]
+    fn no_file_list_leaves_it_to_text_and_images() {
+        let mut io = FakeIo { content: tb("hi"), ..Default::default() };
+        assert!(!push_list(&mut io, &mut SyncState::default()).0);
+    }
+
+    #[test]
+    fn sharing_text_or_an_image_after_files_sends_it_even_if_unchanged() {
+        let d = crate::xfile::test_dir("clip-list-then-text");
+        let f = d.join("a.txt");
+        std::fs::write(&f, b"x").unwrap();
+        let mut st = SyncState::default();
+        let mut io = FakeIo { files: vec![f], ..Default::default() };
+        assert_eq!(push_list(&mut io, &mut st).1.len(), 1);
+        assert!(st.outgoing(tb("hi")).is_some());
+        io.files.clear();
+        assert!(st.outgoing(tb("hi")).is_none());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn apply_files_writes_the_list_and_a_failure_only_warns() {
+        let mut io = FakeIo::default();
+        let list = vec![std::path::PathBuf::from("/x/clip/a")];
+        apply_files(&mut io, &mut SyncState::default(), &list);
+        assert_eq!(io.written_files.len(), 1);
+        assert_eq!(io.written_files[0], list);
+        let mut bad = FakeIo { files_fail: true, ..Default::default() };
+        apply_files(&mut bad, &mut SyncState::default(), &list);
+        assert!(bad.written_files.is_empty());
     }
 
     #[test]

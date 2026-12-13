@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-pub const VERSION: u8 = 9;
+pub const VERSION: u8 = 10;
 
 /// Largest TCP frame accepted; bounds the allocation a peer can cause.
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
@@ -27,6 +27,14 @@ pub const MAX_PATH_DEPTH: usize = 32;
 /// an offer may add up to (so the offer always fits a message).
 pub const MAX_BATCH_DIRS_TOTAL: usize = MAX_BATCH_DIRS + MAX_BATCH_FILES;
 pub const MAX_OFFER_DIR_BYTES: usize = 1 << 20;
+/// Most bytes and files of a copied file list that is shared through the clipboard.
+pub const MAX_CLIP_FILES_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_CLIP_FILES_COUNT: usize = 1_000;
+
+/// Whether a copied file list is small enough to travel with the clipboard.
+pub fn clip_within_limits(count: usize, total: u64) -> bool {
+    count <= MAX_CLIP_FILES_COUNT && total <= MAX_CLIP_FILES_BYTES
+}
 /// A receiver drops an open batch after this long without any message of it.
 pub const BATCH_IDLE: Duration = Duration::from_secs(30);
 /// A sender waits this long for the answer to its `FilesOffer`.
@@ -234,6 +242,9 @@ pub enum Msg {
         count: u32,
         total: u64,
         empty_dirs: Vec<String>,
+        /// A copied file list for the other computer's clipboard (see `filexfer`): `root` is
+        /// then the one folder its top-level items are in.
+        clip: bool,
     },
     /// Receiver -> sender: the answer to `FilesOffer`; `reason` when refused.
     FilesReply {
@@ -406,8 +417,10 @@ mod tests {
                 count: 12,
                 total: 1 << 33,
                 empty_dirs: vec!["빈/폴더".into(), String::new()],
+                clip: false,
             },
-            Msg::FilesOffer { batch: 4, root: None, count: 1, total: 5, empty_dirs: vec![] },
+            Msg::FilesOffer { batch: 4, root: None, count: 1, total: 5, empty_dirs: vec![], clip: false },
+            Msg::FilesOffer { batch: 5, root: Some("clip".into()), count: 2, total: 9, empty_dirs: vec![], clip: true },
             Msg::FilesReply { batch: 3, accept: false, reason: Some("too_many".into()) },
             Msg::FilesReply { batch: 3, accept: true, reason: None },
             Msg::FilesDone { batch: 3, sent: 11, failed: 1 },
@@ -459,6 +472,14 @@ mod tests {
     }
 
     #[test]
+    fn clip_limits_are_inclusive() {
+        assert!(clip_within_limits(1000, MAX_CLIP_FILES_BYTES));
+        assert!(!clip_within_limits(1001, 0));
+        assert!(!clip_within_limits(1, MAX_CLIP_FILES_BYTES + 1));
+        assert_eq!(VERSION, 10);
+    }
+
+    #[test]
     fn blob_variants_are_appended() {
         // postcard numbers enum variants in declaration order: the new ones must come last.
         assert_eq!(postcard::to_stdvec(&Msg::Clipboard { text: String::new() }).unwrap()[0], 8);
@@ -470,7 +491,7 @@ mod tests {
         let cancel = postcard::to_stdvec(&Msg::BlobCancel { id: 0 }).unwrap()[0];
         let first = |m: Msg| postcard::to_stdvec(&m).unwrap()[0];
         assert_eq!(first(Msg::ClipboardRich { items: vec![] }), cancel + 1);
-        let offer = Msg::FilesOffer { batch: 0, root: None, count: 0, total: 0, empty_dirs: vec![] };
+        let offer = Msg::FilesOffer { batch: 0, root: None, count: 0, total: 0, empty_dirs: vec![], clip: false };
         assert_eq!(first(offer), cancel + 2);
         assert_eq!(first(Msg::FilesReply { batch: 0, accept: true, reason: None }), cancel + 3);
         assert_eq!(first(Msg::FilesDone { batch: 0, sent: 0, failed: 0 }), cancel + 4);

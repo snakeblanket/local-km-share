@@ -10,8 +10,8 @@
 use crate::blob::{spawn_send_file, BlobReceiver, RecvOutcome, SendEvent, SendHandle};
 use crate::ipc::{BatchResult, Event, FileDir, FileState};
 use crate::protocol::{
-    is_file_id, BlobKind, Msg, BATCH_IDLE, BLOB_ACK_TIMEOUT, FILE_ID_BIT, MAX_BATCH_BYTES, MAX_BATCH_DIRS,
-    MAX_BATCH_DIRS_TOTAL, MAX_BATCH_FILES, MAX_FILE, MAX_OFFER_DIR_BYTES, OFFER_REPLY,
+    clip_within_limits, is_file_id, BlobKind, Msg, BATCH_IDLE, BLOB_ACK_TIMEOUT, FILE_ID_BIT, MAX_BATCH_BYTES,
+    MAX_BATCH_DIRS, MAX_BATCH_DIRS_TOTAL, MAX_BATCH_FILES, MAX_FILE, MAX_OFFER_DIR_BYTES, OFFER_REPLY,
 };
 use crate::xfile;
 use crate::xscan::{self, Item, ScanError};
@@ -19,6 +19,7 @@ use log::{info, warn};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,20 +36,35 @@ enum Cmd {
         folder: bool,
         link: Option<Sender<Msg>>,
         paused: bool,
+        /// A copied file list for the other computer's clipboard.
+        clip: bool,
     },
+    /// Where the clipboard worker wants to hear about clipboard file lists.
+    Hooks(ClipHooks),
     /// A `Blob*` or `Files*` message from the peer, and the link to answer on.
     Blob(Msg, Sender<Msg>),
     /// A folder scan finished (on its own thread, so a slow disk does not stall the worker).
-    Scanned {
-        gen: u32,
-        result: Result<xscan::Scan, ScanError>,
-        link: Sender<Msg>,
-    },
+    Scanned { gen: u32, result: Result<xscan::Scan, ScanError>, link: Sender<Msg> },
     /// Which side of the session this machine is (`SessionInfo::wins_ties`).
     Side(bool),
     /// Drop everything in progress, for this reason (see `BatchResult`); "cancelled" is the
     /// user's own doing.
     Abort(&'static str),
+}
+
+/// How the file worker reaches the clipboard worker (they are separate threads).
+#[derive(Clone)]
+pub struct ClipHooks {
+    /// A copied file list arrived whole: its top-level paths, to put on the clipboard.
+    pub received: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>,
+    /// Sending our copied file list failed in a way that deserves another try at the next
+    /// handover (the other side was busy, paused or away).
+    pub send_failed: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Failures of a clipboard send that the next handover should try again.
+fn worth_retrying(reason: &str) -> bool {
+    matches!(reason, "busy" | "paused" | "peer_paused" | "not_connected" | "timeout")
 }
 
 /// Handle to the file worker.
@@ -77,11 +93,29 @@ impl FileSync {
         batch_idle: Duration,
         offer_reply: Duration,
     ) -> FileSync {
+        FileSync::spawn(events, dir, xfile::clip_staging_dir(), batch_idle, offer_reply)
+    }
+
+    /// Like `new_with`, with the clipboard staging folder somewhere else (tests).
+    #[cfg(test)]
+    pub fn new_with_clip_dir(events: Sender<Event>, dir: PathBuf, clip_dir: PathBuf) -> FileSync {
+        FileSync::spawn(events, dir, clip_dir, BATCH_IDLE, OFFER_REPLY)
+    }
+
+    fn spawn(
+        events: Sender<Event>,
+        dir: PathBuf,
+        clip_dir: PathBuf,
+        batch_idle: Duration,
+        offer_reply: Duration,
+    ) -> FileSync {
         let (tx, rx) = mpsc::channel();
         let wtx = tx.clone();
-        let spawned = thread::Builder::new()
-            .name("filexfer".into())
-            .spawn(move || Worker::new(events, dir, batch_idle, offer_reply, wtx).run(rx));
+        let spawned = thread::Builder::new().name("filexfer".into()).spawn(move || {
+            // What a run that ended badly left of the other computer's copied files.
+            xfile::clean_clip_staging(&clip_dir);
+            Worker::new(events, dir, clip_dir, batch_idle, offer_reply, wtx).run(rx)
+        });
         if let Err(e) = spawned {
             warn!("file transfer disabled: {e}");
         }
@@ -91,7 +125,18 @@ impl FileSync {
     /// Sends `paths` over `link` (`None`: not connected): each is a file, or with `folder` the
     /// first is a folder sent whole. `paused`: sharing is paused.
     pub fn send_files(&self, paths: Vec<PathBuf>, folder: bool, link: Option<Sender<Msg>>, paused: bool) {
-        let _ = self.tx.send(Cmd::Send { paths, folder, link, paused });
+        let _ = self.tx.send(Cmd::Send { paths, folder, link, paused, clip: false });
+    }
+
+    /// Sends the copied file list `paths` (files and folders) over `link` to the other
+    /// computer's clipboard.
+    pub fn send_clip(&self, paths: Vec<PathBuf>, link: Sender<Msg>) {
+        let _ = self.tx.send(Cmd::Send { paths, folder: false, link: Some(link), paused: false, clip: true });
+    }
+
+    /// Tells the worker how to reach the clipboard worker.
+    pub fn set_clip_hooks(&self, hooks: ClipHooks) {
+        let _ = self.tx.send(Cmd::Hooks(hooks));
     }
 
     /// A `Blob*` or `Files*` message of a file transfer; `reply` is the link to the peer.
@@ -136,6 +181,7 @@ struct SendBatch {
     name: String,
     folder: bool,
     count: u32,
+    clip: bool,
     /// Folders that could not be listed: each counts as one thing that did not go.
     unreadable: u32,
     queue: VecDeque<Item>,
@@ -148,9 +194,20 @@ struct SendBatch {
     cur: Option<Outgoing>,
 }
 
+/// A `Msg::FilesOffer` as the receiver takes it.
+struct Offer {
+    batch: u32,
+    root: Option<String>,
+    count: u32,
+    total: u64,
+    empty_dirs: Vec<String>,
+    clip: bool,
+}
+
 /// The batch being received.
 struct RecvBatch {
     id: u32,
+    clip: bool,
     /// The root folder made for it, if it has one.
     root: Option<PathBuf>,
     /// The root folder's name as offered (sanitized), or the first file's.
@@ -186,8 +243,15 @@ struct Worker {
     offer_reply: Duration,
     /// Our own queue, for the results of scans.
     tx: Sender<Cmd>,
-    /// A scan in progress: its generation, the name shown and whether it is a folder.
-    scanning: Option<(u32, String, bool)>,
+    hooks: Option<ClipHooks>,
+    /// The last copied file list that arrived whole: what the clipboard points at. It goes
+    /// when the next one has arrived whole, not before.
+    prev_clip: Option<PathBuf>,
+    /// Where clipboard files are received.
+    clip_dir: PathBuf,
+    /// A scan in progress: its generation, the name shown, whether it is a folder and whether
+    /// it is a clipboard file list.
+    scanning: Option<(u32, String, bool, bool)>,
     scan_gen: u32,
 }
 
@@ -212,6 +276,7 @@ impl Worker {
     fn new(
         events: Sender<Event>,
         dir: PathBuf,
+        clip_dir: PathBuf,
         batch_idle: Duration,
         offer_reply: Duration,
         tx: Sender<Cmd>,
@@ -231,6 +296,9 @@ impl Worker {
             batch_idle,
             offer_reply,
             tx,
+            hooks: None,
+            prev_clip: None,
+            clip_dir,
             scanning: None,
             scan_gen: 0,
         }
@@ -255,14 +323,20 @@ impl Worker {
         }
     }
 
-    fn batch_event(&self, dir: FileDir, name: &str, folder: bool, c: [u32; 3], result: BatchResult) {
+    fn batch_event(&self, dir: FileDir, name: &str, folder: bool, c: [u32; 3], result: BatchResult, clip: bool) {
         let [count, ok, failed] = c;
-        let _ = self.events.send(Event::Batch { dir, name: name.to_string(), folder, count, ok, failed, result });
+        if let (true, FileDir::Send, BatchResult::Failed { reason }, Some(h)) = (clip, dir, &result, &self.hooks) {
+            if worth_retrying(reason) {
+                (h.send_failed)();
+            }
+        }
+        let _ = self.events.send(Event::Batch { dir, name: name.to_string(), folder, count, ok, failed, result, clip });
     }
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Send { paths, folder, link, paused } => self.start_send(paths, folder, link, paused),
+            Cmd::Send { paths, folder, link, paused, clip } => self.start_send(paths, folder, link, paused, clip),
+            Cmd::Hooks(h) => self.hooks = Some(h),
             Cmd::Blob(msg, reply) => {
                 self.reply = Some(reply.clone());
                 if let Some(b) = self.recv.as_mut() {
@@ -278,11 +352,11 @@ impl Worker {
 
     // ---- sending ----
 
-    fn start_send(&mut self, paths: Vec<PathBuf>, folder: bool, link: Option<Sender<Msg>>, paused: bool) {
+    fn start_send(&mut self, paths: Vec<PathBuf>, folder: bool, link: Option<Sender<Msg>>, paused: bool, clip: bool) {
         let name =
             paths.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let fail = |w: &Worker, reason: &str| {
-            w.batch_event(FileDir::Send, &name, folder, [0, 0, 0], BatchResult::Failed { reason: reason.into() })
+            w.batch_event(FileDir::Send, &name, folder, [0, 0, 0], BatchResult::Failed { reason: reason.into() }, clip)
         };
         let Some(link) = link else { return fail(self, "not_connected") };
         if paused {
@@ -295,27 +369,35 @@ impl Worker {
         let gen = self.scan_gen;
         let (tx, scan_link) = (self.tx.clone(), link);
         let spawned = thread::Builder::new().name("filexfer-scan".into()).spawn(move || {
-            let result = xscan::scan(&paths, folder);
+            let result = if clip { xscan::scan_clip(&paths) } else { xscan::scan(&paths, folder) };
             let _ = tx.send(Cmd::Scanned { gen, result, link: scan_link });
         });
         match spawned {
-            Ok(_) => self.scanning = Some((gen, name, folder)),
+            Ok(_) => self.scanning = Some((gen, name, folder, clip)),
             Err(_) => fail(self, "unreadable"),
         }
     }
 
     /// The scan is done: offers the batch, unless it was cancelled meanwhile.
     fn finish_send(&mut self, gen: u32, result: Result<xscan::Scan, ScanError>, link: Sender<Msg>) {
-        let Some((_, name, folder)) = self.scanning.take_if(|s| s.0 == gen) else { return };
+        let Some((_, name, folder, clip)) = self.scanning.take_if(|s| s.0 == gen) else { return };
         let fail = |w: &Worker, reason: &str| {
-            w.batch_event(FileDir::Send, &name, folder, [0, 0, 0], BatchResult::Failed { reason: reason.into() })
+            w.batch_event(FileDir::Send, &name, folder, [0, 0, 0], BatchResult::Failed { reason: reason.into() }, clip)
         };
         let scan = match result {
             Ok(s) => s,
             Err(ScanError::Unreadable) => return fail(self, "unreadable"),
+            Err(ScanError::TooMany | ScanError::TooLarge(_)) if clip => return fail(self, "clip_too_large"),
             Err(ScanError::TooMany) => return fail(self, "too_many"),
             Err(ScanError::TooLarge(_)) => return fail(self, "too_large"),
         };
+        if clip && !clip_within_limits(scan.items.len(), scan.total) {
+            return fail(self, "clip_too_large");
+        }
+        if clip && scan.unreadable_dirs > 0 {
+            // The other side would paste a copy with a hole in it and think it was whole.
+            return fail(self, "unreadable");
+        }
         if scan.skipped_links > 0 {
             info!("file transfer: {} symbolic link(s) not sent", scan.skipped_links);
         }
@@ -331,6 +413,7 @@ impl Worker {
             count,
             total: scan.total,
             empty_dirs: scan.empty_dirs,
+            clip,
         });
         let first = scan.items.first().map(|i| last_component(&i.rel)).unwrap_or_default();
         let _ = self.events.send(file_event(
@@ -346,6 +429,7 @@ impl Worker {
             name: shown,
             folder: scan.root.is_some(),
             count,
+            clip,
             unreadable: scan.unreadable_dirs,
             queue: scan.items.into(),
             offered_at: Some(Instant::now()),
@@ -442,7 +526,7 @@ impl Worker {
             info!("file transfer: sent {} ({} ok, {} failed)", b.name, b.ok, b.failed);
         }
         let counts = [b.count + b.unreadable, b.ok, b.failed + b.unreadable];
-        self.batch_event(FileDir::Send, &b.name, b.folder, counts, result);
+        self.batch_event(FileDir::Send, &b.name, b.folder, counts, result, b.clip);
     }
 
     // ---- messages ----
@@ -477,8 +561,8 @@ impl Worker {
                 let outcome = self.receiver.on_end(id);
                 self.answer(id, outcome, reply);
             }
-            Msg::FilesOffer { batch, root, count, total, empty_dirs } => {
-                self.on_offer(batch, root, count, total, empty_dirs, reply)
+            Msg::FilesOffer { batch, root, count, total, empty_dirs, clip } => {
+                self.on_offer(Offer { batch, root, count, total, empty_dirs, clip }, reply)
             }
             Msg::FilesReply { batch, accept, reason } => {
                 let waiting = self.send.as_ref().is_some_and(|b| b.id == batch && b.offered_at.is_some());
@@ -516,20 +600,19 @@ impl Worker {
     // ---- receiving ----
 
     /// A batch is offered: refuses it (with the reason) or makes its root folder and accepts.
-    fn on_offer(
-        &mut self,
-        batch: u32,
-        root: Option<String>,
-        count: u32,
-        total: u64,
-        empty_dirs: Vec<String>,
-        reply: &Sender<Msg>,
-    ) {
+    fn on_offer(&mut self, offer: Offer, reply: &Sender<Msg>) {
+        let Offer { batch, root, count, total, empty_dirs, clip } = offer;
         let answer = |accept: bool, reason: Option<&str>| {
             let _ = reply.send(Msg::FilesReply { batch, accept, reason: reason.map(String::from) });
         };
         if self.recv.is_some() || self.receiver.active_id().is_some() {
             return answer(false, Some("busy"));
+        }
+        if clip && root.is_none() {
+            return answer(false, Some("invalid")); // a copied list always comes in its folder
+        }
+        if clip && !clip_within_limits(count as usize, total) {
+            return answer(false, Some("too_many"));
         }
         let dir_bytes: usize = empty_dirs.iter().map(|d| d.len() + 8).sum();
         if count as usize > MAX_BATCH_FILES || empty_dirs.len() > MAX_BATCH_DIRS || dir_bytes > MAX_OFFER_DIR_BYTES {
@@ -543,14 +626,22 @@ impl Worker {
         if root.is_none() && (count == 0 || !dirs.is_empty()) {
             return answer(false, Some("invalid"));
         }
-        if !self.cleaned {
+        if !clip && !self.cleaned {
             self.cleaned = true;
             xfile::clean_stale(&self.dir);
         }
+        if clip {
+            // The copy that is here stays (the clipboard may point at it) until this one is whole.
+            if let Err(e) = std::fs::create_dir_all(&self.clip_dir) {
+                warn!("file transfer: cannot make the clipboard folder: {e}");
+                return answer(false, Some("disk"));
+            }
+        }
+        let parent = if clip { self.clip_dir.clone() } else { self.dir.clone() };
         let (root_path, name) = match &root {
             Some(r) => {
                 let name = xfile::sanitize_name(r);
-                match xfile::claim_dir(&self.dir, &name) {
+                match xfile::claim_dir(&parent, &name) {
                     Ok(p) => (Some(p), name),
                     Err(e) => {
                         warn!("file transfer: cannot create the folder for {name}: {e}");
@@ -572,8 +663,12 @@ impl Worker {
             }
         }
         info!("file transfer: receiving {count} file(s), {total} bytes");
+        if clip {
+            self.receiver.set_part_dir(self.clip_dir.clone()); // (end_recv puts it back)
+        }
         self.recv = Some(RecvBatch {
             id: batch,
+            clip,
             root: root_path,
             name,
             count,
@@ -688,6 +783,7 @@ impl Worker {
     fn end_recv(&mut self, result: BatchResult, peer_failed: u32) {
         let Some(b) = self.recv.take() else { return };
         self.receiver.reset();
+        self.receiver.set_part_dir(self.dir.clone());
         let result = match result {
             BatchResult::Done { .. } => {
                 let path = match (&b.root, b.ok) {
@@ -699,15 +795,26 @@ impl Worker {
             }
             other => other,
         };
-        if !matches!(result, BatchResult::Done { .. }) && b.ok == 0 {
-            // Nothing arrived: its folder (made empty by us a moment ago, or holding only
-            // empty folders of ours) is not left behind.
-            if let Some(root) = &b.root {
-                let _ = std::fs::remove_dir_all(root);
+        let failed = b.failed.max(peer_failed);
+        let whole = b.clip && matches!(result, BatchResult::Done { .. }) && failed == 0 && b.ok == b.count;
+        // Nothing arrived (its folder is empty or holds only empty folders of ours), or a copied
+        // list that is not whole: not left behind.
+        let drop_root = if b.clip { !whole } else { !matches!(result, BatchResult::Done { .. }) && b.ok == 0 };
+        if let (true, Some(root)) = (drop_root, &b.root) {
+            let _ = std::fs::remove_dir_all(root);
+        }
+        self.batch_event(FileDir::Recv, &b.name, b.root.is_some(), [b.count, b.ok, failed], result, b.clip);
+        if let (true, Some(root), Some(h)) = (whole, &b.root, &self.hooks) {
+            // Only a whole copy is put on the clipboard; half of one would paste as if it were all.
+            let mut paths: Vec<PathBuf> =
+                std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).collect();
+            paths.sort();
+            (h.received)(paths);
+            // The copy before this one is no longer what the clipboard points at.
+            if let Some(old) = self.prev_clip.replace(root.clone()).filter(|old| old != root) {
+                let _ = std::fs::remove_dir_all(old);
             }
         }
-        let failed = b.failed.max(peer_failed);
-        self.batch_event(FileDir::Recv, &b.name, b.root.is_some(), [b.count, b.ok, failed], result);
     }
 
     fn tick(&mut self) {
@@ -750,8 +857,8 @@ impl Worker {
                 BatchResult::Failed { reason: reason.to_string() }
             }
         };
-        if let Some((_, name, folder)) = self.scanning.take() {
-            self.batch_event(FileDir::Send, &name, folder, [0, 0, 0], result());
+        if let Some((_, name, folder, clip)) = self.scanning.take() {
+            self.batch_event(FileDir::Send, &name, folder, [0, 0, 0], result(), clip);
         }
         if let Some(b) = self.send.as_mut() {
             if let Some(o) = b.cur.take() {
@@ -778,7 +885,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::BLOB_CHUNK;
+    use crate::protocol::{BLOB_CHUNK, MAX_CLIP_FILES_BYTES, MAX_CLIP_FILES_COUNT};
     use std::path::Path;
 
     type Batch = (FileDir, String, bool, u32, u32, u32, BatchResult);
@@ -787,7 +894,7 @@ mod tests {
     fn final_batch(rx: &Receiver<Event>, secs: u64) -> Batch {
         let end = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < end {
-            if let Ok(Event::Batch { dir, name, folder, count, ok, failed, result }) =
+            if let Ok(Event::Batch { dir, name, folder, count, ok, failed, result, .. }) =
                 rx.recv_timeout(Duration::from_millis(50))
             {
                 return (dir, name, folder, count, ok, failed, result);
@@ -918,6 +1025,18 @@ mod tests {
             total: u64,
             empty: &[&str],
         ) -> (bool, Option<String>) {
+            self.offer_with(batch, root, count, total, empty, false)
+        }
+
+        fn offer_with(
+            &self,
+            batch: u32,
+            root: Option<&str>,
+            count: u32,
+            total: u64,
+            empty: &[&str],
+            clip: bool,
+        ) -> (bool, Option<String>) {
             self.fs.blob_msg(
                 Msg::FilesOffer {
                     batch,
@@ -925,6 +1044,7 @@ mod tests {
                     count,
                     total,
                     empty_dirs: empty.iter().map(|s| s.to_string()).collect(),
+                    clip,
                 },
                 self.reply.clone(),
             );
@@ -1188,7 +1308,7 @@ mod tests {
         let fs = FileSync::new_with_timeouts(ev, dir.clone(), Duration::from_millis(400), OFFER_REPLY);
         let (reply, replies) = mpsc::channel();
         fs.blob_msg(
-            Msg::FilesOffer { batch: 1, root: Some("f".into()), count: 1, total: 1, empty_dirs: vec![] },
+            Msg::FilesOffer { batch: 1, root: Some("f".into()), count: 1, total: 1, empty_dirs: vec![], clip: false },
             reply.clone(),
         );
         assert!(matches!(msg(&replies), Msg::FilesReply { accept: true, .. }));
@@ -1197,7 +1317,7 @@ mod tests {
         assert!(matches!(msg(&replies), Msg::FilesCancel { batch: 1, reason: Some(r) } if r == "timeout"));
         // The next batch can come in.
         fs.blob_msg(
-            Msg::FilesOffer { batch: 2, root: Some("g".into()), count: 1, total: 1, empty_dirs: vec![] },
+            Msg::FilesOffer { batch: 2, root: Some("g".into()), count: 1, total: 1, empty_dirs: vec![], clip: false },
             reply,
         );
         assert!(matches!(msg(&replies), Msg::FilesReply { accept: true, .. }));
@@ -1261,7 +1381,10 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         assert!(stale.exists(), "the folder is not read before a batch comes");
         let (reply, replies) = mpsc::channel();
-        fs.blob_msg(Msg::FilesOffer { batch: 1, root: None, count: 1, total: 1, empty_dirs: vec![] }, reply);
+        fs.blob_msg(
+            Msg::FilesOffer { batch: 1, root: None, count: 1, total: 1, empty_dirs: vec![], clip: false },
+            reply,
+        );
         assert!(matches!(msg(&replies), Msg::FilesReply { accept: true, .. }));
         assert!(!stale.exists());
         rm(&[&dir]);
@@ -1380,6 +1503,264 @@ mod tests {
         rm(&[&r.dir]);
     }
 
+    // ---- the clipboard's file lists ----
+
+    fn sparse(path: &Path, len: u64) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(path).unwrap().set_len(len).unwrap();
+        path.to_path_buf()
+    }
+
+    fn clip_batch(rx: &Receiver<Event>, secs: u64) -> (Batch, bool) {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if let Ok(Event::Batch { dir, name, folder, count, ok, failed, result, clip }) =
+                rx.recv_timeout(Duration::from_millis(50))
+            {
+                return ((dir, name, folder, count, ok, failed, result), clip);
+            }
+        }
+        panic!("no batch event");
+    }
+
+    #[test]
+    fn a_clipboard_send_offers_one_clip_folder_of_top_level_items() {
+        let (s, offer) = sender_with(
+            "fx-clip-offer",
+            |d| (vec![write_file(d, "x/b.txt", 3), d.join("x"), write_file(d, "y/a.txt", 4)], false),
+            true,
+        );
+        let Msg::FilesOffer { root, count, total, clip, .. } = offer else { unreachable!() };
+        assert_eq!((root.as_deref(), clip), (Some("clip"), true));
+        assert_eq!((count, total), (3, 3 + 3 + 4), "a repeated name travels as name (1)");
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn a_clipboard_send_is_limited_to_a_hundred_megabytes_and_a_thousand_files() {
+        // Exactly the limit goes.
+        let (s, _) = sender_with("fx-clip-edge", |d| (vec![sparse(&d.join("big"), MAX_CLIP_FILES_BYTES)], false), true);
+        rm(&[&s.dir]);
+        // One byte over, or one file over, does not, and is not tried again.
+        for (name, over) in [("fx-clip-bytes", false), ("fx-clip-count", true)] {
+            let (fs, rx, dir, clip_dir, _got, retry) = clip_worker(name);
+            let paths = if over {
+                (0..=MAX_CLIP_FILES_COUNT).map(|i| write_file(&dir, &format!("f{i}"), 1)).collect()
+            } else {
+                vec![sparse(&dir.join("big"), MAX_CLIP_FILES_BYTES + 1)]
+            };
+            let (link, sent) = mpsc::channel();
+            fs.send_clip(paths, link);
+            let (b, clip) = clip_batch(&rx, 10);
+            assert_eq!(b.6, BatchResult::Failed { reason: "clip_too_large".into() }, "{name}");
+            assert!(clip);
+            assert!(sent.try_recv().is_err(), "no offer");
+            assert!(retry.try_recv().is_err(), "a list that is too big is not tried again");
+            rm(&[&dir, &clip_dir]);
+        }
+    }
+
+    #[test]
+    fn a_clipboard_list_that_cannot_be_read_is_reported_and_not_retried() {
+        let (fs, rx, dir, clip_dir, _got, retry) = clip_worker("fx-clip-gone");
+        let (link, _sent) = mpsc::channel();
+        fs.send_clip(vec![dir.join("vanished")], link);
+        let (b, clip) = clip_batch(&rx, 5);
+        assert_eq!((b.6, clip), (BatchResult::Failed { reason: "unreadable".into() }, true));
+        assert!(retry.try_recv().is_err());
+        rm(&[&dir, &clip_dir]);
+    }
+
+    #[test]
+    fn a_clipboard_offer_the_other_side_turns_down_for_now_is_retried() {
+        let (s, _) = sender_with("fx-clip-busy", |d| (vec![write_file(d, "a", 1)], false), true);
+        s.fs.blob_msg(Msg::FilesReply { batch: s.batch, accept: false, reason: Some("busy".into()) }, s.reply.clone());
+        let (b, clip) = clip_batch(&s.rx, 3);
+        assert_eq!((b.6, clip), (BatchResult::Failed { reason: "busy".into() }, true));
+        assert!(s.retry.recv_timeout(Duration::from_secs(2)).is_ok(), "the next handover sends again");
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn clipboard_files_land_in_the_staging_folder_and_are_handed_to_the_clipboard() {
+        let (fs, rx, dir, clip_dir, got, _retry) = clip_worker("fx-clip-recv");
+        let (reply, replies) = mpsc::channel();
+        let r = Recv { fs, rx, reply, replies, dir: dir.clone() };
+        assert_eq!(r.offer_with(1, Some("clip"), 2, 7, &["leer"], true), (true, None));
+        r.file(1, 1, "a.txt", b"abc");
+        r.start(2, 1, "d/b.txt", 4);
+        // While a file comes in, nothing shows in the download folder.
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "downloads stay untouched");
+        r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 2, data: b"defg".to_vec() }, r.reply.clone());
+        r.fs.blob_msg(Msg::BlobEnd { id: FILE_ID_BIT | 2 }, r.reply.clone());
+        assert!(matches!(msg(&r.replies), Msg::BlobAck { received: 4, .. }));
+        r.done(1, 2, 0);
+        let (b, clip) = clip_batch(&r.rx, 3);
+        assert!(clip);
+        assert!(matches!(b.6, BatchResult::Done { .. }));
+        assert_eq!((b.4, b.5), (2, 0));
+        let paths = got.recv_timeout(Duration::from_secs(2)).expect("the clipboard is told");
+        let root = clip_dir.join("clip");
+        assert_eq!(paths, [root.join("a.txt"), root.join("d"), root.join("leer")]);
+        assert_eq!(std::fs::read(root.join("d/b.txt")).unwrap(), b"defg");
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing in the download folder");
+        rm(&[&dir, &clip_dir]);
+    }
+
+    #[test]
+    fn a_clipboard_batch_with_a_failed_file_is_not_put_on_the_clipboard() {
+        let (fs, rx, dir, clip_dir, got, _retry) = clip_worker("fx-clip-partial");
+        let (reply, replies) = mpsc::channel();
+        let r = Recv { fs, rx, reply, replies, dir: dir.clone() };
+        assert!(r.offer_with(1, Some("clip"), 2, 3, &[], true).0);
+        r.file(1, 1, "a.txt", b"abc");
+        r.start(2, 1, "b.txt", 99); // more than was offered: this file is refused
+        r.expect_cancel(2);
+        r.done(1, 1, 1);
+        let (b, clip) = clip_batch(&r.rx, 3);
+        assert!(clip);
+        assert_eq!((b.4, b.5), (1, 1));
+        assert!(got.recv_timeout(Duration::from_millis(300)).is_err(), "half a copy is not pasted");
+        rm(&[&dir, &clip_dir]);
+    }
+
+    #[test]
+    fn a_cancelled_clipboard_batch_leaves_nothing_and_tells_no_one() {
+        let (fs, rx, dir, clip_dir, got, _retry) = clip_worker("fx-clip-cancel");
+        let (reply, replies) = mpsc::channel();
+        let r = Recv { fs, rx, reply, replies, dir: dir.clone() };
+        assert!(r.offer_with(1, Some("clip"), 1, 3, &[], true).0);
+        r.file(1, 1, "a.txt", b"abc");
+        r.fs.blob_msg(Msg::FilesCancel { batch: 1, reason: None }, r.reply.clone());
+        let (b, clip) = clip_batch(&r.rx, 3);
+        assert_eq!((b.6, clip), (BatchResult::Cancelled, true));
+        assert!(got.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(!clip_dir.join("clip").exists());
+        rm(&[&dir, &clip_dir]);
+    }
+
+    #[test]
+    fn a_new_whole_clipboard_batch_replaces_the_previous_one_in_the_staging_folder() {
+        let (fs, rx, dir, clip_dir, got, _retry) = clip_worker("fx-clip-replace");
+        let (reply, replies) = mpsc::channel();
+        let r = Recv { fs, rx, reply, replies, dir: dir.clone() };
+        assert!(r.offer_with(1, Some("clip"), 1, 3, &[], true).0);
+        r.file(1, 1, "old.txt", b"abc");
+        r.done(1, 1, 0);
+        let first = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first, [clip_dir.join("clip/old.txt")]);
+        // While the second copy comes in, the first is still there to be pasted.
+        assert!(r.offer_with(2, Some("clip"), 1, 3, &[], true).0);
+        assert!(clip_dir.join("clip/old.txt").exists(), "the old copy stays until the new one is whole");
+        r.file(2, 2, "new.txt", b"xyz");
+        r.done(2, 1, 0);
+        let second = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(second, [clip_dir.join("clip (1)/new.txt")]);
+        let end = Instant::now() + Duration::from_secs(2);
+        while clip_dir.join("clip").exists() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!clip_dir.join("clip").exists(), "the old copy is gone once the new one is whole");
+        rm(&[&dir, &clip_dir]);
+    }
+
+    #[test]
+    fn a_failed_clipboard_batch_leaves_the_previous_copy_alone_and_removes_itself() {
+        let (fs, rx, dir, clip_dir, got, _retry) = clip_worker("fx-clip-keep");
+        let (reply, replies) = mpsc::channel();
+        let r = Recv { fs, rx, reply, replies, dir: dir.clone() };
+        assert!(r.offer_with(1, Some("clip"), 1, 3, &[], true).0);
+        r.file(1, 1, "old.txt", b"abc");
+        r.done(1, 1, 0);
+        got.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(r.offer_with(2, Some("clip"), 2, 6, &[], true).0);
+        r.file(2, 2, "new.txt", b"xyz");
+        r.fs.blob_msg(Msg::FilesCancel { batch: 2, reason: Some("timeout".into()) }, r.reply.clone());
+        clip_batch(&r.rx, 3); // the first batch's
+        clip_batch(&r.rx, 3);
+        assert!(clip_dir.join("clip/old.txt").exists(), "what the clipboard points at is still there");
+        assert!(!clip_dir.join("clip (1)").exists(), "the half copy is gone");
+        // A partly arrived copy is not kept either.
+        assert!(r.offer_with(3, Some("clip"), 2, 6, &[], true).0);
+        r.file(3, 3, "p.txt", b"xyz");
+        r.done(3, 1, 1);
+        clip_batch(&r.rx, 3);
+        assert!(!clip_dir.join("clip (1)").exists());
+        assert!(got.recv_timeout(Duration::from_millis(300)).is_err());
+        rm(&[&dir, &clip_dir]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_list_with_a_folder_that_cannot_be_read_is_not_sent_as_if_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let (fs, rx, dir, clip_dir, _got, retry) = clip_worker("fx-clip-locked");
+        write_file(&dir, "f/a.txt", 1);
+        std::fs::create_dir_all(dir.join("f/locked")).unwrap();
+        std::fs::set_permissions(dir.join("f/locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (link, sent) = mpsc::channel();
+        fs.send_clip(vec![dir.join("f")], link);
+        let (b, clip) = clip_batch(&rx, 5);
+        std::fs::set_permissions(dir.join("f/locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!((b.6, clip), (BatchResult::Failed { reason: "unreadable".into() }, true));
+        assert!(sent.try_recv().is_err(), "an incomplete copy is not offered");
+        assert!(retry.try_recv().is_err());
+        rm(&[&dir, &clip_dir]);
+    }
+
+    #[test]
+    fn a_refused_clipboard_offer_does_not_move_ordinary_part_files_into_the_staging_folder() {
+        let (fs, rx, dir, clip_dir, _got, _retry) = clip_worker("fx-clip-partdir");
+        let (reply, replies) = mpsc::channel();
+        let r = Recv { fs, rx, reply, replies, dir: dir.clone() };
+        // Refused after the staging folder was got ready: too many folders.
+        let deep = |i: usize| format!("{i}{}", "/b".repeat(31));
+        let dirs: Vec<String> = (0..MAX_BATCH_DIRS).map(deep).collect();
+        let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        assert_eq!(r.offer_with(1, Some("clip"), 1, 1, &refs, true), (false, Some("too_many".into())));
+        assert!(r.offer(2, Some("f"), 1, 10, &[]).0);
+        r.start(2, 2, "x.bin", 10);
+        r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 2, data: vec![1; 4] }, r.reply.clone());
+        thread::sleep(Duration::from_millis(200));
+        assert!(xfile::temp_path(&dir, FILE_ID_BIT | 2).exists(), "its part file is in the download folder");
+        assert!(!xfile::temp_path(&clip_dir, FILE_ID_BIT | 2).exists());
+        rm(&[&dir, &clip_dir]);
+    }
+
+    #[test]
+    fn what_a_crashed_run_left_in_the_staging_folder_is_removed_at_start() {
+        let dir = xfile::test_dir("fx-clip-start");
+        let clip_dir = xfile::test_dir("fx-clip-start-clip");
+        std::fs::create_dir_all(clip_dir.join("clip")).unwrap();
+        std::fs::write(clip_dir.join("clip/a"), b"x").unwrap();
+        let (ev, _rx) = mpsc::channel();
+        let _fs = FileSync::new_with_clip_dir(ev, dir.clone(), clip_dir.clone());
+        let end = Instant::now() + Duration::from_secs(3);
+        while clip_dir.exists() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!clip_dir.exists());
+        rm(&[&dir]);
+    }
+
+    #[test]
+    fn a_clipboard_offer_over_the_limits_or_without_its_folder_is_refused() {
+        let (fs, rx, dir, clip_dir, _got, _retry) = clip_worker("fx-clip-refuse");
+        let (reply, replies) = mpsc::channel();
+        let r = Recv { fs, rx, reply, replies, dir: dir.clone() };
+        assert_eq!(
+            r.offer_with(1, Some("clip"), 1, MAX_CLIP_FILES_BYTES + 1, &[], true),
+            (false, Some("too_many".into()))
+        );
+        assert_eq!(
+            r.offer_with(2, Some("clip"), MAX_CLIP_FILES_COUNT as u32 + 1, 1, &[], true),
+            (false, Some("too_many".into()))
+        );
+        assert_eq!(r.offer_with(3, None, 1, 1, &[], true), (false, Some("invalid".into())));
+        assert!(r.offer_with(4, Some("clip"), 1, MAX_CLIP_FILES_BYTES, &[], true).0, "exactly the limit is fine");
+        rm(&[&dir, &clip_dir]);
+    }
+
     // ---- sending, against a receiver played by hand ----
 
     struct Send {
@@ -1390,22 +1771,52 @@ mod tests {
         _keep: Receiver<Msg>,
         dir: PathBuf,
         batch: u32,
+        /// Called when a clipboard send failed in a way that is worth trying again.
+        retry: Receiver<()>,
     }
 
     /// Sends `paths` and takes the offer off the link.
     fn sender(name: &str, setup: impl FnOnce(&Path) -> (Vec<PathBuf>, bool)) -> (Send, Msg) {
+        sender_with(name, setup, false)
+    }
+
+    /// A worker whose clipboard hooks are channels: what it received and "send failed".
+    type ClipWorker = (FileSync, Receiver<Event>, PathBuf, PathBuf, Receiver<Vec<PathBuf>>, Receiver<()>);
+
+    fn clip_worker(name: &str) -> ClipWorker {
         let dir = xfile::test_dir(name);
+        let clip_dir = xfile::test_dir(&format!("{name}-clip"));
         let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
+        let fs = FileSync::new_with_clip_dir(ev, dir.clone(), clip_dir.clone());
+        let (got_tx, got) = mpsc::channel();
+        let (retry_tx, retry) = mpsc::channel();
+        let (got_tx, retry_tx) = (std::sync::Mutex::new(got_tx), std::sync::Mutex::new(retry_tx));
+        fs.set_clip_hooks(ClipHooks {
+            received: Arc::new(move |p| {
+                let _ = got_tx.lock().unwrap().send(p);
+            }),
+            send_failed: Arc::new(move || {
+                let _ = retry_tx.lock().unwrap().send(());
+            }),
+        });
+        (fs, rx, dir, clip_dir, got, retry)
+    }
+
+    fn sender_with(name: &str, setup: impl FnOnce(&Path) -> (Vec<PathBuf>, bool), clip: bool) -> (Send, Msg) {
+        let (fs, rx, dir, _clip_dir, _got, retry) = clip_worker(name);
         fs.set_side(true);
         let (paths, folder) = setup(&dir);
         let (link_tx, link) = mpsc::channel();
-        fs.send_files(paths, folder, Some(link_tx), false);
+        if clip {
+            fs.send_clip(paths, link_tx);
+        } else {
+            fs.send_files(paths, folder, Some(link_tx), false);
+        }
         let offer = msg(&link);
         let Msg::FilesOffer { batch, .. } = &offer else { panic!("{offer:?}") };
         let batch = *batch;
         let (reply, _keep) = mpsc::channel();
-        (Send { fs, rx, link, reply, _keep, dir, batch }, offer)
+        (Send { fs, rx, link, reply, _keep, dir, batch, retry }, offer)
     }
 
     impl Send {
@@ -1593,10 +2004,10 @@ mod tests {
         let dir = xfile::test_dir("fx-scan-cancel");
         let (ev, events) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
-        let mut w = Worker::new(ev, dir.clone(), BATCH_IDLE, OFFER_REPLY, tx);
+        let mut w = Worker::new(ev, dir.clone(), dir.join("clip-staging"), BATCH_IDLE, OFFER_REPLY, tx);
         let (link, sent) = mpsc::channel();
-        w.start_send(files(&dir, &[("a", 1)]), false, Some(link.clone()), false);
-        w.start_send(files(&dir, &[("b", 1)]), false, Some(link.clone()), false);
+        w.start_send(files(&dir, &[("a", 1)]), false, Some(link.clone()), false, false);
+        w.start_send(files(&dir, &[("b", 1)]), false, Some(link.clone()), false, false);
         let (.., second) = final_batch(&events, 3);
         assert_eq!(second, BatchResult::Failed { reason: "busy".into() }, "a scan in progress is a batch");
         w.abort("cancelled");
@@ -1723,7 +2134,14 @@ mod tests {
         fs.set_side(true);
         let (reply, replies) = mpsc::channel();
         fs.blob_msg(
-            Msg::FilesOffer { batch: 5, root: Some("in".into()), count: 1, total: 100, empty_dirs: vec![] },
+            Msg::FilesOffer {
+                batch: 5,
+                root: Some("in".into()),
+                count: 1,
+                total: 100,
+                empty_dirs: vec![],
+                clip: false,
+            },
             reply.clone(),
         );
         assert!(matches!(msg(&replies), Msg::FilesReply { accept: true, .. }));

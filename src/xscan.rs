@@ -113,6 +113,65 @@ pub fn scan_with(paths: &[PathBuf], folder: bool, lim: Limits) -> Result<Scan, S
     Ok(out)
 }
 
+/// Lists a copied file list: `paths` are files and folders in any mix, and each becomes a
+/// top-level item of one root folder called `clip`. Names that repeat become `name (1)`.
+pub fn scan_clip(paths: &[PathBuf]) -> Result<Scan, ScanError> {
+    scan_clip_with(paths, Limits::default())
+}
+
+pub fn scan_clip_with(paths: &[PathBuf], lim: Limits) -> Result<Scan, ScanError> {
+    let mut out = Scan {
+        root: Some("clip".into()),
+        items: Vec::new(),
+        empty_dirs: Vec::new(),
+        total: 0,
+        skipped_links: 0,
+        unreadable_dirs: 0,
+        dirs_seen: 0,
+        dir_bytes: 0,
+    };
+    let mut used: Vec<String> = Vec::new();
+    for p in paths {
+        let meta = std::fs::symlink_metadata(p).map_err(|_| ScanError::Unreadable)?;
+        if meta.file_type().is_symlink() {
+            out.skipped_links += 1;
+            continue;
+        }
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(ScanError::Unreadable)?;
+        let name = unique_name(&name, &used);
+        used.push(name.to_lowercase());
+        if meta.is_dir() {
+            out.dirs_seen += 1;
+            walk(p, &name, 1, &mut out, &lim)?;
+        } else if meta.is_file() {
+            add(&mut out, p.clone(), name, meta.len(), &lim)?;
+        } else {
+            return Err(ScanError::Unreadable);
+        }
+    }
+    if out.items.is_empty() && out.empty_dirs.is_empty() {
+        return Err(ScanError::Unreadable);
+    }
+    out.items.sort_by(|a, b| a.rel.cmp(&b.rel));
+    out.empty_dirs.sort();
+    Ok(out)
+}
+
+/// `name`, or `stem (n).ext` for the first n that is not in `used` (lower case).
+fn unique_name(name: &str, used: &[String]) -> String {
+    if !used.contains(&name.to_lowercase()) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    (1..)
+        .map(|n| format!("{stem} ({n}){ext}"))
+        .find(|c| !used.contains(&c.to_lowercase()))
+        .expect("an unbounded range has a free name")
+}
+
 fn add(out: &mut Scan, path: PathBuf, rel: String, len: u64, lim: &Limits) -> Result<(), ScanError> {
     if len > lim.file {
         return Err(ScanError::TooLarge(rel.rsplit('/').next().unwrap_or("").to_string()));
@@ -198,6 +257,63 @@ mod tests {
         fs::set_permissions(d.join("f/locked"), fs::Permissions::from_mode(0o755)).unwrap();
         let s = s.unwrap();
         assert_eq!((s.items.len(), s.unreadable_dirs), (1, 1));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_clip_takes_files_and_folders_as_top_level_items() {
+        let d = test_dir("scan-clip");
+        put(&d, "b.txt", 3);
+        put(&d, "dir/inner/c.bin", 2);
+        fs::create_dir_all(d.join("dir/leer")).unwrap();
+        let s = scan_clip(&[d.join("dir"), d.join("b.txt")]).unwrap();
+        assert_eq!(s.root.as_deref(), Some("clip"));
+        let rels: Vec<_> = s.items.iter().map(|i| i.rel.as_str()).collect();
+        assert_eq!(rels, ["b.txt", "dir/inner/c.bin"]);
+        assert_eq!(s.empty_dirs, ["dir/leer"]);
+        assert_eq!(s.total, 5);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_clip_renames_repeated_top_level_names() {
+        let d = test_dir("scan-clip-dup");
+        let (a, b) = (put(&d, "x/a.txt", 1), put(&d, "y/a.txt", 2));
+        put(&d, "z/f/q", 1);
+        put(&d, "w/f/q", 1);
+        let s = scan_clip(&[a, b, d.join("z/f"), d.join("w/f")]).unwrap();
+        let rels: Vec<_> = s.items.iter().map(|i| i.rel.as_str()).collect();
+        assert_eq!(rels, ["a (1).txt", "a.txt", "f (1)/q", "f/q"]);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_clip_of_one_empty_folder() {
+        let d = test_dir("scan-clip-empty");
+        fs::create_dir_all(d.join("leer")).unwrap();
+        let s = scan_clip(&[d.join("leer")]).unwrap();
+        assert!(s.items.is_empty());
+        assert_eq!(s.empty_dirs, ["leer"]);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn scan_clip_errors() {
+        let d = test_dir("scan-clip-err");
+        assert_eq!(scan_clip(&[d.join("nope")]), Err(ScanError::Unreadable));
+        assert_eq!(scan_clip(&[]), Err(ScanError::Unreadable));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_clip_skips_a_top_level_link() {
+        let d = test_dir("scan-clip-link");
+        let a = put(&d, "a.txt", 1);
+        std::os::unix::fs::symlink(&a, d.join("ln")).unwrap();
+        let s = scan_clip(&[d.join("ln"), a]).unwrap();
+        assert_eq!((s.items.len(), s.skipped_links), (1, 1));
+        assert_eq!(scan_clip(&[d.join("ln")]), Err(ScanError::Unreadable), "nothing is left to send");
         let _ = fs::remove_dir_all(d);
     }
 

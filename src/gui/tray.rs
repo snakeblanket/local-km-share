@@ -497,6 +497,7 @@ mod tests {
                 ok: 1,
                 failed: 0,
                 result: BatchResult::Done { path: Some("/d/a.pdf".into()) },
+                clip: false,
             },
             t,
         );
