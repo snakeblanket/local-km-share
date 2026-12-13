@@ -38,6 +38,12 @@ enum Cmd {
     },
     /// A `Blob*` or `Files*` message from the peer, and the link to answer on.
     Blob(Msg, Sender<Msg>),
+    /// A folder scan finished (on its own thread, so a slow disk does not stall the worker).
+    Scanned {
+        gen: u32,
+        result: Result<xscan::Scan, ScanError>,
+        link: Sender<Msg>,
+    },
     /// Which side of the session this machine is (`SessionInfo::wins_ties`).
     Side(bool),
     /// Drop everything in progress, for this reason (see `BatchResult`); "cancelled" is the
@@ -72,9 +78,10 @@ impl FileSync {
         offer_reply: Duration,
     ) -> FileSync {
         let (tx, rx) = mpsc::channel();
+        let wtx = tx.clone();
         let spawned = thread::Builder::new()
             .name("filexfer".into())
-            .spawn(move || Worker::new(events, dir, batch_idle, offer_reply).run(rx));
+            .spawn(move || Worker::new(events, dir, batch_idle, offer_reply, wtx).run(rx));
         if let Err(e) = spawned {
             warn!("file transfer disabled: {e}");
         }
@@ -129,6 +136,8 @@ struct SendBatch {
     name: String,
     folder: bool,
     count: u32,
+    /// Folders that could not be listed: each counts as one thing that did not go.
+    unreadable: u32,
     queue: VecDeque<Item>,
     /// Since when the offer waits for an answer; `None` once it was accepted.
     offered_at: Option<Instant>,
@@ -175,6 +184,11 @@ struct Worker {
     last_report: Instant,
     batch_idle: Duration,
     offer_reply: Duration,
+    /// Our own queue, for the results of scans.
+    tx: Sender<Cmd>,
+    /// A scan in progress: its generation, the name shown and whether it is a folder.
+    scanning: Option<(u32, String, bool)>,
+    scan_gen: u32,
 }
 
 fn file_event(dir: FileDir, name: &str, state: FileState, index: u32, count: u32) -> Event {
@@ -195,7 +209,13 @@ fn last_component(rel: &str) -> String {
 }
 
 impl Worker {
-    fn new(events: Sender<Event>, dir: PathBuf, batch_idle: Duration, offer_reply: Duration) -> Worker {
+    fn new(
+        events: Sender<Event>,
+        dir: PathBuf,
+        batch_idle: Duration,
+        offer_reply: Duration,
+        tx: Sender<Cmd>,
+    ) -> Worker {
         Worker {
             events,
             receiver: BlobReceiver::with_files(MAX_FILE, dir.clone()),
@@ -210,6 +230,9 @@ impl Worker {
             last_report: Instant::now(),
             batch_idle,
             offer_reply,
+            tx,
+            scanning: None,
+            scan_gen: 0,
         }
     }
 
@@ -247,6 +270,7 @@ impl Worker {
                 }
                 self.on_blob(msg, &reply);
             }
+            Cmd::Scanned { gen, result, link } => self.finish_send(gen, result, link),
             Cmd::Side(first) => self.side_bit = if first { SIDE_BIT } else { 0 },
             Cmd::Abort(reason) => self.abort(reason),
         }
@@ -264,10 +288,29 @@ impl Worker {
         if paused {
             return fail(self, "paused");
         }
-        if self.send.is_some() {
+        if self.send.is_some() || self.scanning.is_some() {
             return fail(self, "busy");
         }
-        let scan = match xscan::scan(&paths, folder) {
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        let gen = self.scan_gen;
+        let (tx, scan_link) = (self.tx.clone(), link);
+        let spawned = thread::Builder::new().name("filexfer-scan".into()).spawn(move || {
+            let result = xscan::scan(&paths, folder);
+            let _ = tx.send(Cmd::Scanned { gen, result, link: scan_link });
+        });
+        match spawned {
+            Ok(_) => self.scanning = Some((gen, name, folder)),
+            Err(_) => fail(self, "unreadable"),
+        }
+    }
+
+    /// The scan is done: offers the batch, unless it was cancelled meanwhile.
+    fn finish_send(&mut self, gen: u32, result: Result<xscan::Scan, ScanError>, link: Sender<Msg>) {
+        let Some((_, name, folder)) = self.scanning.take_if(|s| s.0 == gen) else { return };
+        let fail = |w: &Worker, reason: &str| {
+            w.batch_event(FileDir::Send, &name, folder, [0, 0, 0], BatchResult::Failed { reason: reason.into() })
+        };
+        let scan = match result {
             Ok(s) => s,
             Err(ScanError::Unreadable) => return fail(self, "unreadable"),
             Err(ScanError::TooMany) => return fail(self, "too_many"),
@@ -303,6 +346,7 @@ impl Worker {
             name: shown,
             folder: scan.root.is_some(),
             count,
+            unreadable: scan.unreadable_dirs,
             queue: scan.items.into(),
             offered_at: Some(Instant::now()),
             index: 0,
@@ -397,7 +441,8 @@ impl Worker {
         if let BatchResult::Done { .. } = result {
             info!("file transfer: sent {} ({} ok, {} failed)", b.name, b.ok, b.failed);
         }
-        self.batch_event(FileDir::Send, &b.name, b.folder, [b.count, b.ok, b.failed], result);
+        let counts = [b.count + b.unreadable, b.ok, b.failed + b.unreadable];
+        self.batch_event(FileDir::Send, &b.name, b.folder, counts, result);
     }
 
     // ---- messages ----
@@ -705,6 +750,9 @@ impl Worker {
                 BatchResult::Failed { reason: reason.to_string() }
             }
         };
+        if let Some((_, name, folder)) = self.scanning.take() {
+            self.batch_event(FileDir::Send, &name, folder, [0, 0, 0], result());
+        }
         if let Some(b) = self.send.as_mut() {
             if let Some(o) = b.cur.take() {
                 o.handle.event(SendEvent::Cancel);
@@ -1474,13 +1522,15 @@ mod tests {
         let (link_tx, link) = mpsc::channel();
         let big = dir.join("big.bin");
         std::fs::File::create(&big).unwrap().set_len(MAX_FILE + 1).unwrap(); // sparse
-        fs.send_files(vec![big], false, Some(link_tx.clone()), false);
-        fs.send_files(vec![dir.join("nope")], false, Some(link_tx.clone()), false);
-        fs.send_files(vec![dir.join("big.bin")], true, Some(link_tx), false);
-        let reasons: Vec<_> = (0..3)
-            .map(|_| match final_batch(&rx, 3).6 {
-                BatchResult::Failed { reason } => reason,
-                other => panic!("{other:?}"),
+        let jobs = [(vec![big], false), (vec![dir.join("nope")], false), (vec![dir.join("big.bin")], true)];
+        let reasons: Vec<_> = jobs
+            .into_iter()
+            .map(|(paths, folder)| {
+                fs.send_files(paths, folder, Some(link_tx.clone()), false); // one at a time: a scan is a batch
+                match final_batch(&rx, 3).6 {
+                    BatchResult::Failed { reason } => reason,
+                    other => panic!("{other:?}"),
+                }
             })
             .collect();
         assert_eq!(reasons, ["too_large", "unreadable", "unreadable"]);
@@ -1515,6 +1565,47 @@ mod tests {
         let (.., result) = final_batch(&s.rx, 3);
         assert_eq!(result, BatchResult::Failed { reason: "busy".into() });
         rm(&[&s.dir]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_counts_as_a_failure_of_the_batch() {
+        use std::os::unix::fs::PermissionsExt;
+        let (s, _) = sender("fx-unreadable-dir", |d| {
+            write_file(d, "f/a.txt", 3);
+            std::fs::create_dir_all(d.join("f/locked")).unwrap();
+            std::fs::set_permissions(d.join("f/locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+            (vec![d.join("f")], true)
+        });
+        s.accept();
+        s.take_file(true);
+        let done = msg(&s.link);
+        assert!(matches!(done, Msg::FilesDone { sent: 1, .. }), "{done:?}");
+        let (_, _, _, count, ok, failed, _) = final_batch(&s.rx, 3);
+        assert_eq!((count, ok, failed), (2, 1, 1), "the folder is one thing that did not go");
+        std::fs::set_permissions(s.dir.join("f/locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn scanning_happens_off_the_worker_and_a_cancel_during_it_wins() {
+        let dir = xfile::test_dir("fx-scan-cancel");
+        let (ev, events) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let mut w = Worker::new(ev, dir.clone(), BATCH_IDLE, OFFER_REPLY, tx);
+        let (link, sent) = mpsc::channel();
+        w.start_send(files(&dir, &[("a", 1)]), false, Some(link.clone()), false);
+        w.start_send(files(&dir, &[("b", 1)]), false, Some(link.clone()), false);
+        let (.., second) = final_batch(&events, 3);
+        assert_eq!(second, BatchResult::Failed { reason: "busy".into() }, "a scan in progress is a batch");
+        w.abort("cancelled");
+        let (.., cancelled) = final_batch(&events, 3);
+        assert_eq!(cancelled, BatchResult::Cancelled);
+        let scanned = rx.recv_timeout(Duration::from_secs(3)).expect("the scan result");
+        w.handle(scanned);
+        assert!(sent.try_recv().is_err(), "nothing is offered for a cancelled batch");
+        assert!(w.send.is_none());
+        rm(&[&dir]);
     }
 
     #[cfg(unix)]

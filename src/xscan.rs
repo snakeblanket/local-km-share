@@ -30,6 +30,8 @@ pub struct Scan {
     pub empty_dirs: Vec<String>,
     pub total: u64,
     pub skipped_links: u32,
+    /// Folders that could not be listed (what is in them is not sent).
+    pub unreadable_dirs: u32,
     /// Folders walked below the root, and the bytes of the empty-folder paths so far.
     dirs_seen: usize,
     dir_bytes: usize,
@@ -82,6 +84,7 @@ pub fn scan_with(paths: &[PathBuf], folder: bool, lim: Limits) -> Result<Scan, S
         empty_dirs: Vec::new(),
         total: 0,
         skipped_links: 0,
+        unreadable_dirs: 0,
         dirs_seen: 0,
         dir_bytes: 0,
     };
@@ -126,9 +129,12 @@ fn add(out: &mut Scan, path: PathBuf, rel: String, len: u64, lim: &Limits) -> Re
 }
 
 /// Lists `dir` (`rel` is its path inside the root, `depth` its number of components).
-/// A sub-folder that cannot be read is left out.
+/// A sub-folder that cannot be read is left out, and counted.
 fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Scan, lim: &Limits) -> Result<(), ScanError> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        out.unreadable_dirs += 1;
+        return Ok(());
+    };
     let mut any = false; // something below it is sent: it is not an empty folder
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -178,6 +184,21 @@ mod tests {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, vec![7u8; len]).unwrap();
         p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_is_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = test_dir("scan-unreadable-dir");
+        put(&d, "f/a.txt", 1);
+        fs::create_dir_all(d.join("f/locked")).unwrap();
+        fs::set_permissions(d.join("f/locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let s = scan(&[d.join("f")], true);
+        fs::set_permissions(d.join("f/locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        let s = s.unwrap();
+        assert_eq!((s.items.len(), s.unreadable_dirs), (1, 1));
+        let _ = fs::remove_dir_all(d);
     }
 
     #[test]
