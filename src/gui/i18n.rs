@@ -64,6 +64,7 @@ pub fn file_error(reason: &str) -> T {
         "invalid" => T::FileFailInvalid,
         "peer_paused" => T::FileFailPeerPaused,
         "partial" => T::FileFailPartial,
+        "clip_too_large" => T::FileFailClipTooLarge,
         _ => T::FileFailed,
     }
 }
@@ -180,7 +181,7 @@ tr! {
     ),
     Repair => ("다시 연결…", "Reconnect…"),
     MenuSharing => ("공유 켜기", "Sharing on"),
-    MenuClipboard => ("클립보드 공유 (텍스트·서식·이미지)", "Share clipboard (text, formatting, images)"),
+    MenuClipboard => ("클립보드 공유 (텍스트·서식·이미지·파일)", "Share clipboard (text, formatting, images, files)"),
     MenuSettings => ("설정…", "Settings…"),
     MenuQuit => ("종료", "Quit"),
     TabLayout => ("배치", "Layout"),
@@ -268,6 +269,12 @@ tr! {
     FileFailTooMany => ("파일이 너무 많아요 (최대 5,000개 · 2GB)", "Too many files (5,000 files or 2 GB at most)"),
     FileFailPeerPaused => ("상대 컴퓨터가 일시 중지 중이에요", "The other computer has paused sharing"),
     FileFailPartial => ("일부 파일은 받지 못했어요", "Some files did not arrive"),
+    ClipSendFailed => ("복사한 파일을 보내지 못했어요", "Couldn't send the copied files"),
+    ClipReceiveFailed => ("복사한 파일을 받지 못했어요", "Couldn't receive the copied files"),
+    FileFailClipTooLarge => (
+        "클립보드로 넘기기에는 커요 (최대 100MB, 1,000개) · '파일 보내기…'를 쓰세요",
+        "Too big for the clipboard (100 MB, 1,000 files at most). Use Send files…"
+    ),
     FileFailInvalid => ("받을 수 없는 구성이에요", "The other side sent something invalid"),
     FileFailed => ("전송에 실패했어요", "The transfer failed"),
     FirewallFailed => ("방화벽 규칙을 추가하지 못했어요", "Couldn't add the firewall rule"),

@@ -192,6 +192,16 @@ struct SendBatch {
     cur: Option<Outgoing>,
 }
 
+/// A `Msg::FilesOffer` as the receiver takes it.
+struct Offer {
+    batch: u32,
+    root: Option<String>,
+    count: u32,
+    total: u64,
+    empty_dirs: Vec<String>,
+    clip: bool,
+}
+
 /// The batch being received.
 struct RecvBatch {
     id: u32,
@@ -542,7 +552,7 @@ impl Worker {
                 self.answer(id, outcome, reply);
             }
             Msg::FilesOffer { batch, root, count, total, empty_dirs, clip } => {
-                self.on_offer(batch, root, count, total, empty_dirs, clip, reply)
+                self.on_offer(Offer { batch, root, count, total, empty_dirs, clip }, reply)
             }
             Msg::FilesReply { batch, accept, reason } => {
                 let waiting = self.send.as_ref().is_some_and(|b| b.id == batch && b.offered_at.is_some());
@@ -580,16 +590,8 @@ impl Worker {
     // ---- receiving ----
 
     /// A batch is offered: refuses it (with the reason) or makes its root folder and accepts.
-    fn on_offer(
-        &mut self,
-        batch: u32,
-        root: Option<String>,
-        count: u32,
-        total: u64,
-        empty_dirs: Vec<String>,
-        clip: bool,
-        reply: &Sender<Msg>,
-    ) {
+    fn on_offer(&mut self, offer: Offer, reply: &Sender<Msg>) {
+        let Offer { batch, root, count, total, empty_dirs, clip } = offer;
         let answer = |accept: bool, reason: Option<&str>| {
             let _ = reply.send(Msg::FilesReply { batch, accept, reason: reason.map(String::from) });
         };
@@ -1680,7 +1682,9 @@ mod tests {
     }
 
     /// A worker whose clipboard hooks are channels: what it received and "send failed".
-    fn clip_worker(name: &str) -> (FileSync, Receiver<Event>, PathBuf, PathBuf, Receiver<Vec<PathBuf>>, Receiver<()>) {
+    type ClipWorker = (FileSync, Receiver<Event>, PathBuf, PathBuf, Receiver<Vec<PathBuf>>, Receiver<()>);
+
+    fn clip_worker(name: &str) -> ClipWorker {
         let dir = xfile::test_dir(name);
         let clip_dir = xfile::test_dir(&format!("{name}-clip"));
         let (ev, rx) = mpsc::channel();

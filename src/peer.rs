@@ -32,6 +32,7 @@ use crate::clipboard::ClipSync;
 use crate::clipbundle::Bundle;
 use crate::config::Settings;
 use crate::conn::{Closer, EngineLink, SessionInfo};
+use crate::filexfer::ClipHooks;
 use crate::filexfer::FileSync;
 use crate::input::{is_failsafe, update_mods, Button, Desktop, Edge, HookHandler, RawEvent, Rect};
 use crate::ipc::{Event, State};
@@ -174,10 +175,20 @@ impl Peer {
         };
         info!("displays {:?}", desk.screens);
         let (jobs, job_rx) = mpsc::channel();
+        let files = FileSync::new(events.clone());
+        let clip = ClipSync::with_files(clipboard, files.clone());
+        {
+            // The file worker and the clipboard worker reach each other through these.
+            let (got, retry) = (clip.clone(), clip.clone());
+            files.set_clip_hooks(ClipHooks {
+                received: Arc::new(move |paths| got.apply_files(paths)),
+                send_failed: Arc::new(move || retry.forget_files()),
+            });
+        }
         let peer = Arc::new(Peer {
             inj: Injector::new(),
-            clip: ClipSync::new(clipboard),
-            files: FileSync::new(events.clone()),
+            clip,
+            files,
             settings,
             events,
             edge: AtomicU8::new(edge_code(edge)),
@@ -358,20 +369,21 @@ impl Peer {
 
     /// A `Blob*` message: to the clipboard's image worker or to the file worker.
     fn on_blob(&self, m: Msg) {
-        if !self.sharing.load(Ordering::SeqCst) {
-            // Paused: refuse, so the other side does not wait for an answer.
-            match m {
-                Msg::BlobStart { id, .. } => {
-                    send_tcp(&self.hook.lock().unwrap(), Msg::BlobCancel { id });
-                    return;
-                }
-                Msg::FilesOffer { batch, .. } => {
-                    let reply = Msg::FilesReply { batch, accept: false, reason: Some("paused".into()) };
+        let sharing = self.sharing.load(Ordering::SeqCst);
+        // Paused: refuse, so the other side does not wait for an answer.
+        match m {
+            Msg::BlobStart { id, .. } if !sharing => {
+                send_tcp(&self.hook.lock().unwrap(), Msg::BlobCancel { id });
+                return;
+            }
+            Msg::FilesOffer { batch, clip, .. } => {
+                if let Some(why) = offer_refusal(sharing, self.clip.is_enabled(), clip) {
+                    let reply = Msg::FilesReply { batch, accept: false, reason: Some(why.into()) };
                     send_tcp(&self.hook.lock().unwrap(), reply);
                     return;
                 }
-                _ => {}
             }
+            _ => {}
         }
         let link = self.hook.lock().unwrap().link.as_ref().map(|l| l.tcp.clone());
         let Some(link) = link else { return };
@@ -925,6 +937,12 @@ enum Route {
     File,
 }
 
+/// Why a `FilesOffer` is turned down right away: sharing is paused, or it is a copied file
+/// list (`clip`) and clipboard sharing is off.
+fn offer_refusal(sharing: bool, clipboard: bool, clip: bool) -> Option<&'static str> {
+    (!sharing || (clip && !clipboard)).then_some("paused")
+}
+
 /// File transfers are told from clipboard images by their id (`protocol::FILE_ID_BIT`) and,
 /// for the first message, by the kind they announce.
 fn route(m: &Msg) -> Route {
@@ -1082,6 +1100,15 @@ mod tests {
             assert_eq!(route(&Msg::BlobEnd { id }), Route::Image);
             assert_eq!(route(&Msg::BlobCancel { id }), Route::Image);
         }
+    }
+
+    #[test]
+    fn a_file_offer_is_refused_while_the_part_it_belongs_to_is_off() {
+        assert_eq!(offer_refusal(true, true, false), None);
+        assert_eq!(offer_refusal(true, true, true), None);
+        assert_eq!(offer_refusal(false, true, false), Some("paused"), "sharing paused");
+        assert_eq!(offer_refusal(true, false, false), None, "files you send by hand do not need the clipboard");
+        assert_eq!(offer_refusal(true, false, true), Some("paused"), "a copied list needs clipboard sharing");
     }
 
     #[test]

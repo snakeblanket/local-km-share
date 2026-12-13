@@ -52,17 +52,10 @@ pub struct ClipSync {
 }
 
 impl ClipSync {
-    /// Always starts the worker, so sharing can be turned on later with `set_enabled`.
-    pub fn new(enabled: bool) -> ClipSync {
-        ClipSync::start(enabled, None)
-    }
-
-    /// Like `new`, and copied files are shared too, through `files`.
+    /// Always starts the worker, so sharing can be turned on later with `set_enabled`. Copied
+    /// files are shared through `files`.
     pub fn with_files(enabled: bool, files: FileSync) -> ClipSync {
-        ClipSync::start(enabled, Some(files))
-    }
-
-    fn start(enabled: bool, files: Option<FileSync>) -> ClipSync {
+        let files = Some(files);
         let enabled = Arc::new(AtomicBool::new(enabled));
         let (tx, rx) = mpsc::channel();
         match thread::Builder::new().name("clipboard".into()).spawn(move || worker(rx, files)) {
@@ -683,7 +676,8 @@ mod tests {
 
     #[test]
     fn disabled_sharing_rejects_blob_start() {
-        let clip = ClipSync::new(false);
+        let (ev, _events) = mpsc::channel();
+        let clip = ClipSync::with_files(false, FileSync::new(ev));
         let (reply, rx) = mpsc::channel();
         clip.blob_msg(start(3, 10), reply.clone());
         assert!(matches!(rx.try_recv(), Ok(Msg::BlobCancel { id: 3 })));
@@ -913,7 +907,8 @@ mod tests {
         let mut io = FakeIo::default();
         let list = vec![std::path::PathBuf::from("/x/clip/a")];
         apply_files(&mut io, &mut SyncState::default(), &list);
-        assert_eq!(io.written_files, [list.clone()]);
+        assert_eq!(io.written_files.len(), 1);
+        assert_eq!(io.written_files[0], list);
         let mut bad = FakeIo { files_fail: true, ..Default::default() };
         apply_files(&mut bad, &mut SyncState::default(), &list);
         assert!(bad.written_files.is_empty());

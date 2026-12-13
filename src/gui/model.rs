@@ -158,8 +158,19 @@ pub struct Model {
 /// Something the user should hear about even with the tray hidden (an OS notification).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
-    Received { batch: Batch },
-    Failed { dir: FileDir, batch: Batch, reason: String },
+    Received {
+        batch: Batch,
+    },
+    Failed {
+        dir: FileDir,
+        batch: Batch,
+        reason: String,
+    },
+    /// A copied file list could not go to or come from the other computer's clipboard.
+    ClipFailed {
+        dir: FileDir,
+        reason: String,
+    },
 }
 
 /// What a finished batch of files was: the name it is shown by, and how many files.
@@ -202,12 +213,21 @@ impl Notice {
     pub fn text(&self, lang: Lang) -> String {
         match self {
             Notice::Received { batch } => fill(T::FileReceived.s(lang), &batch.title(lang)),
+            Notice::ClipFailed { dir, reason } => {
+                let what = if *dir == FileDir::Send { T::ClipSendFailed } else { T::ClipReceiveFailed };
+                format!("{} · {}", what.s(lang), file_error(reason).s(lang))
+            }
             Notice::Failed { dir, batch, reason } => {
                 let failed = if *dir == FileDir::Send { T::FileSendFailed } else { T::FileReceiveFailed };
                 format!("{} · {}", fill(failed.s(lang), &batch.title(lang)), file_error(reason).s(lang))
             }
         }
     }
+}
+
+/// Reasons a copied file list did not go that the next handover tries again.
+fn clip_will_retry(reason: &str) -> bool {
+    matches!(reason, "busy" | "paused" | "peer_paused" | "not_connected" | "timeout" | "cancelled")
 }
 
 /// How long a finished or failed file transfer stays in the tray.
@@ -464,6 +484,25 @@ impl Model {
                 match dir {
                     FileDir::Send => self.file_out = Some(slot),
                     FileDir::Recv => self.file_in = Some(slot),
+                }
+            }
+            Event::Batch { dir, result, ok, failed, clip: true, .. } => {
+                // A copied file list: pasting is the news when it worked. Only a failure that
+                // trying again will not mend is told (the rest happens again at the next handover).
+                match dir {
+                    FileDir::Send => self.file_out = None,
+                    FileDir::Recv => self.file_in = None,
+                }
+                let reason = match result {
+                    BatchResult::Done { .. } if failed > 0 => {
+                        Some(if ok > 0 { "partial" } else { "failed" }.to_string())
+                    }
+                    BatchResult::Failed { reason } if !clip_will_retry(&reason) => Some(reason),
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    self.push_log(format!("copied files not shared: {reason}"));
+                    self.notices.push(Notice::ClipFailed { dir, reason });
                 }
             }
             Event::Batch { dir, name, folder, count, ok, failed, result, .. } => {
@@ -1623,6 +1662,57 @@ mod tests {
         assert_eq!(notes[0].text(Ko), "받지 못함: 사진 (11/12개, 1개 실패) · 일부 파일은 받지 못했어요");
         assert!(matches!(&notes[0], Notice::Failed { reason, .. } if reason == "partial"), "not worded as a success");
         assert_eq!(m.file_lines(Ko, t0), ["받았어요: 사진 (11/12개, 1개 실패)"], "the tray still shows what arrived");
+    }
+
+    fn clip_ev(dir: FileDir, c: (u32, u32, u32), result: BatchResult) -> E {
+        E::Batch { dir, name: "clip".into(), folder: true, count: c.0, ok: c.1, failed: c.2, result, clip: true }
+    }
+
+    #[test]
+    fn a_copied_file_list_that_arrives_whole_makes_no_notice_and_leaves_no_tray_line() {
+        use super::super::i18n::Lang::Ko;
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        m.apply(
+            E::File {
+                dir: FileDir::Recv,
+                name: "a.txt".into(),
+                state: FileState::Progress { done: 1, total: 2 },
+                index: 1,
+                count: 2,
+            },
+            t0,
+        );
+        m.apply(clip_ev(FileDir::Recv, (2, 2, 0), done_at("/tmp/clip")), t0);
+        m.apply(clip_ev(FileDir::Send, (2, 2, 0), done_at("")), t0);
+        assert!(m.take_notices().is_empty(), "pasting is the news");
+        assert!(m.file_lines(Ko, t0).is_empty(), "no 'received clip' line");
+    }
+
+    #[test]
+    fn a_copied_file_list_that_could_not_travel_raises_a_notice_with_the_reason() {
+        use super::super::i18n::Lang::Ko;
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        m.apply(clip_ev(FileDir::Send, (0, 0, 0), failed("clip_too_large")), t0);
+        let notes = m.take_notices();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].text(Ko).contains("100MB"), "{}", notes[0].text(Ko));
+        // A part of it arriving is not a copy.
+        m.apply(clip_ev(FileDir::Recv, (3, 2, 1), done_at("/tmp/clip")), t0);
+        let notes = m.take_notices();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].text(Ko).contains("일부"), "{}", notes[0].text(Ko));
+    }
+
+    #[test]
+    fn a_copied_file_list_held_back_for_now_is_silent() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        for reason in ["busy", "paused", "peer_paused", "not_connected", "timeout", "cancelled"] {
+            m.apply(clip_ev(FileDir::Send, (0, 0, 0), failed(reason)), t0);
+        }
+        assert!(m.take_notices().is_empty(), "it is tried again at the next handover");
     }
 
     #[test]
