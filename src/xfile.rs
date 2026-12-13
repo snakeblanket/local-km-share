@@ -179,9 +179,44 @@ pub fn clean_clip_staging(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Whether `p` is `dir` or below it (by path components, not by text prefix).
+/// `p` with links resolved as far as it exists (a file that is gone still has a folder), so
+/// two names of one place compare equal: the system hands paths back as `/private/var/...`
+/// where the temp folder is `/var/...`.
+fn normalize(p: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut cur = p.to_path_buf();
+    loop {
+        if let Ok(mut c) = std::fs::canonicalize(&cur) {
+            c.extend(rest.iter().rev());
+            return c;
+        }
+        match (cur.parent().map(Path::to_path_buf), cur.file_name().map(|n| n.to_os_string())) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                cur = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// A Windows path as it is compared: without the `\\?\` prefix, in lower case, with `\`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_key(path: &str) -> String {
+    path.trim_start_matches(r"\\?\").replace('/', "\\").to_lowercase()
+}
+
+/// Whether `p` is `dir` or below it (by path components, not by text prefix), whichever way
+/// the two are spelled (links, and on Windows case and the `\\?\` prefix).
 pub fn is_inside(p: &Path, dir: &Path) -> bool {
-    p.starts_with(dir)
+    if p.starts_with(dir) {
+        return true;
+    }
+    let (p, dir) = (normalize(p), normalize(dir));
+    if p.starts_with(&dir) {
+        return true;
+    }
+    cfg!(windows) && PathBuf::from(windows_key(&p.to_string_lossy())).starts_with(windows_key(&dir.to_string_lossy()))
 }
 
 /// Whether `p` is in the clipboard staging folder.
@@ -382,6 +417,28 @@ mod tests {
         assert!(!is_inside(std::path::Path::new("/t/x"), base));
         assert!(in_clip_staging(&clip_staging_dir().join("clip")));
         assert!(!in_clip_staging(std::path::Path::new("/definitely/elsewhere")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_membership_survives_links_and_deleted_files() {
+        // On macOS the temp folder is /var/... but the system hands paths back as /private/var/...
+        let d = test_dir("clip-links");
+        let real = d.join("real/stage");
+        std::fs::create_dir_all(real.join("clip")).unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("alias")).unwrap();
+        let via_alias = d.join("alias/stage/clip/a.txt");
+        assert!(is_inside(&via_alias, &real), "the same place by another name, file not even there");
+        std::fs::write(real.join("clip/a.txt"), b"x").unwrap();
+        assert!(is_inside(&via_alias, &real));
+        assert!(!is_inside(&d.join("alias/other/a.txt"), &real));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn windows_paths_compare_without_case_and_the_verbatim_prefix() {
+        assert_eq!(windows_key(r"\\?\C:\Users\JiHwan\Temp"), windows_key(r"c:\users\jihwan\temp"));
+        assert_ne!(windows_key(r"C:\a"), windows_key(r"C:\b"));
     }
 
     #[test]

@@ -111,9 +111,11 @@ impl FileSync {
     ) -> FileSync {
         let (tx, rx) = mpsc::channel();
         let wtx = tx.clone();
-        let spawned = thread::Builder::new()
-            .name("filexfer".into())
-            .spawn(move || Worker::new(events, dir, clip_dir, batch_idle, offer_reply, wtx).run(rx));
+        let spawned = thread::Builder::new().name("filexfer".into()).spawn(move || {
+            // What a run that ended badly left of the other computer's copied files.
+            xfile::clean_clip_staging(&clip_dir);
+            Worker::new(events, dir, clip_dir, batch_idle, offer_reply, wtx).run(rx)
+        });
         if let Err(e) = spawned {
             warn!("file transfer disabled: {e}");
         }
@@ -242,6 +244,9 @@ struct Worker {
     /// Our own queue, for the results of scans.
     tx: Sender<Cmd>,
     hooks: Option<ClipHooks>,
+    /// The last copied file list that arrived whole: what the clipboard points at. It goes
+    /// when the next one has arrived whole, not before.
+    prev_clip: Option<PathBuf>,
     /// Where clipboard files are received.
     clip_dir: PathBuf,
     /// A scan in progress: its generation, the name shown, whether it is a folder and whether
@@ -292,6 +297,7 @@ impl Worker {
             offer_reply,
             tx,
             hooks: None,
+            prev_clip: None,
             clip_dir,
             scanning: None,
             scan_gen: 0,
@@ -387,6 +393,10 @@ impl Worker {
         };
         if clip && !clip_within_limits(scan.items.len(), scan.total) {
             return fail(self, "clip_too_large");
+        }
+        if clip && scan.unreadable_dirs > 0 {
+            // The other side would paste a copy with a hole in it and think it was whole.
+            return fail(self, "unreadable");
         }
         if scan.skipped_links > 0 {
             info!("file transfer: {} symbolic link(s) not sent", scan.skipped_links);
@@ -621,13 +631,11 @@ impl Worker {
             xfile::clean_stale(&self.dir);
         }
         if clip {
-            // The copy that was here is replaced; the new one is made below.
-            xfile::clean_clip_staging(&self.clip_dir);
+            // The copy that is here stays (the clipboard may point at it) until this one is whole.
             if let Err(e) = std::fs::create_dir_all(&self.clip_dir) {
                 warn!("file transfer: cannot make the clipboard folder: {e}");
                 return answer(false, Some("disk"));
             }
-            self.receiver.set_part_dir(self.clip_dir.clone());
         }
         let parent = if clip { self.clip_dir.clone() } else { self.dir.clone() };
         let (root_path, name) = match &root {
@@ -655,6 +663,9 @@ impl Worker {
             }
         }
         info!("file transfer: receiving {count} file(s), {total} bytes");
+        if clip {
+            self.receiver.set_part_dir(self.clip_dir.clone()); // (end_recv puts it back)
+        }
         self.recv = Some(RecvBatch {
             id: batch,
             clip,
@@ -784,15 +795,14 @@ impl Worker {
             }
             other => other,
         };
-        if !matches!(result, BatchResult::Done { .. }) && (b.ok == 0 || b.clip) {
-            // Nothing arrived: its folder (made empty by us a moment ago, or holding only
-            // empty folders of ours) is not left behind.
-            if let Some(root) = &b.root {
-                let _ = std::fs::remove_dir_all(root);
-            }
-        }
         let failed = b.failed.max(peer_failed);
         let whole = b.clip && matches!(result, BatchResult::Done { .. }) && failed == 0 && b.ok == b.count;
+        // Nothing arrived (its folder is empty or holds only empty folders of ours), or a copied
+        // list that is not whole: not left behind.
+        let drop_root = if b.clip { !whole } else { !matches!(result, BatchResult::Done { .. }) && b.ok == 0 };
+        if let (true, Some(root)) = (drop_root, &b.root) {
+            let _ = std::fs::remove_dir_all(root);
+        }
         self.batch_event(FileDir::Recv, &b.name, b.root.is_some(), [b.count, b.ok, failed], result, b.clip);
         if let (true, Some(root), Some(h)) = (whole, &b.root, &self.hooks) {
             // Only a whole copy is put on the clipboard; half of one would paste as if it were all.
@@ -800,6 +810,10 @@ impl Worker {
                 std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).collect();
             paths.sort();
             (h.received)(paths);
+            // The copy before this one is no longer what the clipboard points at.
+            if let Some(old) = self.prev_clip.replace(root.clone()).filter(|old| old != root) {
+                let _ = std::fs::remove_dir_all(old);
+            }
         }
     }
 
@@ -1626,22 +1640,107 @@ mod tests {
     }
 
     #[test]
-    fn a_new_clipboard_batch_replaces_the_previous_one_in_the_staging_folder() {
+    fn a_new_whole_clipboard_batch_replaces_the_previous_one_in_the_staging_folder() {
         let (fs, rx, dir, clip_dir, got, _retry) = clip_worker("fx-clip-replace");
         let (reply, replies) = mpsc::channel();
         let r = Recv { fs, rx, reply, replies, dir: dir.clone() };
         assert!(r.offer_with(1, Some("clip"), 1, 3, &[], true).0);
         r.file(1, 1, "old.txt", b"abc");
         r.done(1, 1, 0);
-        got.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(clip_dir.join("clip/old.txt").exists());
+        let first = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first, [clip_dir.join("clip/old.txt")]);
+        // While the second copy comes in, the first is still there to be pasted.
         assert!(r.offer_with(2, Some("clip"), 1, 3, &[], true).0);
+        assert!(clip_dir.join("clip/old.txt").exists(), "the old copy stays until the new one is whole");
         r.file(2, 2, "new.txt", b"xyz");
         r.done(2, 1, 0);
-        got.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(!clip_dir.join("clip/old.txt").exists(), "the old copy is gone");
-        assert!(clip_dir.join("clip/new.txt").exists());
+        let second = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(second, [clip_dir.join("clip (1)/new.txt")]);
+        let end = Instant::now() + Duration::from_secs(2);
+        while clip_dir.join("clip").exists() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!clip_dir.join("clip").exists(), "the old copy is gone once the new one is whole");
         rm(&[&dir, &clip_dir]);
+    }
+
+    #[test]
+    fn a_failed_clipboard_batch_leaves_the_previous_copy_alone_and_removes_itself() {
+        let (fs, rx, dir, clip_dir, got, _retry) = clip_worker("fx-clip-keep");
+        let (reply, replies) = mpsc::channel();
+        let r = Recv { fs, rx, reply, replies, dir: dir.clone() };
+        assert!(r.offer_with(1, Some("clip"), 1, 3, &[], true).0);
+        r.file(1, 1, "old.txt", b"abc");
+        r.done(1, 1, 0);
+        got.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(r.offer_with(2, Some("clip"), 2, 6, &[], true).0);
+        r.file(2, 2, "new.txt", b"xyz");
+        r.fs.blob_msg(Msg::FilesCancel { batch: 2, reason: Some("timeout".into()) }, r.reply.clone());
+        clip_batch(&r.rx, 3); // the first batch's
+        clip_batch(&r.rx, 3);
+        assert!(clip_dir.join("clip/old.txt").exists(), "what the clipboard points at is still there");
+        assert!(!clip_dir.join("clip (1)").exists(), "the half copy is gone");
+        // A partly arrived copy is not kept either.
+        assert!(r.offer_with(3, Some("clip"), 2, 6, &[], true).0);
+        r.file(3, 3, "p.txt", b"xyz");
+        r.done(3, 1, 1);
+        clip_batch(&r.rx, 3);
+        assert!(!clip_dir.join("clip (1)").exists());
+        assert!(got.recv_timeout(Duration::from_millis(300)).is_err());
+        rm(&[&dir, &clip_dir]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_list_with_a_folder_that_cannot_be_read_is_not_sent_as_if_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let (fs, rx, dir, clip_dir, _got, retry) = clip_worker("fx-clip-locked");
+        write_file(&dir, "f/a.txt", 1);
+        std::fs::create_dir_all(dir.join("f/locked")).unwrap();
+        std::fs::set_permissions(dir.join("f/locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (link, sent) = mpsc::channel();
+        fs.send_clip(vec![dir.join("f")], link);
+        let (b, clip) = clip_batch(&rx, 5);
+        std::fs::set_permissions(dir.join("f/locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!((b.6, clip), (BatchResult::Failed { reason: "unreadable".into() }, true));
+        assert!(sent.try_recv().is_err(), "an incomplete copy is not offered");
+        assert!(retry.try_recv().is_err());
+        rm(&[&dir, &clip_dir]);
+    }
+
+    #[test]
+    fn a_refused_clipboard_offer_does_not_move_ordinary_part_files_into_the_staging_folder() {
+        let (fs, rx, dir, clip_dir, _got, _retry) = clip_worker("fx-clip-partdir");
+        let (reply, replies) = mpsc::channel();
+        let r = Recv { fs, rx, reply, replies, dir: dir.clone() };
+        // Refused after the staging folder was got ready: too many folders.
+        let deep = |i: usize| format!("{i}{}", "/b".repeat(31));
+        let dirs: Vec<String> = (0..MAX_BATCH_DIRS).map(deep).collect();
+        let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        assert_eq!(r.offer_with(1, Some("clip"), 1, 1, &refs, true), (false, Some("too_many".into())));
+        assert!(r.offer(2, Some("f"), 1, 10, &[]).0);
+        r.start(2, 2, "x.bin", 10);
+        r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 2, data: vec![1; 4] }, r.reply.clone());
+        thread::sleep(Duration::from_millis(200));
+        assert!(xfile::temp_path(&dir, FILE_ID_BIT | 2).exists(), "its part file is in the download folder");
+        assert!(!xfile::temp_path(&clip_dir, FILE_ID_BIT | 2).exists());
+        rm(&[&dir, &clip_dir]);
+    }
+
+    #[test]
+    fn what_a_crashed_run_left_in_the_staging_folder_is_removed_at_start() {
+        let dir = xfile::test_dir("fx-clip-start");
+        let clip_dir = xfile::test_dir("fx-clip-start-clip");
+        std::fs::create_dir_all(clip_dir.join("clip")).unwrap();
+        std::fs::write(clip_dir.join("clip/a"), b"x").unwrap();
+        let (ev, _rx) = mpsc::channel();
+        let _fs = FileSync::new_with_clip_dir(ev, dir.clone(), clip_dir.clone());
+        let end = Instant::now() + Duration::from_secs(3);
+        while clip_dir.exists() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!clip_dir.exists());
+        rm(&[&dir]);
     }
 
     #[test]
