@@ -95,6 +95,12 @@ impl BlobReceiver {
         BlobReceiver { max_len, file_dir: Some(dir), final_dir: None, cur: None }
     }
 
+    /// Where unfinished files are kept while they come in (their final place is
+    /// `set_final_dir`, or this folder).
+    pub fn set_part_dir(&mut self, dir: PathBuf) {
+        self.file_dir = Some(dir);
+    }
+
     /// Where the next files are saved (a folder inside the batch's root, say); they are
     /// received into the receiver's own folder first.
     pub fn set_final_dir(&mut self, dir: PathBuf) {

@@ -466,7 +466,7 @@ impl Model {
                     FileDir::Recv => self.file_in = Some(slot),
                 }
             }
-            Event::Batch { dir, name, folder, count, ok, failed, result } => {
+            Event::Batch { dir, name, folder, count, ok, failed, result, .. } => {
                 let batch = Batch { name: name.clone(), folder, count, ok, failed };
                 let verb = if dir == FileDir::Send { "sent" } else { "received" };
                 let state = match result {
@@ -1429,7 +1429,7 @@ mod tests {
     }
 
     fn batch_ev(dir: FileDir, name: &str, folder: bool, c: (u32, u32, u32), result: BatchResult) -> E {
-        E::Batch { dir, name: name.into(), folder, count: c.0, ok: c.1, failed: c.2, result }
+        E::Batch { dir, name: name.into(), folder, count: c.0, ok: c.1, failed: c.2, result, clip: false }
     }
 
     fn done_at(path: &str) -> BatchResult {
