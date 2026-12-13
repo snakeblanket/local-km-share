@@ -169,6 +169,26 @@ pub fn clean_stale(dir: &Path) {
     }
 }
 
+/// Where files that arrive with the clipboard are kept until they are pasted.
+pub fn clip_staging_dir() -> PathBuf {
+    std::env::temp_dir().join("LocalKVM-clip")
+}
+
+/// Deletes everything in the clipboard staging folder `dir` (the folder itself too).
+pub fn clean_clip_staging(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Whether `p` is `dir` or below it (by path components, not by text prefix).
+pub fn is_inside(p: &Path, dir: &Path) -> bool {
+    p.starts_with(dir)
+}
+
+/// Whether `p` is in the clipboard staging folder.
+pub fn in_clip_staging(p: &Path) -> bool {
+    is_inside(p, &clip_staging_dir())
+}
+
 #[cfg(test)]
 pub fn test_dir(name: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -351,6 +371,27 @@ mod tests {
         }
         assert_eq!(sanitize_name("CONSOLE.txt"), "CONSOLE.txt");
         assert_eq!(sanitize_name("COM10"), "COM10");
+    }
+
+    #[test]
+    fn staging_membership_is_by_path_component() {
+        let base = std::path::Path::new("/t/LocalKVM-clip");
+        assert!(is_inside(base, base));
+        assert!(is_inside(&base.join("clip/a.txt"), base));
+        assert!(!is_inside(std::path::Path::new("/t/LocalKVM-clip-other/x"), base));
+        assert!(!is_inside(std::path::Path::new("/t/x"), base));
+        assert!(in_clip_staging(&clip_staging_dir().join("clip")));
+        assert!(!in_clip_staging(std::path::Path::new("/definitely/elsewhere")));
+    }
+
+    #[test]
+    fn cleaning_the_staging_folder_removes_it_all() {
+        let d = test_dir("clip-clean");
+        std::fs::create_dir_all(d.join("clip/sub")).unwrap();
+        std::fs::write(d.join("clip/sub/a"), b"x").unwrap();
+        clean_clip_staging(&d);
+        assert!(!d.exists());
+        clean_clip_staging(&d); // already gone: fine
     }
 
     #[test]
