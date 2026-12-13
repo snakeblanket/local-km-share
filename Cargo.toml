@@ -55,7 +55,7 @@ windows = { version = "0.58", features = [
 clipboard-win = "5" # RTF on the clipboard (already pulled in by arboard)
 
 [target.'cfg(target_os = "macos")'.dependencies]
-core-foundation = "0.9"
+core-foundation = "0.10"
 core-graphics = "0.23"
 # RTF on the pasteboard (the same versions arboard already pulls in)
 objc2 = "0.6"
