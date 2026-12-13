@@ -7,7 +7,8 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use ::windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use ::windows::core::BOOL;
+use ::windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, RECT, WPARAM};
 use ::windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use ::windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
@@ -20,7 +21,7 @@ use ::windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use ::windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, GetSystemMetrics, SetCursorPos, SetProcessDPIAware,
-    SetWindowsHookExW, TranslateMessage, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SetWindowsHookExW, TranslateMessage, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
     SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL,
 };
 
@@ -202,7 +203,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             }
         }
     }
-    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+    CallNextHookEx(None, code, wparam, lparam)
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -223,7 +224,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             }
         }
     }
-    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+    CallNextHookEx(None, code, wparam, lparam)
 }
 
 /// Installs the global hooks and runs the message loop on the calling thread (blocks).
@@ -234,10 +235,10 @@ pub fn run_hook(handler: Arc<dyn HookHandler>) -> Result<()> {
         let _ = SetProcessDPIAware();
         let hmod = GetModuleHandleW(None)?;
         let inst = HINSTANCE(hmod.0);
-        let _mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), inst, 0)?;
-        let _kbd = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), inst, 0)?;
+        let _mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(inst), 0)?;
+        let _kbd = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(inst), 0)?;
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
