@@ -32,9 +32,8 @@ pub fn sanitize_name(name: &str) -> String {
     if cleaned.is_empty() {
         return "file".into();
     }
-    let stem = cleaned.split('.').next().unwrap_or("");
-    let mut out =
-        if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) { format!("_{cleaned}") } else { cleaned.to_string() };
+    let stem = cleaned.split('.').next().unwrap_or("").trim_end();
+    let mut out = if is_device(stem) { format!("_{cleaned}") } else { cleaned.to_string() };
     if out.len() > MAX_NAME {
         let (stem, ext) = split_ext(&out);
         let ext = if ext.len() <= MAX_EXT { ext } else { "" };
@@ -45,6 +44,16 @@ pub fn sanitize_name(name: &str) -> String {
         out = format!("{}{ext}", &stem[..end]);
     }
     out
+}
+
+/// Whether `stem` (a name without its extension) is a Windows device name, which opens the
+/// device instead of making a file: `CON`, `COM1`, `COM¹`, `CONIN$`...
+fn is_device(stem: &str) -> bool {
+    let base = stem.trim_end_matches(['\u{b9}', '\u{b2}', '\u{b3}']);
+    let superscript = base.len() != stem.len();
+    RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem))
+        || ["CONIN$", "CONOUT$"].iter().any(|r| r.eq_ignore_ascii_case(stem))
+        || (superscript && ["COM", "LPT"].iter().any(|r| r.eq_ignore_ascii_case(base)))
 }
 
 /// `("name", ".ext")`; a leading dot alone does not start an extension.
@@ -80,6 +89,67 @@ pub fn claim_final(dir: &Path, name: &str) -> io::Result<PathBuf> {
         }
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free file name"))
+}
+
+/// The path components of a relative path from the other machine (`/` separated), each
+/// made safe with `sanitize_name` (which also turns colons into underscores; a backslash is
+/// turned into one here, so it never splits a name); `None` if the path is empty, has an
+/// empty, `.` or `..` component, or is deeper than `MAX_PATH_DEPTH`.
+pub fn safe_components(rel: &str) -> Option<Vec<String>> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() > crate::protocol::MAX_PATH_DEPTH {
+        return None;
+    }
+    let bad = |p: &&str| p.is_empty() || *p == "." || *p == "..";
+    if parts.iter().any(bad) {
+        return None;
+    }
+    Some(parts.iter().map(|p| sanitize_name(&p.replace('\\', "_"))).collect())
+}
+
+/// Creates a folder called `name` in `parent`, or `name (1)`, `name (2)`... if that is
+/// taken, and returns its path. Creating it is what claims the name.
+pub fn claim_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    for n in 0..1000 {
+        let path = parent.join(if n == 0 { name.to_string() } else { format!("{name} ({n})") });
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free folder name"))
+}
+
+/// Makes the folders `comps` below `root` (those that exist already are fine, but a file
+/// or a symbolic link in the way is an error) and returns the innermost one.
+#[cfg(test)]
+pub fn ensure_subdir(root: &Path, comps: &[String]) -> io::Result<PathBuf> {
+    ensure_subdir_n(root, comps).map(|(p, _)| p)
+}
+
+/// Like `ensure_subdir`, and says how many folders it had to make.
+pub fn ensure_subdir_n(root: &Path, comps: &[String]) -> io::Result<(PathBuf, usize)> {
+    let mut cur = root.to_path_buf();
+    let mut made = 0;
+    for c in comps {
+        cur.push(c);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "not a folder")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)?;
+                made += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((cur, made))
+}
+
+/// Names of files that are never sent along with a folder.
+pub fn is_junk(name: &str) -> bool {
+    [".DS_Store", "Thumbs.db", "desktop.ini"].iter().any(|j| j.eq_ignore_ascii_case(name))
 }
 
 /// The temporary file transfer `id` is received into.
@@ -185,5 +255,109 @@ mod tests {
         assert!(dir.join("notes.txt").exists());
         assert!(dir.join("other.lkvm-part").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn safe_components_rejects_traversal_and_odd_paths() {
+        for bad in ["", "..", "a/../b", "../a", "/abs/x", "a//b", "a/./b", "a/", "."] {
+            assert_eq!(safe_components(bad), None, "{bad:?}");
+        }
+        let deep = vec!["d"; crate::protocol::MAX_PATH_DEPTH + 1].join("/");
+        assert_eq!(safe_components(&deep), None);
+        let ok = vec!["d"; crate::protocol::MAX_PATH_DEPTH].join("/");
+        assert_eq!(safe_components(&ok).map(|v| v.len()), Some(crate::protocol::MAX_PATH_DEPTH));
+        assert_eq!(safe_components("a/b/c.txt"), Some(vec!["a".into(), "b".into(), "c.txt".into()]));
+        assert_eq!(safe_components("사진 폴더/문서.pdf"), Some(vec!["사진 폴더".into(), "문서.pdf".into()]));
+    }
+
+    #[test]
+    fn colons_and_backslashes_are_replaced_not_refused() {
+        // macOS stores a Finder name "2026/12/13 회의.pdf" with colons.
+        assert_eq!(safe_components("2026:12:13 회의.pdf"), Some(vec!["2026_12_13 회의.pdf".into()]));
+        assert_eq!(safe_components("a\\b/c"), Some(vec!["a_b".into(), "c".into()]));
+        assert_eq!(
+            safe_components("C:/x"),
+            Some(vec!["C_".into(), "x".into()]),
+            "a drive letter is just a folder name"
+        );
+    }
+
+    #[test]
+    fn safe_components_sanitizes_each_component() {
+        assert_eq!(safe_components("CON/aux.txt"), Some(vec!["_CON".into(), "_aux.txt".into()]));
+        assert_eq!(safe_components("a/b?.txt"), Some(vec!["a".into(), "b_.txt".into()]));
+    }
+
+    #[test]
+    fn claim_dir_never_reuses_an_existing_folder() {
+        let dir = test_dir("claimdir");
+        let first = claim_dir(&dir, "d").unwrap();
+        let second = claim_dir(&dir, "d").unwrap();
+        let third = claim_dir(&dir, "d").unwrap();
+        assert_eq!(first, dir.join("d"));
+        assert_eq!(second, dir.join("d (1)"));
+        assert_eq!(third, dir.join("d (2)"));
+        assert!(first.is_dir() && second.is_dir() && third.is_dir());
+        std::fs::write(dir.join("f"), b"x").unwrap();
+        assert_eq!(claim_dir(&dir, "f").unwrap(), dir.join("f (1)"), "a file of that name counts too");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ensure_subdir_creates_nested_folders_inside_root() {
+        let root = test_dir("subdir");
+        let p = ensure_subdir(&root, &["a".into(), "b".into()]).unwrap();
+        assert_eq!(p, root.join("a").join("b"));
+        assert!(p.is_dir());
+        assert_eq!(ensure_subdir(&root, &["a".into(), "b".into()]).unwrap(), p, "existing folders are fine");
+        assert_eq!(ensure_subdir(&root, &[]).unwrap(), root);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ensure_subdir_n_counts_the_folders_it_made() {
+        let root = test_dir("subdir-n");
+        let (p, n) = ensure_subdir_n(&root, &["a".into(), "b".into()]).unwrap();
+        assert_eq!((p, n), (root.join("a/b"), 2));
+        assert_eq!(ensure_subdir_n(&root, &["a".into(), "c".into(), "d".into()]).unwrap().1, 2, "a existed");
+        assert_eq!(ensure_subdir_n(&root, &["a".into(), "b".into()]).unwrap().1, 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ensure_subdir_refuses_a_file_in_the_way() {
+        let root = test_dir("subdir-file");
+        std::fs::write(root.join("a"), b"x").unwrap();
+        assert!(ensure_subdir(&root, &["a".into(), "b".into()]).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_subdir_refuses_a_symlink() {
+        let root = test_dir("subdir-link");
+        let outside = test_dir("subdir-outside");
+        std::os::unix::fs::symlink(&outside, root.join("a")).unwrap();
+        assert!(ensure_subdir(&root, &["a".into(), "b".into()]).is_err());
+        assert!(!outside.join("b").exists(), "nothing was created through the link");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn more_windows_device_names_are_caught() {
+        for bad in ["CONIN$", "conout$.txt", "COM\u{b9}", "LPT\u{b2}.log", "CON .txt", "aux  "] {
+            assert!(sanitize_name(bad).starts_with('_'), "{bad:?} -> {:?}", sanitize_name(bad));
+        }
+        assert_eq!(sanitize_name("CONSOLE.txt"), "CONSOLE.txt");
+        assert_eq!(sanitize_name("COM10"), "COM10");
+    }
+
+    #[test]
+    fn is_junk_ignores_case() {
+        for j in [".DS_Store", "thumbs.db", "Thumbs.DB", "DESKTOP.INI"] {
+            assert!(is_junk(j), "{j}");
+        }
+        assert!(!is_junk("a.txt") && !is_junk(".gitignore"));
     }
 }

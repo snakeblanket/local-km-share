@@ -4,7 +4,7 @@
 use super::i18n::{file_error, fill, pair_error, Lang, T};
 use crate::config::Prefs;
 use crate::input::Edge;
-use crate::ipc::{Command, Event, FileDir, FileState, PeerSummary, State};
+use crate::ipc::{BatchResult, Command, Event, FileDir, FileState, PeerSummary, State};
 use crate::protocol::Os;
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
@@ -158,18 +158,53 @@ pub struct Model {
 /// Something the user should hear about even with the tray hidden (an OS notification).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
-    Received { name: String },
-    Failed { dir: FileDir, name: String, reason: String },
+    Received { batch: Batch },
+    Failed { dir: FileDir, batch: Batch, reason: String },
+}
+
+/// What a finished batch of files was: the name it is shown by, and how many files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Batch {
+    /// The folder's name or the first file's.
+    pub name: String,
+    pub folder: bool,
+    pub count: u32,
+    pub ok: u32,
+    pub failed: u32,
+}
+
+impl Batch {
+    /// How the batch is called: the file, "a.jpg and 11 more", "photos (12 files)", or, when
+    /// some files did not make it, "photos (11 of 12 files, 1 failed)".
+    pub fn title(&self, lang: Lang) -> String {
+        let n = self.count.to_string();
+        if self.failed > 0 && self.ok > 0 {
+            return T::FilePartial
+                .s(lang)
+                .replace("{ok}", &self.ok.to_string())
+                .replace("{failed}", &self.failed.to_string())
+                .replace("{n}", &n)
+                .replace("{name}", &self.name);
+        }
+        if self.folder && self.count > 0 {
+            return T::FileFolderOf.s(lang).replace("{n}", &n).replace("{name}", &self.name);
+        }
+        if !self.folder && self.count > 1 {
+            let more = (self.count - 1).to_string();
+            return T::FileAndMore.s(lang).replace("{n}", &more).replace("{name}", &self.name);
+        }
+        self.name.clone()
+    }
 }
 
 impl Notice {
     /// The notification text.
     pub fn text(&self, lang: Lang) -> String {
         match self {
-            Notice::Received { name } => fill(T::FileReceived.s(lang), name),
-            Notice::Failed { dir, name, reason } => {
+            Notice::Received { batch } => fill(T::FileReceived.s(lang), &batch.title(lang)),
+            Notice::Failed { dir, batch, reason } => {
                 let failed = if *dir == FileDir::Send { T::FileSendFailed } else { T::FileReceiveFailed };
-                format!("{} · {}", fill(failed.s(lang), name), file_error(reason).s(lang))
+                format!("{} · {}", fill(failed.s(lang), &batch.title(lang)), file_error(reason).s(lang))
             }
         }
     }
@@ -181,9 +216,15 @@ const FILE_SHOWN: Duration = Duration::from_secs(10);
 /// The latest news of a file transfer in one direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStatus {
+    /// The file being moved while in progress; the batch's own name once it is over.
     pub name: String,
     pub state: FileState,
     pub at: Instant,
+    /// Position of the file in its batch while in progress.
+    pub index: u32,
+    pub count: u32,
+    /// The finished batch (`None` while in progress).
+    pub batch: Option<Batch>,
 }
 
 impl FileStatus {
@@ -200,14 +241,21 @@ impl FileStatus {
         if !self.in_progress() && now.saturating_duration_since(self.at) > FILE_SHOWN {
             return None;
         }
+        let title = self.batch.as_ref().map_or_else(|| self.name.clone(), |b| b.title(lang));
         Some(match &self.state {
             FileState::Progress { done: n, total } => {
                 let percent = if *total == 0 { 0 } else { (n.saturating_mul(100) / total).min(100) };
-                format!("{} · {percent}%", fill(doing.s(lang), &self.name))
+                let what = if self.count > 1 {
+                    let many = if dir == FileDir::Send { T::FileSendingN } else { T::FileReceivingN };
+                    many.s(lang).replace("{i}", &self.index.to_string()).replace("{n}", &self.count.to_string())
+                } else {
+                    doing.s(lang).to_string()
+                };
+                format!("{} · {percent}%", fill(&what, &self.name))
             }
-            FileState::Done { .. } => fill(done.s(lang), &self.name),
+            FileState::Done { .. } => fill(done.s(lang), &title),
             FileState::Failed { reason } => {
-                format!("{} · {}", fill(failed.s(lang), &self.name), file_error(reason).s(lang))
+                format!("{} · {}", fill(failed.s(lang), &title), file_error(reason).s(lang))
             }
         })
     }
@@ -411,24 +459,48 @@ impl Model {
                 }
             }
             Event::Log { line } => self.push_log(line),
-            Event::File { dir, name, state } => {
-                match &state {
-                    FileState::Done { path: Some(p) } => {
-                        self.last_received = Some(PathBuf::from(p));
-                        self.push_log(format!("received {name}: {p}"));
-                        self.notices.push(Notice::Received { name: name.clone() });
-                    }
-                    FileState::Done { path: None } => self.push_log(format!("sent {name}")),
-                    FileState::Failed { reason } => {
-                        self.push_log(format!("file {name} failed: {reason}"));
-                        // Pausing is the user's own doing: no news.
-                        if reason != "paused" {
-                            self.notices.push(Notice::Failed { dir, name: name.clone(), reason: reason.clone() });
-                        }
-                    }
-                    FileState::Progress { .. } => {}
+            Event::File { dir, name, state, index, count } => {
+                let slot = FileStatus { name, state, at: now, index, count, batch: None };
+                match dir {
+                    FileDir::Send => self.file_out = Some(slot),
+                    FileDir::Recv => self.file_in = Some(slot),
                 }
-                let slot = FileStatus { name, state, at: now };
+            }
+            Event::Batch { dir, name, folder, count, ok, failed, result } => {
+                let batch = Batch { name: name.clone(), folder, count, ok, failed };
+                let verb = if dir == FileDir::Send { "sent" } else { "received" };
+                let state = match result {
+                    // Not a single file got through: that is a failure, not a success.
+                    BatchResult::Done { .. } if ok == 0 && failed > 0 => FileState::Failed { reason: "failed".into() },
+                    BatchResult::Done { path } => {
+                        if dir == FileDir::Recv {
+                            if let Some(p) = &path {
+                                self.last_received = Some(PathBuf::from(p));
+                            }
+                        }
+                        self.push_log(format!("{verb} {name}: {ok} of {count} files, {failed} failed"));
+                        if dir == FileDir::Recv && (ok > 0 || count == 0) {
+                            // Some files short of the whole is not good news.
+                            self.notices.push(if failed > 0 {
+                                Notice::Failed { dir, batch: batch.clone(), reason: "partial".into() }
+                            } else {
+                                Notice::Received { batch: batch.clone() }
+                            });
+                        }
+                        FileState::Done { path }
+                    }
+                    BatchResult::Failed { reason } => FileState::Failed { reason },
+                    // The user's own doing: shown for a while in the tray, no notification.
+                    BatchResult::Cancelled => FileState::Failed { reason: "cancelled".into() },
+                };
+                if let FileState::Failed { reason } = &state {
+                    self.push_log(format!("files {name} not {verb}: {reason}"));
+                    // Pausing and cancelling are the user's own doing: no news.
+                    if reason != "paused" && reason != "cancelled" {
+                        self.notices.push(Notice::Failed { dir, batch: batch.clone(), reason: reason.clone() });
+                    }
+                }
+                let slot = FileStatus { name, state, at: now, index: count, count, batch: Some(batch) };
                 match dir {
                     FileDir::Send => self.file_out = Some(slot),
                     FileDir::Recv => self.file_in = Some(slot),
@@ -678,7 +750,12 @@ impl Model {
             .collect()
     }
 
-    /// Whether "Send file…" can do anything now: a connected, unpaused device and no file
+    /// Whether "Cancel transfer" has anything to cancel: a batch is on its way in or out.
+    pub fn can_cancel_files(&self) -> bool {
+        self.engine_running && [&self.file_out, &self.file_in].into_iter().flatten().any(FileStatus::in_progress)
+    }
+
+    /// Whether "Send files…" can do anything now: a connected, unpaused device and nothing
     /// still on its way out.
     pub fn can_send_file(&self) -> bool {
         self.engine_running
@@ -733,7 +810,7 @@ mod tests {
     use super::*;
     use crate::config::Settings;
     use crate::input::Edge;
-    use crate::ipc::{Command as C, Event as E, FileDir, FileState, State};
+    use crate::ipc::{BatchResult, Command as C, Event as E, FileDir, FileState, State};
     use crate::protocol::Os;
     use std::time::{Duration, Instant};
 
@@ -1344,7 +1421,23 @@ mod tests {
     }
 
     fn file_ev(dir: FileDir, name: &str, state: FileState) -> E {
-        E::File { dir, name: name.into(), state }
+        E::File { dir, name: name.into(), state, index: 1, count: 1 }
+    }
+
+    fn progress_at(dir: FileDir, name: &str, index: u32, count: u32, done: u64) -> E {
+        E::File { dir, name: name.into(), state: FileState::Progress { done, total: 100 }, index, count }
+    }
+
+    fn batch_ev(dir: FileDir, name: &str, folder: bool, c: (u32, u32, u32), result: BatchResult) -> E {
+        E::Batch { dir, name: name.into(), folder, count: c.0, ok: c.1, failed: c.2, result }
+    }
+
+    fn done_at(path: &str) -> BatchResult {
+        BatchResult::Done { path: Some(path.into()) }
+    }
+
+    fn failed(reason: &str) -> BatchResult {
+        BatchResult::Failed { reason: reason.into() }
     }
 
     #[test]
@@ -1359,7 +1452,7 @@ mod tests {
         assert!(m.file_out.is_none() && m.file_in.is_none(), "progress of a lost connection is dropped");
         // A finished transfer stays shown even if the connection state changes.
         m.apply(E::Status { state: State::Connected }, t0);
-        m.apply(file_ev(FileDir::Send, "a.pdf", FileState::Done { path: None }), t0);
+        m.apply(batch_ev(FileDir::Send, "a.pdf", false, (1, 1, 0), BatchResult::Done { path: None }), t0);
         m.apply(E::Status { state: State::Connecting }, t0);
         assert!(m.file_out.is_some());
         m.apply(file_ev(FileDir::Recv, "b.pdf", FileState::Progress { done: 2, total: 4 }), t0);
@@ -1375,10 +1468,10 @@ mod tests {
         assert!(m.file_lines(Ko, t0).is_empty());
         m.apply(file_ev(FileDir::Recv, "문서.pdf", FileState::Progress { done: 42, total: 100 }), t0);
         assert_eq!(m.file_lines(Ko, secs(t0, 60)), ["받는 중: 문서.pdf · 42%"], "progress never expires by itself");
-        m.apply(file_ev(FileDir::Recv, "문서.pdf", FileState::Done { path: Some("/d/문서.pdf".into()) }), t0);
+        m.apply(batch_ev(FileDir::Recv, "문서.pdf", false, (1, 1, 0), done_at("/d/문서.pdf")), t0);
         assert_eq!(m.file_lines(Ko, secs(t0, 9)), ["받았어요: 문서.pdf"]);
         assert!(m.file_lines(Ko, secs(t0, 11)).is_empty());
-        m.apply(file_ev(FileDir::Send, "a.pdf", FileState::Failed { reason: "too_large".into() }), t0);
+        m.apply(batch_ev(FileDir::Send, "a.pdf", false, (0, 0, 0), failed("too_large")), t0);
         assert_eq!(
             m.file_lines(Ko, t0),
             ["보내지 못함: a.pdf · 파일이 너무 커요 (최대 256MB)", "받았어요: 문서.pdf"],
@@ -1386,6 +1479,31 @@ mod tests {
         );
         m.apply(file_ev(FileDir::Send, "z", FileState::Progress { done: 0, total: 0 }), t0);
         assert_eq!(m.file_lines(Ko, t0)[0], "보내는 중: z · 0%", "an empty file does not divide by zero");
+    }
+
+    #[test]
+    fn the_progress_line_shows_the_position_in_a_batch() {
+        use super::super::i18n::Lang::{En, Ko};
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        m.apply(progress_at(FileDir::Recv, "a.jpg", 3, 12, 45), t0);
+        assert_eq!(m.file_lines(Ko, t0), ["받는 중 3/12: a.jpg · 45%"]);
+        m.apply(progress_at(FileDir::Send, "b.jpg", 1, 2, 0), t0);
+        assert_eq!(m.file_lines(En, t0), ["Sending 1/2: b.jpg · 0%", "Receiving 3/12: a.jpg · 45%"]);
+    }
+
+    #[test]
+    fn batch_titles_for_one_file_a_folder_and_many_files() {
+        use super::super::i18n::Lang::{En, Ko};
+        let b = |name: &str, folder, count, ok, failed| Batch { name: name.into(), folder, count, ok, failed };
+        assert_eq!(b("a.jpg", false, 1, 1, 0).title(Ko), "a.jpg");
+        assert_eq!(b("a.jpg", false, 12, 12, 0).title(Ko), "a.jpg 외 11개");
+        assert_eq!(b("a.jpg", false, 12, 12, 0).title(En), "a.jpg and 11 more");
+        assert_eq!(b("사진", true, 12, 12, 0).title(Ko), "사진 (12개)");
+        assert_eq!(b("photos", true, 12, 12, 0).title(En), "photos (12 files)");
+        assert_eq!(b("사진", true, 12, 11, 1).title(Ko), "사진 (11/12개, 1개 실패)");
+        assert_eq!(b("photos", true, 12, 11, 1).title(En), "photos (11 of 12 files, 1 failed)");
+        assert_eq!(b("빈 폴더", true, 0, 0, 0).title(Ko), "빈 폴더", "an empty folder is just its name");
     }
 
     #[test]
@@ -1407,69 +1525,137 @@ mod tests {
         m.apply(E::Status { state: State::Connected }, t0);
         m.apply(file_ev(FileDir::Send, "a", FileState::Progress { done: 0, total: 9 }), t0);
         assert!(!m.can_send_file(), "one send at a time");
-        m.apply(file_ev(FileDir::Send, "a", FileState::Done { path: None }), t0);
+        m.apply(batch_ev(FileDir::Send, "a", false, (1, 1, 0), BatchResult::Done { path: None }), t0);
         assert!(m.can_send_file());
         m.act(Action::EngineExited { permissions_ok: true }, t0);
         assert!(!m.can_send_file());
     }
 
     #[test]
-    fn received_file_is_remembered_for_the_tray() {
+    fn cancelling_is_offered_only_while_something_moves() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        assert!(!m.can_cancel_files());
+        m.apply(progress_at(FileDir::Recv, "a", 1, 2, 5), t0);
+        assert!(m.can_cancel_files(), "the receiver can cancel too");
+        m.apply(batch_ev(FileDir::Recv, "a", false, (2, 0, 0), BatchResult::Cancelled), t0);
+        assert!(!m.can_cancel_files());
+        m.apply(progress_at(FileDir::Send, "b", 1, 1, 5), t0);
+        assert!(m.can_cancel_files());
+        m.act(Action::EngineExited { permissions_ok: true }, t0);
+        assert!(!m.can_cancel_files());
+    }
+
+    #[test]
+    fn received_batch_is_remembered_for_the_tray() {
         let t0 = Instant::now();
         let mut m = running(Some(peer(A, "회사 PC")), t0);
         assert_eq!(m.last_received, None);
-        m.apply(file_ev(FileDir::Recv, "a.pdf", FileState::Done { path: Some("/d/a.pdf".into()) }), t0);
+        m.apply(batch_ev(FileDir::Recv, "a.pdf", false, (1, 1, 0), done_at("/d/a.pdf")), t0);
         assert_eq!(m.last_received, Some(std::path::PathBuf::from("/d/a.pdf")));
-        m.apply(file_ev(FileDir::Send, "b.pdf", FileState::Done { path: None }), t0);
+        m.apply(batch_ev(FileDir::Send, "b.pdf", false, (1, 1, 0), BatchResult::Done { path: None }), t0);
         assert_eq!(m.last_received, Some(std::path::PathBuf::from("/d/a.pdf")), "sending does not replace it");
+        m.apply(batch_ev(FileDir::Recv, "사진", true, (3, 3, 0), done_at("/d/사진")), t0);
+        assert_eq!(m.last_received, Some(std::path::PathBuf::from("/d/사진")), "a folder: the folder itself");
         assert!(m.log.iter().any(|l| l.contains("a.pdf")), "the log notes the received file");
     }
 
     #[test]
-    fn a_received_file_raises_one_notice() {
+    fn a_received_batch_raises_one_notice_and_progress_none() {
         let t0 = Instant::now();
         let mut m = running(Some(peer(A, "회사 PC")), t0);
-        m.apply(file_ev(FileDir::Recv, "a.pdf", FileState::Progress { done: 1, total: 2 }), t0);
-        assert!(m.take_notices().is_empty(), "progress is not news");
-        m.apply(file_ev(FileDir::Recv, "a.pdf", FileState::Done { path: Some("/d/a.pdf".into()) }), t0);
-        assert_eq!(m.take_notices(), [Notice::Received { name: "a.pdf".into() }]);
+        m.apply(progress_at(FileDir::Recv, "a.jpg", 1, 3, 10), t0);
+        m.apply(progress_at(FileDir::Recv, "b.jpg", 2, 3, 10), t0);
+        assert!(m.take_notices().is_empty(), "progress is not news, file after file");
+        m.apply(batch_ev(FileDir::Recv, "사진", true, (3, 3, 0), done_at("/d/사진")), t0);
+        let batch = Batch { name: "사진".into(), folder: true, count: 3, ok: 3, failed: 0 };
+        assert_eq!(m.take_notices(), [Notice::Received { batch }]);
         assert!(m.take_notices().is_empty(), "taken once");
     }
 
     #[test]
-    fn a_finished_send_raises_no_notice() {
+    fn a_finished_send_cancel_and_pause_raise_no_notice() {
         let t0 = Instant::now();
         let mut m = running(Some(peer(A, "회사 PC")), t0);
-        m.apply(file_ev(FileDir::Send, "a.pdf", FileState::Done { path: None }), t0);
-        assert!(m.take_notices().is_empty(), "the user started it and sees the tray line");
+        m.apply(batch_ev(FileDir::Send, "a.pdf", false, (1, 1, 0), BatchResult::Done { path: None }), t0);
+        m.apply(batch_ev(FileDir::Recv, "a.pdf", false, (1, 0, 0), BatchResult::Cancelled), t0);
+        m.apply(batch_ev(FileDir::Send, "a.pdf", false, (1, 0, 0), BatchResult::Cancelled), t0);
+        m.apply(batch_ev(FileDir::Send, "a.pdf", false, (1, 0, 0), failed("paused")), t0);
+        m.apply(batch_ev(FileDir::Recv, "a.pdf", false, (1, 0, 0), failed("paused")), t0);
+        assert!(m.take_notices().is_empty());
+        use super::super::i18n::Lang::Ko;
+        m.apply(batch_ev(FileDir::Recv, "a.pdf", false, (1, 0, 0), BatchResult::Cancelled), t0);
+        assert_eq!(
+            m.file_lines(Ko, t0),
+            ["보내지 못함: a.pdf · 일시 중지 중이에요", "받지 못함: a.pdf · 취소되었어요"],
+            "the tray says so for a while"
+        );
     }
 
     #[test]
-    fn failures_raise_a_notice_except_for_the_users_own_pause() {
+    fn failures_raise_a_notice_with_the_reason() {
         let t0 = Instant::now();
         let mut m = running(Some(peer(A, "회사 PC")), t0);
-        let fail = |dir, reason: &str| file_ev(dir, "a.pdf", FileState::Failed { reason: reason.into() });
-        m.apply(fail(FileDir::Send, "too_large"), t0);
-        m.apply(fail(FileDir::Recv, "disk"), t0);
-        m.apply(fail(FileDir::Send, "paused"), t0);
-        m.apply(fail(FileDir::Recv, "paused"), t0);
+        m.apply(batch_ev(FileDir::Send, "a.pdf", false, (0, 0, 0), failed("too_large")), t0);
+        m.apply(batch_ev(FileDir::Recv, "사진", true, (12, 4, 0), failed("timeout")), t0);
+        let a = Batch { name: "a.pdf".into(), folder: false, count: 0, ok: 0, failed: 0 };
+        let b = Batch { name: "사진".into(), folder: true, count: 12, ok: 4, failed: 0 };
         assert_eq!(
             m.take_notices(),
             [
-                Notice::Failed { dir: FileDir::Send, name: "a.pdf".into(), reason: "too_large".into() },
-                Notice::Failed { dir: FileDir::Recv, name: "a.pdf".into(), reason: "disk".into() },
+                Notice::Failed { dir: FileDir::Send, batch: a, reason: "too_large".into() },
+                Notice::Failed { dir: FileDir::Recv, batch: b, reason: "timeout".into() },
             ]
         );
     }
 
     #[test]
+    fn a_batch_where_nothing_arrived_is_a_failure_and_a_partial_one_says_how_many() {
+        use super::super::i18n::Lang::Ko;
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        m.apply(batch_ev(FileDir::Recv, "a.jpg", false, (2, 0, 2), done_at("/d")), t0);
+        let notes = m.take_notices();
+        assert_eq!(notes.len(), 1);
+        assert!(matches!(&notes[0], Notice::Failed { reason, .. } if reason == "failed"), "{notes:?}");
+        m.apply(batch_ev(FileDir::Recv, "사진", true, (12, 11, 1), done_at("/d/사진")), t0);
+        let notes = m.take_notices();
+        assert_eq!(notes[0].text(Ko), "받지 못함: 사진 (11/12개, 1개 실패) · 일부 파일은 받지 못했어요");
+        assert!(matches!(&notes[0], Notice::Failed { reason, .. } if reason == "partial"), "not worded as a success");
+        assert_eq!(m.file_lines(Ko, t0), ["받았어요: 사진 (11/12개, 1개 실패)"], "the tray still shows what arrived");
+    }
+
+    #[test]
+    fn the_other_computer_pausing_raises_a_notice_but_our_own_pause_does_not() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        m.apply(batch_ev(FileDir::Send, "a.pdf", false, (1, 0, 0), failed("paused")), t0);
+        assert!(m.take_notices().is_empty());
+        m.apply(batch_ev(FileDir::Send, "a.pdf", false, (1, 0, 0), failed("peer_paused")), t0);
+        assert_eq!(m.take_notices().len(), 1);
+    }
+
+    #[test]
     fn notice_texts_follow_the_language() {
         use super::super::i18n::Lang::{En, Ko};
-        let got = Notice::Received { name: "문서.pdf".into() };
+        let one = |name: &str| Batch { name: name.into(), folder: false, count: 1, ok: 1, failed: 0 };
+        let got = Notice::Received { batch: one("문서.pdf") };
         assert_eq!(got.text(Ko), "받았어요: 문서.pdf");
         assert_eq!(got.text(En), "Received: 문서.pdf");
-        let bad = Notice::Failed { dir: FileDir::Send, name: "a".into(), reason: "too_large".into() };
+        let folder =
+            Notice::Received { batch: Batch { name: "사진".into(), folder: true, count: 12, ok: 12, failed: 0 } };
+        assert_eq!(folder.text(Ko), "받았어요: 사진 (12개)");
+        let many =
+            Notice::Received { batch: Batch { name: "a.jpg".into(), folder: false, count: 12, ok: 12, failed: 0 } };
+        assert_eq!(many.text(Ko), "받았어요: a.jpg 외 11개");
+        let bad = Notice::Failed { dir: FileDir::Send, batch: one("a"), reason: "too_large".into() };
         assert_eq!(bad.text(Ko), "보내지 못함: a · 파일이 너무 커요 (최대 256MB)");
         assert_eq!(bad.text(En), "Not sent: a · The file is too large (256 MB at most)");
+        let part = Notice::Failed {
+            dir: FileDir::Recv,
+            batch: Batch { name: "사진".into(), folder: true, count: 12, ok: 11, failed: 1 },
+            reason: "timeout".into(),
+        };
+        assert_eq!(part.text(Ko), "받지 못함: 사진 (11/12개, 1개 실패) · 응답이 없어요");
     }
 }

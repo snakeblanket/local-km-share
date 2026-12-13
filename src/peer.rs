@@ -261,8 +261,12 @@ impl EngineLink for PeerLink {
         self.0.clip.set_enabled(on)
     }
 
-    fn send_file(&self, path: String) {
-        self.0.send_file(path)
+    fn send_files(&self, paths: Vec<String>, folder: bool) {
+        self.0.send_files(paths, folder)
+    }
+
+    fn cancel_files(&self) {
+        self.0.files.cancel()
     }
 
     fn set_hotkey_recording(&self, on: bool) {
@@ -282,7 +286,7 @@ impl Peer {
         self.motion_over_tcp.store(false, Ordering::SeqCst);
         *self.udp_rx.lock().unwrap() = Some(UdpRx { ip: s.udp_dest.ip(), session: s.session, key: s.keys.recv });
         self.clip.reset();
-        self.files.abort("cancelled");
+        self.files.abort("not_connected");
         self.files.set_side(s.wins_ties);
         // Displays may have been plugged in or rearranged since the last connection.
         self.refresh_displays();
@@ -329,7 +333,11 @@ impl Peer {
             | Msg::BlobChunk { .. }
             | Msg::BlobAck { .. }
             | Msg::BlobEnd { .. }
-            | Msg::BlobCancel { .. } => self.on_blob(m),
+            | Msg::BlobCancel { .. }
+            | Msg::FilesOffer { .. }
+            | Msg::FilesReply { .. }
+            | Msg::FilesDone { .. }
+            | Msg::FilesCancel { .. } => self.on_blob(m),
             Msg::Motion { dx, dy, scroll_x, scroll_y } => {
                 if self.controlled() {
                     self.apply_motion(dx, dy, scroll_x, scroll_y);
@@ -350,11 +358,19 @@ impl Peer {
 
     /// A `Blob*` message: to the clipboard's image worker or to the file worker.
     fn on_blob(&self, m: Msg) {
-        if let Msg::BlobStart { id, .. } = m {
-            if !self.sharing.load(Ordering::SeqCst) {
-                // Paused: refuse, so the other side does not wait for an answer.
-                send_tcp(&self.hook.lock().unwrap(), Msg::BlobCancel { id });
-                return;
+        if !self.sharing.load(Ordering::SeqCst) {
+            // Paused: refuse, so the other side does not wait for an answer.
+            match m {
+                Msg::BlobStart { id, .. } => {
+                    send_tcp(&self.hook.lock().unwrap(), Msg::BlobCancel { id });
+                    return;
+                }
+                Msg::FilesOffer { batch, .. } => {
+                    let reply = Msg::FilesReply { batch, accept: false, reason: Some("paused".into()) };
+                    send_tcp(&self.hook.lock().unwrap(), reply);
+                    return;
+                }
+                _ => {}
             }
         }
         let link = self.hook.lock().unwrap().link.as_ref().map(|l| l.tcp.clone());
@@ -365,9 +381,10 @@ impl Peer {
         }
     }
 
-    fn send_file(&self, path: String) {
+    fn send_files(&self, paths: Vec<String>, folder: bool) {
         let link = self.hook.lock().unwrap().link.as_ref().map(|l| l.tcp.clone());
-        self.files.send(path.into(), link, !self.sharing.load(Ordering::SeqCst));
+        let paths = paths.into_iter().map(std::path::PathBuf::from).collect();
+        self.files.send_files(paths, folder, link, !self.sharing.load(Ordering::SeqCst));
     }
 
     fn set_sharing(&self, on: bool) {
@@ -447,7 +464,7 @@ impl Peer {
     pub fn disconnect(&self) {
         *self.udp_rx.lock().unwrap() = None;
         self.clip.abort_transfers();
-        self.files.abort("cancelled");
+        self.files.abort("not_connected");
         let prev = {
             let mut h = self.hook.lock().unwrap();
             h.link = None;
@@ -914,6 +931,9 @@ fn route(m: &Msg) -> Route {
     use crate::protocol::{is_file_id, BlobKind};
     match m {
         Msg::BlobStart { kind: BlobKind::File { .. }, .. } => Route::File,
+        Msg::FilesOffer { .. } | Msg::FilesReply { .. } | Msg::FilesDone { .. } | Msg::FilesCancel { .. } => {
+            Route::File
+        }
         Msg::BlobStart { .. } => Route::Image,
         Msg::BlobChunk { id, .. } | Msg::BlobAck { id, .. } | Msg::BlobEnd { id } | Msg::BlobCancel { id } => {
             if is_file_id(*id) {
@@ -1039,9 +1059,17 @@ mod tests {
     #[test]
     fn blob_messages_are_routed_by_kind_and_id() {
         use crate::protocol::{BlobKind, FILE_ID_BIT};
-        let file = BlobKind::File { name: "a".into() };
+        let file = BlobKind::File { batch: 0, path: "a".into() };
         assert_eq!(route(&Msg::BlobStart { id: FILE_ID_BIT | 1, kind: file, len: 1 }), Route::File);
         assert_eq!(route(&Msg::BlobStart { id: 1, kind: BlobKind::ClipboardImage, len: 1 }), Route::Image);
+        for m in [
+            Msg::FilesOffer { batch: 1, root: None, count: 1, total: 1, empty_dirs: vec![] },
+            Msg::FilesReply { batch: 1, accept: true, reason: None },
+            Msg::FilesDone { batch: 1, sent: 1, failed: 0 },
+            Msg::FilesCancel { batch: 1, reason: None },
+        ] {
+            assert_eq!(route(&m), Route::File, "{m:?}");
+        }
         for id in [FILE_ID_BIT | 7, FILE_ID_BIT] {
             assert_eq!(route(&Msg::BlobChunk { id, data: vec![] }), Route::File);
             assert_eq!(route(&Msg::BlobAck { id, received: 0 }), Route::File);

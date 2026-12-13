@@ -24,6 +24,7 @@ mod status;
 mod udpcrypt;
 mod update_sig;
 mod xfile;
+mod xscan;
 
 use anyhow::{Context, Result};
 use clap::Parser;

@@ -113,12 +113,46 @@ pub enum Event {
     Log {
         line: String,
     },
-    /// A file is being sent or received (`name` is the file name only).
+    /// Progress of the file being sent or received (`name` is the file name only): file
+    /// `index` of `count` in its batch (1 and 1 for a single file).
     File {
         dir: FileDir,
         name: String,
         state: FileState,
+        #[serde(default = "one")]
+        index: u32,
+        #[serde(default = "one")]
+        count: u32,
     },
+    /// A batch of files (or a folder) was sent or received, or failed as a whole. `name` is
+    /// the folder's name or the first file's; `count` the number of files offered, `ok` and
+    /// `failed` how many arrived and how many did not.
+    Batch {
+        dir: FileDir,
+        name: String,
+        folder: bool,
+        count: u32,
+        ok: u32,
+        failed: u32,
+        result: BatchResult,
+    },
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// How a batch of files ended.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum BatchResult {
+    /// It ran to its end (some files may have failed: see `failed`). `path` is where a
+    /// received batch went: the new folder, the single file, or the download folder.
+    Done { path: Option<String> },
+    /// It stopped: "busy", "too_large", "too_many", "invalid", "unreadable", "not_connected",
+    /// "paused", "disk" or "timeout".
+    Failed { reason: String },
+    /// Either user cancelled it.
+    Cancelled,
 }
 
 /// GUI -> engine.
@@ -155,10 +189,14 @@ pub enum Command {
     UpdatePrefs {
         prefs: Prefs,
     },
-    /// Sends the file at `path` to the peer (progress and the result come as `Event::File`).
-    SendFile {
-        path: String,
+    /// Sends the files at `paths` to the peer, or with `folder` the folder at the first path
+    /// (progress comes as `Event::File`, the result as `Event::Batch`).
+    SendFiles {
+        paths: Vec<String>,
+        folder: bool,
     },
+    /// Cancels the batches of files in progress, sending and receiving.
+    CancelFiles,
 }
 
 /// Writes one event line to stdout.
@@ -244,11 +282,47 @@ mod tests {
     }
 
     #[test]
-    fn send_file_command_roundtrips() {
-        let c = Command::SendFile { path: "/Users/a/문서.pdf".into() };
+    fn send_files_and_cancel_commands_roundtrip() {
+        let c = Command::SendFiles { paths: vec!["/Users/a/문서.pdf".into(), "/b".into()], folder: false };
         let s = serde_json::to_string(&c).unwrap();
-        assert_eq!(s, r#"{"type":"SendFile","path":"/Users/a/문서.pdf"}"#);
+        assert_eq!(s, r#"{"type":"SendFiles","paths":["/Users/a/문서.pdf","/b"],"folder":false}"#);
         assert_eq!(serde_json::from_str::<Command>(&s).unwrap(), c);
+        let c = Command::CancelFiles;
+        let s = serde_json::to_string(&c).unwrap();
+        assert_eq!(s, r#"{"type":"CancelFiles"}"#);
+        assert_eq!(serde_json::from_str::<Command>(&s).unwrap(), c);
+    }
+
+    #[test]
+    fn batch_event_roundtrips() {
+        let results = [
+            BatchResult::Done { path: Some("/d/사진".into()) },
+            BatchResult::Done { path: None },
+            BatchResult::Failed { reason: "too_many".into() },
+            BatchResult::Cancelled,
+        ];
+        for dir in [FileDir::Send, FileDir::Recv] {
+            for result in &results {
+                let ev = Event::Batch {
+                    dir,
+                    name: "사진".into(),
+                    folder: true,
+                    count: 12,
+                    ok: 11,
+                    failed: 1,
+                    result: result.clone(),
+                };
+                let s = serde_json::to_string(&ev).unwrap();
+                assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), ev);
+            }
+        }
+    }
+
+    #[test]
+    fn file_event_without_a_position_means_one_of_one() {
+        let s = r#"{"type":"File","dir":"Send","name":"a","state":{"Progress":{"done":1,"total":2}}}"#;
+        let Event::File { index, count, .. } = serde_json::from_str::<Event>(s).unwrap() else { panic!() };
+        assert_eq!((index, count), (1, 1));
     }
 
     #[test]
@@ -261,7 +335,7 @@ mod tests {
         ];
         for dir in [FileDir::Send, FileDir::Recv] {
             for state in &states {
-                let ev = Event::File { dir, name: "a.pdf".into(), state: state.clone() };
+                let ev = Event::File { dir, name: "a.pdf".into(), state: state.clone(), index: 2, count: 5 };
                 let s = serde_json::to_string(&ev).unwrap();
                 assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), ev);
             }

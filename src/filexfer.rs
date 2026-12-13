@@ -1,22 +1,29 @@
 //! Sending and receiving files over the chunked transfer layer (`blob`).
 //!
-//! Files have a worker of their own, apart from the clipboard's: its own receiver (which
-//! writes to disk) and sender, one transfer in each direction. File transfers are told from
-//! clipboard images by the top bit of their id (`protocol::FILE_ID_BIT`). Progress and the
-//! outcome reach the GUI as `Event::File`.
+//! Files travel in batches (`Msg::FilesOffer` ... `Msg::FilesDone`): a single file is a batch
+//! of one, a folder a batch with a root folder. Files have a worker of their own, apart from
+//! the clipboard's: its own receiver (which writes to disk) and sender, one batch in each
+//! direction. File transfers are told from clipboard images by the top bit of their id
+//! (`protocol::FILE_ID_BIT`). Progress and the outcome reach the GUI as `Event::File` and
+//! `Event::Batch`.
 
 use crate::blob::{spawn_send_file, BlobReceiver, RecvOutcome, SendEvent, SendHandle};
-use crate::ipc::{Event, FileDir, FileState};
-use crate::protocol::{is_file_id, BlobKind, Msg, BLOB_ACK_TIMEOUT, FILE_ID_BIT, MAX_FILE};
+use crate::ipc::{BatchResult, Event, FileDir, FileState};
+use crate::protocol::{
+    is_file_id, BlobKind, Msg, BATCH_IDLE, BLOB_ACK_TIMEOUT, FILE_ID_BIT, MAX_BATCH_BYTES, MAX_BATCH_DIRS,
+    MAX_BATCH_DIRS_TOTAL, MAX_BATCH_FILES, MAX_FILE, MAX_OFFER_DIR_BYTES, OFFER_REPLY,
+};
 use crate::xfile;
+use crate::xscan::{self, Item, ScanError};
 use log::{info, warn};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Second-highest id bit: set in the ids of one side of a session (see `FileSync::set_side`),
-/// so the two sides never use the same id for the files they send each other.
+/// so the two sides never use the same id for the files and batches they send each other.
 const SIDE_BIT: u32 = 0x4000_0000;
 
 /// How often progress is reported.
@@ -24,15 +31,23 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
 enum Cmd {
     Send {
-        path: PathBuf,
+        paths: Vec<PathBuf>,
+        folder: bool,
         link: Option<Sender<Msg>>,
         paused: bool,
     },
-    /// A `Blob*` message from the peer, and the link to answer on.
+    /// A `Blob*` or `Files*` message from the peer, and the link to answer on.
     Blob(Msg, Sender<Msg>),
+    /// A folder scan finished (on its own thread, so a slow disk does not stall the worker).
+    Scanned {
+        gen: u32,
+        result: Result<xscan::Scan, ScanError>,
+        link: Sender<Msg>,
+    },
     /// Which side of the session this machine is (`SessionInfo::wins_ties`).
     Side(bool),
-    /// Drop everything in progress, for this reason (see `FileState::Failed`).
+    /// Drop everything in progress, for this reason (see `BatchResult`); "cancelled" is the
+    /// user's own doing.
     Abort(&'static str),
 }
 
@@ -44,27 +59,42 @@ pub struct FileSync {
 
 impl FileSync {
     /// Starts the worker; files are received into the download folder. (Unfinished files a
-    /// crashed run left there are deleted when the first file comes in, not before: reading
+    /// crashed run left there are deleted when the first batch comes in, not before: reading
     /// the folder can make macOS ask for access to it.)
     pub fn new(events: Sender<Event>) -> FileSync {
         FileSync::new_with(events, xfile::receive_dir())
     }
 
     pub fn new_with(events: Sender<Event>, dir: PathBuf) -> FileSync {
+        FileSync::new_with_timeouts(events, dir, BATCH_IDLE, OFFER_REPLY)
+    }
+
+    /// `batch_idle`: a received batch silent for this long is dropped; `offer_reply`: how long
+    /// a sender waits for the answer to its offer.
+    pub fn new_with_timeouts(
+        events: Sender<Event>,
+        dir: PathBuf,
+        batch_idle: Duration,
+        offer_reply: Duration,
+    ) -> FileSync {
         let (tx, rx) = mpsc::channel();
-        let spawned = thread::Builder::new().name("filexfer".into()).spawn(move || Worker::new(events, dir).run(rx));
+        let wtx = tx.clone();
+        let spawned = thread::Builder::new()
+            .name("filexfer".into())
+            .spawn(move || Worker::new(events, dir, batch_idle, offer_reply, wtx).run(rx));
         if let Err(e) = spawned {
             warn!("file transfer disabled: {e}");
         }
         FileSync { tx }
     }
 
-    /// Sends the file at `path` over `link` (`None`: not connected). `paused`: sharing is paused.
-    pub fn send(&self, path: PathBuf, link: Option<Sender<Msg>>, paused: bool) {
-        let _ = self.tx.send(Cmd::Send { path, link, paused });
+    /// Sends `paths` over `link` (`None`: not connected): each is a file, or with `folder` the
+    /// first is a folder sent whole. `paused`: sharing is paused.
+    pub fn send_files(&self, paths: Vec<PathBuf>, folder: bool, link: Option<Sender<Msg>>, paused: bool) {
+        let _ = self.tx.send(Cmd::Send { paths, folder, link, paused });
     }
 
-    /// A `BlobStart/Chunk/Ack/End/Cancel` of a file transfer; `reply` is the link to the peer.
+    /// A `Blob*` or `Files*` message of a file transfer; `reply` is the link to the peer.
     pub fn blob_msg(&self, m: Msg, reply: Sender<Msg>) {
         let _ = self.tx.send(Cmd::Blob(m, reply));
     }
@@ -79,56 +109,140 @@ impl FileSync {
     pub fn abort(&self, reason: &'static str) {
         let _ = self.tx.send(Cmd::Abort(reason));
     }
+
+    /// The user cancels the batches in progress, sending and receiving.
+    pub fn cancel(&self) {
+        self.abort("cancelled");
+    }
 }
 
+/// The file being sent.
 struct Outgoing {
     id: u32,
-    name: String,
     total: u64,
     handle: SendHandle,
-    link: Sender<Msg>,
     /// The most the receiver has acknowledged; `None` before its first acknowledgement.
     acked: Option<u64>,
     /// When the sender thread was first seen to be done (waiting for the last acknowledgement).
     sent_all_at: Option<Instant>,
+    name: String,
+}
+
+/// The batch being sent.
+struct SendBatch {
+    id: u32,
+    link: Sender<Msg>,
+    /// The folder's name or the first file's.
+    name: String,
+    folder: bool,
+    count: u32,
+    /// Folders that could not be listed: each counts as one thing that did not go.
+    unreadable: u32,
+    queue: VecDeque<Item>,
+    /// Since when the offer waits for an answer; `None` once it was accepted.
+    offered_at: Option<Instant>,
+    /// Files started so far.
+    index: u32,
+    ok: u32,
+    failed: u32,
+    cur: Option<Outgoing>,
+}
+
+/// The batch being received.
+struct RecvBatch {
+    id: u32,
+    /// The root folder made for it, if it has one.
+    root: Option<PathBuf>,
+    /// The root folder's name as offered (sanitized), or the first file's.
+    name: String,
+    count: u32,
+    total: u64,
+    /// Files started and bytes announced so far, against `count` and `total`.
+    files: u32,
+    bytes: u64,
+    /// Folders made so far, against `MAX_BATCH_DIRS_TOTAL`.
+    dirs: usize,
+    ok: u32,
+    failed: u32,
+    saved: Option<PathBuf>,
+    last_msg: Instant,
 }
 
 struct Worker {
     events: Sender<Event>,
     dir: PathBuf,
     side_bit: u32,
-    /// Leftover temporary files were looked for (once, before the first file is received).
+    /// Leftover temporary files were looked for (once, before the first batch is received).
     cleaned: bool,
     receiver: BlobReceiver,
-    /// Name of the file being received (the receiver forgets it when it drops the transfer).
-    recv_name: Option<String>,
-    sending: Option<Outgoing>,
+    recv: Option<RecvBatch>,
+    send: Option<SendBatch>,
     next_id: u32,
-    /// Where to answer the peer (the link of the last `Blob*` message), for stall timeouts.
+    next_batch: u32,
+    /// Where to answer the peer (the link of the last message from it), for timeouts.
     reply: Option<Sender<Msg>>,
     last_report: Instant,
+    batch_idle: Duration,
+    offer_reply: Duration,
+    /// Our own queue, for the results of scans.
+    tx: Sender<Cmd>,
+    /// A scan in progress: its generation, the name shown and whether it is a folder.
+    scanning: Option<(u32, String, bool)>,
+    scan_gen: u32,
+}
+
+fn file_event(dir: FileDir, name: &str, state: FileState, index: u32, count: u32) -> Event {
+    Event::File { dir, name: name.to_string(), state, index, count }
+}
+
+/// A reason the other computer gave: its pause is not ours (ours makes no notification).
+fn peer_reason(reason: String) -> String {
+    if reason == "paused" {
+        "peer_paused".into()
+    } else {
+        reason
+    }
+}
+
+fn last_component(rel: &str) -> String {
+    rel.rsplit('/').next().unwrap_or(rel).to_string()
 }
 
 impl Worker {
-    fn new(events: Sender<Event>, dir: PathBuf) -> Worker {
+    fn new(
+        events: Sender<Event>,
+        dir: PathBuf,
+        batch_idle: Duration,
+        offer_reply: Duration,
+        tx: Sender<Cmd>,
+    ) -> Worker {
         Worker {
             events,
             receiver: BlobReceiver::with_files(MAX_FILE, dir.clone()),
             dir,
             side_bit: 0,
             cleaned: false,
-            recv_name: None,
-            sending: None,
+            recv: None,
+            send: None,
             next_id: 1,
+            next_batch: 1,
             reply: None,
             last_report: Instant::now(),
+            batch_idle,
+            offer_reply,
+            tx,
+            scanning: None,
+            scan_gen: 0,
         }
     }
 
     fn run(mut self, rx: Receiver<Cmd>) {
         loop {
             match rx.recv_timeout(PROGRESS_EVERY) {
-                Ok(cmd) => self.handle(cmd),
+                Ok(cmd) => {
+                    self.handle(cmd);
+                    self.pump_send();
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.abort("cancelled");
@@ -141,71 +255,217 @@ impl Worker {
         }
     }
 
-    fn emit(&self, dir: FileDir, name: &str, state: FileState) {
-        let _ = self.events.send(Event::File { dir, name: name.to_string(), state });
-    }
-
-    fn fail(&self, dir: FileDir, name: &str, reason: &str) {
-        self.emit(dir, name, FileState::Failed { reason: reason.to_string() });
+    fn batch_event(&self, dir: FileDir, name: &str, folder: bool, c: [u32; 3], result: BatchResult) {
+        let [count, ok, failed] = c;
+        let _ = self.events.send(Event::Batch { dir, name: name.to_string(), folder, count, ok, failed, result });
     }
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Send { path, link, paused } => self.start_send(path, link, paused),
+            Cmd::Send { paths, folder, link, paused } => self.start_send(paths, folder, link, paused),
             Cmd::Blob(msg, reply) => {
                 self.reply = Some(reply.clone());
+                if let Some(b) = self.recv.as_mut() {
+                    b.last_msg = Instant::now();
+                }
                 self.on_blob(msg, &reply);
             }
+            Cmd::Scanned { gen, result, link } => self.finish_send(gen, result, link),
             Cmd::Side(first) => self.side_bit = if first { SIDE_BIT } else { 0 },
             Cmd::Abort(reason) => self.abort(reason),
         }
     }
 
-    fn start_send(&mut self, path: PathBuf, link: Option<Sender<Msg>>, paused: bool) {
-        self.reap();
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let fail = |w: &Worker, reason: &str| w.fail(FileDir::Send, &name, reason);
+    // ---- sending ----
+
+    fn start_send(&mut self, paths: Vec<PathBuf>, folder: bool, link: Option<Sender<Msg>>, paused: bool) {
+        let name =
+            paths.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let fail = |w: &Worker, reason: &str| {
+            w.batch_event(FileDir::Send, &name, folder, [0, 0, 0], BatchResult::Failed { reason: reason.into() })
+        };
         let Some(link) = link else { return fail(self, "not_connected") };
         if paused {
             return fail(self, "paused");
         }
-        if self.sending.is_some() {
+        if self.send.is_some() || self.scanning.is_some() {
             return fail(self, "busy");
         }
-        let Ok(meta) = std::fs::metadata(&path) else { return fail(self, "unreadable") };
-        if !meta.is_file() {
-            return fail(self, "unreadable");
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        let gen = self.scan_gen;
+        let (tx, scan_link) = (self.tx.clone(), link);
+        let spawned = thread::Builder::new().name("filexfer-scan".into()).spawn(move || {
+            let result = xscan::scan(&paths, folder);
+            let _ = tx.send(Cmd::Scanned { gen, result, link: scan_link });
+        });
+        match spawned {
+            Ok(_) => self.scanning = Some((gen, name, folder)),
+            Err(_) => fail(self, "unreadable"),
         }
-        if meta.len() > MAX_FILE {
-            return fail(self, "too_large");
-        }
-        let Ok(file) = std::fs::File::open(&path) else { return fail(self, "unreadable") };
-        let id = FILE_ID_BIT | self.side_bit | (self.next_id & !(FILE_ID_BIT | SIDE_BIT));
-        self.next_id = self.next_id.wrapping_add(1);
-        info!("file transfer: sending {name} ({} bytes)", meta.len());
-        let handle = spawn_send_file(id, name.clone(), file, meta.len(), link.clone());
-        self.emit(FileDir::Send, &name, FileState::Progress { done: 0, total: meta.len() });
-        self.sending = Some(Outgoing { id, name, total: meta.len(), handle, link, acked: None, sent_all_at: None });
     }
+
+    /// The scan is done: offers the batch, unless it was cancelled meanwhile.
+    fn finish_send(&mut self, gen: u32, result: Result<xscan::Scan, ScanError>, link: Sender<Msg>) {
+        let Some((_, name, folder)) = self.scanning.take_if(|s| s.0 == gen) else { return };
+        let fail = |w: &Worker, reason: &str| {
+            w.batch_event(FileDir::Send, &name, folder, [0, 0, 0], BatchResult::Failed { reason: reason.into() })
+        };
+        let scan = match result {
+            Ok(s) => s,
+            Err(ScanError::Unreadable) => return fail(self, "unreadable"),
+            Err(ScanError::TooMany) => return fail(self, "too_many"),
+            Err(ScanError::TooLarge(_)) => return fail(self, "too_large"),
+        };
+        if scan.skipped_links > 0 {
+            info!("file transfer: {} symbolic link(s) not sent", scan.skipped_links);
+        }
+        let id = self.side_bit | (self.next_batch & !(FILE_ID_BIT | SIDE_BIT));
+        self.next_batch = self.next_batch.wrapping_add(1);
+        let count = scan.items.len() as u32;
+        let shown =
+            scan.root.clone().or_else(|| scan.items.first().map(|i| last_component(&i.rel))).unwrap_or(name.clone());
+        info!("file transfer: offering {count} file(s), {} bytes", scan.total);
+        let _ = link.send(Msg::FilesOffer {
+            batch: id,
+            root: scan.root.clone(),
+            count,
+            total: scan.total,
+            empty_dirs: scan.empty_dirs,
+        });
+        let first = scan.items.first().map(|i| last_component(&i.rel)).unwrap_or_default();
+        let _ = self.events.send(file_event(
+            FileDir::Send,
+            &first,
+            FileState::Progress { done: 0, total: 0 },
+            1,
+            count.max(1),
+        ));
+        self.send = Some(SendBatch {
+            id,
+            link,
+            name: shown,
+            folder: scan.root.is_some(),
+            count,
+            unreadable: scan.unreadable_dirs,
+            queue: scan.items.into(),
+            offered_at: Some(Instant::now()),
+            index: 0,
+            ok: 0,
+            failed: 0,
+            cur: None,
+        });
+    }
+
+    /// Moves the sending batch along: times out an unanswered offer, reaps the finished
+    /// file, starts the next one, and ends the batch after the last.
+    fn pump_send(&mut self) {
+        loop {
+            let Some(b) = self.send.as_mut() else { return };
+            if let Some(at) = b.offered_at {
+                if at.elapsed() > self.offer_reply {
+                    let _ = b.link.send(Msg::FilesCancel { batch: b.id, reason: Some("timeout".into()) });
+                    return self.end_send(BatchResult::Failed { reason: "timeout".into() });
+                }
+                return;
+            }
+            if let Some(o) = b.cur.as_mut() {
+                if !o.handle.is_finished() {
+                    return;
+                }
+                // A file counts as sent only when the receiver has acknowledged all of it;
+                // its last acknowledgement may be late, but not later than `BLOB_ACK_TIMEOUT`.
+                let sent = if !o.handle.completed() {
+                    Some(false)
+                } else if o.acked.is_some_and(|a| a >= o.total) {
+                    Some(true)
+                } else if o.sent_all_at.get_or_insert_with(Instant::now).elapsed() > BLOB_ACK_TIMEOUT {
+                    Some(false)
+                } else {
+                    None
+                };
+                match sent {
+                    None => return,
+                    Some(true) => {
+                        b.ok += 1;
+                        b.cur = None;
+                    }
+                    Some(false) if o.handle.read_failed() => {
+                        // The file shrank or vanished (the sender thread told the receiver):
+                        // only this file is lost.
+                        warn!("file transfer: {} could not be read to its end, skipped", o.name);
+                        b.failed += 1;
+                        b.cur = None;
+                    }
+                    Some(false) => {
+                        // The link gave up on the file: nothing is getting through.
+                        let o = b.cur.take().expect("checked above");
+                        let _ = b.link.send(Msg::BlobCancel { id: o.id });
+                        let _ = b.link.send(Msg::FilesCancel { batch: b.id, reason: Some("timeout".into()) });
+                        return self.end_send(BatchResult::Failed { reason: "timeout".into() });
+                    }
+                }
+                continue;
+            }
+            let Some(item) = b.queue.pop_front() else {
+                let _ = b.link.send(Msg::FilesDone { batch: b.id, sent: b.ok, failed: b.failed });
+                return self.end_send(BatchResult::Done { path: None });
+            };
+            let file = std::fs::File::open(&item.path).ok().filter(|f| f.metadata().is_ok_and(|m| m.len() == item.len));
+            let Some(file) = file else {
+                warn!("file transfer: cannot read {}, skipped", item.path.display());
+                b.failed += 1;
+                continue;
+            };
+            let id = FILE_ID_BIT | self.side_bit | (self.next_id & !(FILE_ID_BIT | SIDE_BIT));
+            self.next_id = self.next_id.wrapping_add(1);
+            let handle = spawn_send_file(id, b.id, item.rel.clone(), file, item.len, b.link.clone());
+            b.index += 1;
+            let name = last_component(&item.rel);
+            let _ = self.events.send(file_event(
+                FileDir::Send,
+                &name,
+                FileState::Progress { done: 0, total: item.len },
+                b.index,
+                b.count,
+            ));
+            b.cur = Some(Outgoing { id, total: item.len, handle, acked: None, sent_all_at: None, name });
+            return;
+        }
+    }
+
+    fn end_send(&mut self, result: BatchResult) {
+        let Some(b) = self.send.take() else { return };
+        if let Some(o) = &b.cur {
+            o.handle.event(SendEvent::Cancel);
+        }
+        if let BatchResult::Done { .. } = result {
+            info!("file transfer: sent {} ({} ok, {} failed)", b.name, b.ok, b.failed);
+        }
+        let counts = [b.count + b.unreadable, b.ok, b.failed + b.unreadable];
+        self.batch_event(FileDir::Send, &b.name, b.folder, counts, result);
+    }
+
+    // ---- messages ----
 
     fn on_blob(&mut self, msg: Msg, reply: &Sender<Msg>) {
         let now = Instant::now();
         match msg {
             Msg::BlobAck { id, received } => {
-                if let Some(o) = self.sending.as_mut().filter(|o| o.id == id) {
+                if let Some(o) = self.send.as_mut().and_then(|b| b.cur.as_mut()).filter(|o| o.id == id) {
                     o.acked = Some(o.acked.map_or(received, |a| a.max(received)));
                     o.handle.event(SendEvent::Ack(received));
                 }
             }
             Msg::BlobCancel { id } => {
-                if self.sending.as_ref().is_some_and(|o| o.id == id) {
-                    let o = self.sending.take().expect("checked above");
+                // The receiver dropped the file we are sending: skip it, the batch goes on.
+                if let Some(b) = self.send.as_mut().filter(|b| b.cur.as_ref().is_some_and(|o| o.id == id)) {
+                    let o = b.cur.take().expect("checked above");
                     o.handle.event(SendEvent::Cancel);
-                    self.fail(FileDir::Send, &o.name, "cancelled");
+                    b.failed += 1;
+                    warn!("file transfer: the receiver dropped {}", o.name);
                 }
                 if self.receiver.active_id() == Some(id) {
                     self.receiver.on_cancel(id);
-                    self.fail_recv("cancelled");
                 }
             }
             Msg::BlobStart { id, kind, len } => self.on_start(id, kind, len, reply, now),
@@ -217,39 +477,184 @@ impl Worker {
                 let outcome = self.receiver.on_end(id);
                 self.answer(id, outcome, reply);
             }
+            Msg::FilesOffer { batch, root, count, total, empty_dirs } => {
+                self.on_offer(batch, root, count, total, empty_dirs, reply)
+            }
+            Msg::FilesReply { batch, accept, reason } => {
+                let waiting = self.send.as_ref().is_some_and(|b| b.id == batch && b.offered_at.is_some());
+                if waiting && accept {
+                    if let Some(b) = self.send.as_mut() {
+                        b.offered_at = None;
+                    }
+                } else if waiting {
+                    let reason = peer_reason(reason.unwrap_or_else(|| "refused".into()));
+                    self.end_send(BatchResult::Failed { reason });
+                }
+            }
+            Msg::FilesDone { batch, failed, .. } => {
+                if self.recv.as_ref().is_some_and(|b| b.id == batch) {
+                    self.end_recv(BatchResult::Done { path: None }, failed);
+                }
+            }
+            Msg::FilesCancel { batch, reason } => {
+                // No reason or "cancelled": a user cancelled. Anything else is a failure.
+                let result = match reason.filter(|r| r != "cancelled") {
+                    None => BatchResult::Cancelled,
+                    Some(reason) => BatchResult::Failed { reason: peer_reason(reason) },
+                };
+                if self.recv.as_ref().is_some_and(|b| b.id == batch) {
+                    self.end_recv(result.clone(), 0);
+                }
+                if self.send.as_ref().is_some_and(|b| b.id == batch) {
+                    self.end_send(result);
+                }
+            }
             _ => {}
         }
     }
 
-    /// A file starts coming in: refuses it (and tells the user why, where it matters) or
-    /// starts receiving it.
-    fn on_start(&mut self, id: u32, kind: BlobKind, len: u64, reply: &Sender<Msg>, now: Instant) {
-        let cancel = |reply: &Sender<Msg>| {
-            let _ = reply.send(Msg::BlobCancel { id });
+    // ---- receiving ----
+
+    /// A batch is offered: refuses it (with the reason) or makes its root folder and accepts.
+    fn on_offer(
+        &mut self,
+        batch: u32,
+        root: Option<String>,
+        count: u32,
+        total: u64,
+        empty_dirs: Vec<String>,
+        reply: &Sender<Msg>,
+    ) {
+        let answer = |accept: bool, reason: Option<&str>| {
+            let _ = reply.send(Msg::FilesReply { batch, accept, reason: reason.map(String::from) });
         };
-        let BlobKind::File { name } = &kind else { return cancel(reply) };
-        let name = xfile::sanitize_name(name);
-        if !is_file_id(id) || self.receiver.active_id().is_some() {
-            return cancel(reply); // not ours, or busy: the transfer running now carries on
+        if self.recv.is_some() || self.receiver.active_id().is_some() {
+            return answer(false, Some("busy"));
         }
-        if len > MAX_FILE {
-            cancel(reply);
-            return self.fail(FileDir::Recv, &name, "too_large");
+        let dir_bytes: usize = empty_dirs.iter().map(|d| d.len() + 8).sum();
+        if count as usize > MAX_BATCH_FILES || empty_dirs.len() > MAX_BATCH_DIRS || dir_bytes > MAX_OFFER_DIR_BYTES {
+            return answer(false, Some("too_many"));
+        }
+        if total > MAX_BATCH_BYTES {
+            return answer(false, Some("too_many")); // "too many files or too big"
+        }
+        let dirs: Option<Vec<Vec<String>>> = empty_dirs.iter().map(|d| xfile::safe_components(d)).collect();
+        let Some(dirs) = dirs else { return answer(false, Some("invalid")) };
+        if root.is_none() && (count == 0 || !dirs.is_empty()) {
+            return answer(false, Some("invalid"));
         }
         if !self.cleaned {
             self.cleaned = true;
             xfile::clean_stale(&self.dir);
         }
-        match self.receiver.on_start(id, kind, len, now) {
+        let (root_path, name) = match &root {
+            Some(r) => {
+                let name = xfile::sanitize_name(r);
+                match xfile::claim_dir(&self.dir, &name) {
+                    Ok(p) => (Some(p), name),
+                    Err(e) => {
+                        warn!("file transfer: cannot create the folder for {name}: {e}");
+                        return answer(false, Some("disk"));
+                    }
+                }
+            }
+            None => (None, String::new()),
+        };
+        let mut made = 0;
+        if let Some(rp) = &root_path {
+            for d in &dirs {
+                let n = xfile::ensure_subdir_n(rp, d).map(|(_, n)| n);
+                made += n.as_ref().copied().unwrap_or(0);
+                if n.is_err() || made > MAX_BATCH_DIRS_TOTAL {
+                    let _ = std::fs::remove_dir_all(rp); // made by us a moment ago: only our folders in it
+                    return answer(false, Some(if n.is_err() { "disk" } else { "too_many" }));
+                }
+            }
+        }
+        info!("file transfer: receiving {count} file(s), {total} bytes");
+        self.recv = Some(RecvBatch {
+            id: batch,
+            root: root_path,
+            name,
+            count,
+            total,
+            files: 0,
+            bytes: 0,
+            dirs: made,
+            ok: 0,
+            failed: 0,
+            saved: None,
+            last_msg: Instant::now(),
+        });
+        answer(true, None);
+    }
+
+    /// A file of the open batch starts coming in: refuses it (that file only) or starts
+    /// receiving it into its place below the batch's folder.
+    fn on_start(&mut self, id: u32, kind: BlobKind, len: u64, reply: &Sender<Msg>, now: Instant) {
+        let cancel = || {
+            let _ = reply.send(Msg::BlobCancel { id });
+        };
+        let BlobKind::File { batch, path } = &kind else { return cancel() };
+        let busy = self.receiver.active_id().is_some();
+        let Some(b) = self.recv.as_mut().filter(|b| b.id == *batch) else { return cancel() };
+        if !is_file_id(id) || busy {
+            return cancel(); // not ours, or busy: the transfer running now carries on
+        }
+        if b.files >= b.count {
+            // More files than were offered: the sender is broken, drop the whole batch.
+            let _ = reply.send(Msg::FilesCancel { batch: b.id, reason: Some("invalid".into()) });
+            cancel();
+            return self.end_recv(BatchResult::Failed { reason: "invalid".into() }, 0);
+        }
+        b.files += 1;
+        b.bytes = b.bytes.saturating_add(len);
+        if len > MAX_FILE || b.bytes > b.total {
+            b.failed += 1;
+            return cancel();
+        }
+        let Some(mut comps) = xfile::safe_components(path) else {
+            b.failed += 1;
+            return cancel();
+        };
+        let name = comps.pop().expect("a safe path has a component");
+        let base = match (&b.root, comps.is_empty()) {
+            (Some(root), _) => root.clone(),
+            (None, true) => self.dir.clone(),
+            (None, false) => {
+                b.failed += 1;
+                return cancel(); // folders need a root
+            }
+        };
+        let target = match xfile::ensure_subdir_n(&base, &comps) {
+            Ok((t, made)) => {
+                b.dirs += made;
+                if b.dirs > MAX_BATCH_DIRS_TOTAL {
+                    // A sender making this many folders is not sending a folder: drop it all.
+                    let _ = reply.send(Msg::FilesCancel { batch: b.id, reason: Some("too_many".into()) });
+                    cancel();
+                    return self.end_recv(BatchResult::Failed { reason: "too_many".into() }, 0);
+                }
+                t
+            }
+            Err(e) => {
+                warn!("file transfer: cannot make the folder for {name}: {e}");
+                b.failed += 1;
+                return cancel();
+            }
+        };
+        self.receiver.set_final_dir(target);
+        match self.receiver.on_start(id, BlobKind::File { batch: *batch, path: name.clone() }, len, now) {
             RecvOutcome::None => {
                 info!("file transfer: receiving {name} ({len} bytes)");
-                self.recv_name = Some(name);
+                if b.name.is_empty() {
+                    b.name = name;
+                }
             }
-            RecvOutcome::SaveFailed => {
-                cancel(reply);
-                self.fail(FileDir::Recv, &name, "disk");
+            _ => {
+                b.failed += 1;
+                cancel();
             }
-            _ => cancel(reply),
         }
     }
 
@@ -260,131 +665,203 @@ impl Worker {
             RecvOutcome::Ack(received) => {
                 let _ = reply.send(Msg::BlobAck { id, received });
             }
-            RecvOutcome::Cancel => {
+            RecvOutcome::Cancel | RecvOutcome::SaveFailed => {
                 let _ = reply.send(Msg::BlobCancel { id });
-                self.fail_recv("cancelled");
-            }
-            RecvOutcome::SaveFailed => {
-                let _ = reply.send(Msg::BlobCancel { id });
-                self.fail_recv("disk");
+                if let Some(b) = self.recv.as_mut() {
+                    b.failed += 1;
+                }
             }
             RecvOutcome::FileDone { name, path, len } => {
                 info!("file transfer: received {name} ({len} bytes)");
-                self.recv_name = None;
-                // The sender reports "sent" only on this: the whole file is saved.
+                // The sender counts the file as sent only on this: all of it is saved.
                 let _ = reply.send(Msg::BlobAck { id, received: len });
-                self.emit(FileDir::Recv, &name, FileState::Done { path: Some(path.to_string_lossy().into_owned()) });
+                if let Some(b) = self.recv.as_mut() {
+                    b.ok += 1;
+                    b.saved = Some(path);
+                }
             }
         }
     }
 
-    fn fail_recv(&mut self, reason: &str) {
-        if let Some(name) = self.recv_name.take() {
-            self.fail(FileDir::Recv, &name, reason);
-        }
-    }
-
-    /// Reports a sender that has ended and forgets it. A send counts as done only when the
-    /// receiver has acknowledged the whole file; its last acknowledgement may be late, but
-    /// not later than `BLOB_ACK_TIMEOUT`.
-    fn reap(&mut self) {
-        let Some(o) = self.sending.as_mut().filter(|o| o.handle.is_finished()) else { return };
-        let outcome = if !o.handle.completed() {
-            Some(Err("timeout"))
-        } else if o.acked.is_some_and(|a| a >= o.total) {
-            Some(Ok(()))
-        } else if o.sent_all_at.get_or_insert_with(Instant::now).elapsed() > BLOB_ACK_TIMEOUT {
-            Some(Err("timeout"))
-        } else {
-            None
+    /// Ends the received batch. `peer_failed` is the number of failures the sender counted
+    /// (it counts ours too, so the larger of the two is the truth).
+    fn end_recv(&mut self, result: BatchResult, peer_failed: u32) {
+        let Some(b) = self.recv.take() else { return };
+        self.receiver.reset();
+        let result = match result {
+            BatchResult::Done { .. } => {
+                let path = match (&b.root, b.ok) {
+                    (Some(root), _) => root.clone(),
+                    (None, 1) => b.saved.clone().unwrap_or_else(|| self.dir.clone()),
+                    (None, _) => self.dir.clone(),
+                };
+                BatchResult::Done { path: Some(path.to_string_lossy().into_owned()) }
+            }
+            other => other,
         };
-        let Some(outcome) = outcome else { return };
-        let o = self.sending.take().expect("checked above");
-        match outcome {
-            Ok(()) => {
-                info!("file transfer: sent {}", o.name);
-                self.emit(FileDir::Send, &o.name, FileState::Done { path: None });
-            }
-            Err(reason) => {
-                let _ = o.link.send(Msg::BlobCancel { id: o.id });
-                self.fail(FileDir::Send, &o.name, reason);
+        if !matches!(result, BatchResult::Done { .. }) && b.ok == 0 {
+            // Nothing arrived: its folder (made empty by us a moment ago, or holding only
+            // empty folders of ours) is not left behind.
+            if let Some(root) = &b.root {
+                let _ = std::fs::remove_dir_all(root);
             }
         }
+        let failed = b.failed.max(peer_failed);
+        self.batch_event(FileDir::Recv, &b.name, b.root.is_some(), [b.count, b.ok, failed], result);
     }
 
     fn tick(&mut self) {
         self.last_report = Instant::now();
-        self.reap();
-        if let Some(o) = &self.sending {
-            self.emit(FileDir::Send, &o.name, FileState::Progress { done: o.handle.sent(), total: o.total });
+        self.pump_send();
+        if let Some(b) = &self.send {
+            if let Some(o) = &b.cur {
+                let state = FileState::Progress { done: o.handle.sent(), total: o.total };
+                let _ = self.events.send(file_event(FileDir::Send, &o.name, state, b.index, b.count));
+            }
         }
         if let Some((_, name, done, total)) = self.receiver.progress() {
-            self.emit(FileDir::Recv, &name, FileState::Progress { done, total });
+            let (index, count) = self.recv.as_ref().map_or((1, 1), |b| (b.files.max(1), b.count.max(1)));
+            let _ =
+                self.events.send(file_event(FileDir::Recv, &name, FileState::Progress { done, total }, index, count));
         }
         if let Some(id) = self.receiver.check_stall(Instant::now()) {
-            warn!("file transfer: nothing received for a while, dropped");
+            warn!("file transfer: nothing received for a while, file dropped");
             if let Some(reply) = &self.reply {
                 let _ = reply.send(Msg::BlobCancel { id });
             }
-            self.fail_recv("timeout");
+            if let Some(b) = self.recv.as_mut() {
+                b.failed += 1;
+            }
+        }
+        if self.recv.as_ref().is_some_and(|b| b.last_msg.elapsed() > self.batch_idle) {
+            warn!("file transfer: the sender went quiet, batch dropped");
+            if let (Some(reply), Some(b)) = (&self.reply, &self.recv) {
+                let _ = reply.send(Msg::FilesCancel { batch: b.id, reason: Some("timeout".into()) });
+            }
+            self.end_recv(BatchResult::Failed { reason: "timeout".into() }, 0);
         }
     }
 
     fn abort(&mut self, reason: &str) {
-        if let Some(o) = self.sending.take() {
-            o.handle.event(SendEvent::Cancel);
-            // The sender thread says so itself while it runs; once it is done, we do.
-            let _ = o.link.send(Msg::BlobCancel { id: o.id });
-            self.fail(FileDir::Send, &o.name, reason);
-        }
-        if let Some(id) = self.receiver.active_id() {
-            self.receiver.reset();
-            if let Some(reply) = &self.reply {
-                let _ = reply.send(Msg::BlobCancel { id });
+        let result = || {
+            if reason == "cancelled" {
+                BatchResult::Cancelled
+            } else {
+                BatchResult::Failed { reason: reason.to_string() }
             }
-            self.fail_recv(reason);
+        };
+        if let Some((_, name, folder)) = self.scanning.take() {
+            self.batch_event(FileDir::Send, &name, folder, [0, 0, 0], result());
         }
-        self.recv_name = None;
+        if let Some(b) = self.send.as_mut() {
+            if let Some(o) = b.cur.take() {
+                o.handle.event(SendEvent::Cancel);
+                // The sender thread says so itself while it runs; once it is done, we do.
+                let _ = b.link.send(Msg::BlobCancel { id: o.id });
+            }
+            let _ = b.link.send(Msg::FilesCancel { batch: b.id, reason: Some(reason.to_string()) });
+            self.end_send(result());
+        }
+        if let Some(b) = &self.recv {
+            if let (Some(reply), id) = (&self.reply, self.receiver.active_id()) {
+                // The batch first: told of the file alone, the sender would carry on without it.
+                let _ = reply.send(Msg::FilesCancel { batch: b.id, reason: Some(reason.to_string()) });
+                if let Some(id) = id {
+                    let _ = reply.send(Msg::BlobCancel { id });
+                }
+            }
+            self.end_recv(result(), 0);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{BlobKind, BLOB_CHUNK};
+    use crate::protocol::BLOB_CHUNK;
     use std::path::Path;
 
-    fn file_events(rx: &Receiver<Event>) -> Vec<(FileDir, String, FileState)> {
+    type Batch = (FileDir, String, bool, u32, u32, u32, BatchResult);
+
+    /// The next `Event::Batch` within `secs`, skipping progress.
+    fn final_batch(rx: &Receiver<Event>, secs: u64) -> Batch {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if let Ok(Event::Batch { dir, name, folder, count, ok, failed, result }) =
+                rx.recv_timeout(Duration::from_millis(50))
+            {
+                return (dir, name, folder, count, ok, failed, result);
+            }
+        }
+        panic!("no batch event");
+    }
+
+    /// Every file event seen within `ms`.
+    fn file_events(rx: &Receiver<Event>, ms: u64) -> Vec<(FileDir, String, FileState, u32, u32)> {
+        let end = Instant::now() + Duration::from_millis(ms);
         let mut v = Vec::new();
-        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
-            if let Event::File { dir, name, state } = ev {
-                v.push((dir, name, state));
+        while Instant::now() < end {
+            if let Ok(Event::File { dir, name, state, index, count }) = rx.recv_timeout(Duration::from_millis(30)) {
+                v.push((dir, name, state, index, count));
             }
         }
         v
     }
 
-    /// The next final state (Done or Failed) of a file event, skipping progress.
-    fn outcome(rx: &Receiver<Event>, secs: u64) -> (FileDir, String, FileState) {
-        let end = Instant::now() + Duration::from_secs(secs);
+    fn no_batch_within(rx: &Receiver<Event>, ms: u64) -> bool {
+        let end = Instant::now() + Duration::from_millis(ms);
         while Instant::now() < end {
-            if let Ok(Event::File { dir, name, state }) = rx.recv_timeout(Duration::from_millis(100)) {
-                if !matches!(state, FileState::Progress { .. }) {
-                    return (dir, name, state);
-                }
+            if let Ok(Event::Batch { .. }) = rx.recv_timeout(Duration::from_millis(30)) {
+                return false;
             }
         }
-        panic!("no final file event");
+        true
     }
 
-    fn write_file(dir: &Path, name: &str, len: usize) -> PathBuf {
-        let path = dir.join(name);
+    fn write_file(dir: &Path, rel: &str, len: usize) -> PathBuf {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, (0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
         path
     }
 
-    /// Two workers joined by a pair of channels, like the two ends of a session.
-    fn connected(dir_a: &Path, dir_b: &Path) -> (FileSync, Receiver<Event>, FileSync, Receiver<Event>, Sender<Msg>) {
+    fn no_part_files(dir: &Path) -> bool {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().ends_with(".lkvm-part") {
+                    return false;
+                }
+                if e.path().is_dir() {
+                    stack.push(e.path());
+                }
+            }
+        }
+        true
+    }
+
+    fn msg(rx: &Receiver<Msg>) -> Msg {
+        // Generous: making 10,000 folders (the folder-cap tests) takes a while on a Windows runner.
+        rx.recv_timeout(Duration::from_secs(30)).expect("no message")
+    }
+
+    /// Two workers joined by a pair of channels, like the two ends of a session; `a_to_b` and
+    /// `b_to_a` are the links the sides send on.
+    struct Pair {
+        a: FileSync,
+        ra: Receiver<Event>,
+        b: FileSync,
+        rb: Receiver<Event>,
+        a_to_b: Sender<Msg>,
+        b_to_a: Sender<Msg>,
+    }
+
+    fn connected(dir_a: &Path, dir_b: &Path) -> Pair {
+        connected_slow(dir_a, dir_b, Duration::ZERO)
+    }
+
+    /// Like `connected`, but every chunk takes `delay` to cross the link.
+    fn connected_slow(dir_a: &Path, dir_b: &Path, delay: Duration) -> Pair {
         let ((ea, ra), (eb, rb)) = (mpsc::channel(), mpsc::channel());
         let (a, b) = (FileSync::new_with(ea, dir_a.to_path_buf()), FileSync::new_with(eb, dir_b.to_path_buf()));
         a.set_side(true);
@@ -394,6 +871,9 @@ mod tests {
         let (b2, b_to_a2) = (b.clone(), b_to_a.clone());
         thread::spawn(move || {
             while let Ok(m) = a_out.recv() {
+                if matches!(m, Msg::BlobChunk { .. }) {
+                    thread::sleep(delay);
+                }
                 b2.blob_msg(m, b_to_a2.clone());
             }
         });
@@ -403,422 +883,1106 @@ mod tests {
                 a2.blob_msg(m, a_to_b2.clone());
             }
         });
-        (a, ra, b, rb, a_to_b)
+        Pair { a, ra, b, rb, a_to_b, b_to_a }
     }
 
-    #[test]
-    fn missing_file_is_unreadable() {
-        let dir = xfile::test_dir("fx-missing");
+    fn rm(dirs: &[&Path]) {
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    // ---- receiving, driven by hand ----
+
+    struct Recv {
+        fs: FileSync,
+        rx: Receiver<Event>,
+        reply: Sender<Msg>,
+        replies: Receiver<Msg>,
+        dir: PathBuf,
+    }
+
+    fn receiver(name: &str) -> Recv {
+        let dir = xfile::test_dir(name);
         let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (link, _keep) = mpsc::channel();
-        fs.send(dir.join("nope.txt"), Some(link), false);
-        assert_eq!(
-            outcome(&rx, 2),
-            (FileDir::Send, "nope.txt".into(), FileState::Failed { reason: "unreadable".into() })
-        );
-        let _ = std::fs::remove_dir_all(dir);
+        let (reply, replies) = mpsc::channel();
+        Recv { fs: FileSync::new_with(ev, dir.clone()), rx, reply, replies, dir }
+    }
+
+    impl Recv {
+        fn offer(
+            &self,
+            batch: u32,
+            root: Option<&str>,
+            count: u32,
+            total: u64,
+            empty: &[&str],
+        ) -> (bool, Option<String>) {
+            self.fs.blob_msg(
+                Msg::FilesOffer {
+                    batch,
+                    root: root.map(String::from),
+                    count,
+                    total,
+                    empty_dirs: empty.iter().map(|s| s.to_string()).collect(),
+                },
+                self.reply.clone(),
+            );
+            let Msg::FilesReply { batch: b, accept, reason } = msg(&self.replies) else { panic!("no reply") };
+            assert_eq!(b, batch);
+            (accept, reason)
+        }
+
+        fn start(&self, id: u32, batch: u32, path: &str, len: u64) {
+            let kind = BlobKind::File { batch, path: path.into() };
+            self.fs.blob_msg(Msg::BlobStart { id: FILE_ID_BIT | id, kind, len }, self.reply.clone());
+        }
+
+        /// Sends a whole small file and waits for its final acknowledgement.
+        fn file(&self, id: u32, batch: u32, path: &str, data: &[u8]) {
+            self.start(id, batch, path, data.len() as u64);
+            self.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | id, data: data.to_vec() }, self.reply.clone());
+            self.fs.blob_msg(Msg::BlobEnd { id: FILE_ID_BIT | id }, self.reply.clone());
+            loop {
+                match msg(&self.replies) {
+                    Msg::BlobAck { received, .. } if received == data.len() as u64 => return,
+                    Msg::BlobAck { .. } => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+
+        fn done(&self, batch: u32, sent: u32, failed: u32) {
+            self.fs.blob_msg(Msg::FilesDone { batch, sent, failed }, self.reply.clone());
+        }
+
+        fn expect_cancel(&self, id: u32) {
+            loop {
+                match msg(&self.replies) {
+                    Msg::BlobCancel { id: i } if i == FILE_ID_BIT | id => return,
+                    Msg::BlobAck { .. } => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]
-    fn directory_is_unreadable_and_no_link_or_pause_are_reported() {
-        let dir = xfile::test_dir("fx-reasons");
+    fn offer_accepted_creates_the_root_folder_and_replies() {
+        let r = receiver("fx-offer");
+        assert_eq!(r.offer(1, Some("사진"), 2, 10, &["빈/폴더"]), (true, None));
+        assert!(r.dir.join("사진").is_dir());
+        assert!(r.dir.join("사진/빈/폴더").is_dir(), "empty folders are made");
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn offer_over_the_limits_is_refused_with_the_reason() {
+        let r = receiver("fx-limits");
+        let reason = |x: (bool, Option<String>)| {
+            assert!(!x.0);
+            x.1.unwrap()
+        };
+        assert_eq!(reason(r.offer(1, Some("a"), MAX_BATCH_FILES as u32 + 1, 1, &[])), "too_many");
+        let dirs: Vec<String> = (0..=MAX_BATCH_DIRS).map(|i| format!("d{i}")).collect();
+        let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        assert_eq!(reason(r.offer(2, Some("a"), 1, 1, &refs)), "too_many");
+        assert_eq!(reason(r.offer(3, Some("a"), 1, MAX_BATCH_BYTES + 1, &[])), "too_many");
+        assert_eq!(reason(r.offer(4, None, 0, 0, &[])), "invalid", "nothing to receive and no folder");
+        assert!(std::fs::read_dir(&r.dir).unwrap().next().is_none(), "a refused offer leaves nothing");
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn offer_while_a_batch_is_open_is_busy() {
+        let r = receiver("fx-busy-recv");
+        assert!(r.offer(1, Some("a"), 1, 1, &[]).0);
+        assert_eq!(r.offer(2, Some("b"), 1, 1, &[]), (false, Some("busy".into())));
+        assert!(!r.dir.join("b").exists());
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn offer_with_a_bad_empty_folder_is_refused_and_leaves_nothing() {
+        let r = receiver("fx-baddir");
+        assert_eq!(r.offer(1, Some("a"), 1, 1, &["ok", "../evil"]), (false, Some("invalid".into())));
+        assert_eq!(r.offer(2, Some("a"), 1, 1, &["/abs"]), (false, Some("invalid".into())));
+        assert!(std::fs::read_dir(&r.dir).unwrap().next().is_none());
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn root_folder_name_taken_becomes_name_1() {
+        let r = receiver("fx-rootclash");
+        std::fs::create_dir(r.dir.join("사진")).unwrap();
+        std::fs::write(r.dir.join("사진/mine.txt"), b"keep").unwrap();
+        assert!(r.offer(1, Some("사진"), 1, 1, &[]).0);
+        r.file(1, 1, "a.txt", b"x");
+        r.done(1, 1, 0);
+        let (_, _, folder, _, ok, _, result) = final_batch(&r.rx, 3);
+        assert!(folder && ok == 1);
+        assert_eq!(result, BatchResult::Done { path: Some(r.dir.join("사진 (1)").to_string_lossy().into_owned()) });
+        assert_eq!(std::fs::read(r.dir.join("사진/mine.txt")).unwrap(), b"keep");
+        assert!(r.dir.join("사진 (1)/a.txt").is_file());
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn files_are_saved_at_their_relative_paths_and_the_summary_counts_them() {
+        let r = receiver("fx-relpath");
+        assert!(r.offer(1, Some("f"), 2, 6, &[]).0);
+        r.file(1, 1, "sub/deeper/a.txt", b"abc");
+        r.file(2, 1, "b.txt", b"def");
+        r.done(1, 2, 0);
+        let (dir, name, folder, count, ok, failed, result) = final_batch(&r.rx, 3);
+        assert_eq!((dir, name.as_str(), folder, count, ok, failed), (FileDir::Recv, "f", true, 2, 2, 0));
+        assert_eq!(result, BatchResult::Done { path: Some(r.dir.join("f").to_string_lossy().into_owned()) });
+        assert_eq!(std::fs::read(r.dir.join("f/sub/deeper/a.txt")).unwrap(), b"abc");
+        assert_eq!(std::fs::read(r.dir.join("f/b.txt")).unwrap(), b"def");
+        assert!(no_part_files(&r.dir));
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn a_bad_path_skips_only_that_file() {
+        let r = receiver("fx-badpath");
+        assert!(r.offer(1, Some("f"), 5, 100, &[]).0);
+        for (i, bad) in ["../x", "a/../../x", "/abs/x", "a//b", "a/./b"].iter().enumerate() {
+            r.start(i as u32 + 1, 1, bad, 1);
+            r.expect_cancel(i as u32 + 1);
+        }
+        assert!(!r.dir.join("x").exists() && !r.dir.parent().unwrap().join("x").exists());
+        assert_eq!(std::fs::read_dir(r.dir.join("f")).unwrap().count(), 0, "nothing was made in the root");
+        r.done(1, 0, 5);
+        let (.., ok, failed, _) = final_batch(&r.rx, 3);
+        assert_eq!((ok, failed), (0, 5));
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn a_file_in_a_folder_without_a_root_is_refused_but_a_loose_one_goes_to_the_download_folder() {
+        let r = receiver("fx-noroot");
+        assert!(r.offer(1, None, 2, 10, &[]).0);
+        r.start(1, 1, "sub/a.txt", 1);
+        r.expect_cancel(1);
+        r.file(2, 1, "b.txt", b"hi");
+        r.done(1, 1, 1);
+        let (_, name, folder, _, ok, failed, result) = final_batch(&r.rx, 3);
+        assert_eq!((name.as_str(), folder, ok, failed), ("b.txt", false, 1, 1));
+        assert_eq!(result, BatchResult::Done { path: Some(r.dir.join("b.txt").to_string_lossy().into_owned()) });
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn several_loose_files_report_the_download_folder() {
+        let r = receiver("fx-loose");
+        assert!(r.offer(1, None, 2, 10, &[]).0);
+        r.file(1, 1, "a.txt", b"1");
+        r.file(2, 1, "b.txt", b"2");
+        r.done(1, 2, 0);
+        let (_, name, _, count, ok, _, result) = final_batch(&r.rx, 3);
+        assert_eq!((name.as_str(), count, ok), ("a.txt", 2, 2));
+        assert_eq!(result, BatchResult::Done { path: Some(r.dir.to_string_lossy().into_owned()) });
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn a_file_over_the_announced_total_is_refused_and_the_batch_goes_on() {
+        let r = receiver("fx-overtotal");
+        assert!(r.offer(1, Some("f"), 2, 5, &[]).0);
+        r.file(1, 1, "a.txt", b"abc");
+        r.start(2, 1, "b.txt", 3); // 3 + 3 > 5
+        r.expect_cancel(2);
+        r.done(1, 1, 1);
+        let (.., ok, failed, _) = final_batch(&r.rx, 3);
+        assert_eq!((ok, failed), (1, 1));
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn a_file_over_the_file_limit_is_refused_and_the_batch_goes_on() {
+        let r = receiver("fx-overfile");
+        assert!(r.offer(1, Some("f"), 2, MAX_BATCH_BYTES, &[]).0);
+        r.start(1, 1, "big.bin", MAX_FILE + 1);
+        r.expect_cancel(1);
+        r.file(2, 1, "a.txt", b"ok");
+        r.done(1, 1, 1);
+        let (.., ok, failed, _) = final_batch(&r.rx, 3);
+        assert_eq!((ok, failed), (1, 1));
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn more_files_than_announced_cancel_the_whole_batch() {
+        let r = receiver("fx-morethancount");
+        assert!(r.offer(1, Some("f"), 1, 100, &[]).0);
+        r.file(1, 1, "a.txt", b"a");
+        r.start(2, 1, "b.txt", 1);
+        let mut saw_files_cancel = false;
+        for _ in 0..3 {
+            match r.replies.recv_timeout(Duration::from_secs(1)) {
+                Ok(Msg::FilesCancel { batch: 1, .. }) => saw_files_cancel = true,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_files_cancel);
+        let (.., ok, _, result) = final_batch(&r.rx, 3);
+        assert_eq!((ok, result), (1, BatchResult::Failed { reason: "invalid".into() }));
+        assert!(r.dir.join("f/a.txt").is_file(), "what arrived stays");
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn the_senders_failure_count_wins_when_it_is_larger() {
+        let r = receiver("fx-failcount");
+        assert!(r.offer(1, Some("f"), 3, 100, &[]).0);
+        r.file(1, 1, "a.txt", b"a");
+        r.done(1, 1, 2); // two files the sender could not read
+        let (.., ok, failed, _) = final_batch(&r.rx, 3);
+        assert_eq!((ok, failed), (1, 2));
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn files_done_of_another_batch_is_ignored() {
+        let r = receiver("fx-otherbatch");
+        assert!(r.offer(1, Some("f"), 1, 1, &[]).0);
+        r.done(99, 0, 0);
+        assert!(no_batch_within(&r.rx, 400));
+        r.done(1, 0, 0);
+        final_batch(&r.rx, 3);
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn an_empty_folder_arrives_as_a_root_alone() {
+        let r = receiver("fx-emptyroot");
+        assert!(r.offer(1, Some("leer"), 0, 0, &["x"]).0);
+        r.done(1, 0, 0);
+        let (_, name, folder, count, ok, failed, _) = final_batch(&r.rx, 3);
+        assert_eq!((name.as_str(), folder, count, ok, failed), ("leer", true, 0, 0, 0));
+        assert!(r.dir.join("leer/x").is_dir());
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn cancel_ends_the_batch_keeps_finished_files_and_removes_the_temp_file() {
+        let r = receiver("fx-cancelrecv");
+        assert!(r.offer(1, Some("f"), 2, 100, &[]).0);
+        r.file(1, 1, "a.txt", b"done");
+        r.start(2, 1, "sub/b.bin", 50);
+        r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 2, data: vec![1; 10] }, r.reply.clone());
+        r.fs.blob_msg(Msg::FilesCancel { batch: 1, reason: None }, r.reply.clone());
+        let (.., ok, _, result) = final_batch(&r.rx, 3);
+        assert_eq!((ok, result), (1, BatchResult::Cancelled));
+        assert!(r.dir.join("f/a.txt").is_file());
+        assert!(no_part_files(&r.dir));
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn a_silent_batch_times_out_and_the_sender_is_told() {
+        let dir = xfile::test_dir("fx-idle");
         let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (link, _keep) = mpsc::channel();
-        let f = write_file(&dir, "a.txt", 10);
-        fs.send(dir.clone(), Some(link.clone()), false);
-        fs.send(f.clone(), None, false);
-        fs.send(f, Some(link), true);
-        let reasons: Vec<_> = (0..3)
-            .map(|_| match outcome(&rx, 2).2 {
-                FileState::Failed { reason } => reason,
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(reasons, ["unreadable", "not_connected", "paused"]);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn file_over_the_limit_is_too_large() {
-        let dir = xfile::test_dir("fx-large");
-        let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (link, _keep) = mpsc::channel();
-        let path = dir.join("big.bin");
-        std::fs::File::create(&path).unwrap().set_len(MAX_FILE + 1).unwrap(); // sparse
-        fs.send(path, Some(link), false);
-        assert_eq!(outcome(&rx, 2).2, FileState::Failed { reason: "too_large".into() });
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn second_send_while_sending_is_busy() {
-        let dir = xfile::test_dir("fx-busy");
-        let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (link, _keep) = mpsc::channel(); // nobody acknowledges: the first send stays busy
-        let f = write_file(&dir, "a.bin", 10 * BLOB_CHUNK);
-        fs.send(f.clone(), Some(link.clone()), false);
-        fs.send(f, Some(link), false);
-        assert_eq!(outcome(&rx, 2).2, FileState::Failed { reason: "busy".into() });
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn two_workers_transfer_a_file_end_to_end() {
-        let (da, db) = (xfile::test_dir("fx-a"), xfile::test_dir("fx-b"));
-        let (a, ra, _b, rb, a_to_b) = connected(&da, &db);
-        let src = write_file(&da, "문서.bin", 40 * BLOB_CHUNK + 123);
-        a.send(src.clone(), Some(a_to_b), false);
-        let (dir, name, state) = outcome(&ra, 10);
-        assert_eq!((dir, name.as_str(), state), (FileDir::Send, "문서.bin", FileState::Done { path: None }));
-        let (dir, name, state) = outcome(&rb, 10);
-        assert_eq!((dir, name.as_str()), (FileDir::Recv, "문서.bin"));
-        let FileState::Done { path: Some(path) } = state else { panic!("{state:?}") };
-        assert_eq!(std::fs::read(path).unwrap(), std::fs::read(&src).unwrap());
-        assert!(std::fs::read_dir(&db)
-            .unwrap()
-            .flatten()
-            .all(|e| !e.file_name().to_string_lossy().ends_with(".lkvm-part")));
-        let _ = std::fs::remove_dir_all(da);
-        let _ = std::fs::remove_dir_all(db);
-    }
-
-    #[test]
-    fn empty_file_is_sent() {
-        let (da, db) = (xfile::test_dir("fx-empty-a"), xfile::test_dir("fx-empty-b"));
-        let (a, ra, _b, rb, a_to_b) = connected(&da, &db);
-        a.send(write_file(&da, "e.txt", 0), Some(a_to_b), false);
-        assert_eq!(outcome(&ra, 5).2, FileState::Done { path: None });
-        assert!(matches!(outcome(&rb, 5).2, FileState::Done { path: Some(_) }));
-        assert_eq!(std::fs::metadata(db.join("e.txt")).unwrap().len(), 0);
-        let _ = std::fs::remove_dir_all(da);
-        let _ = std::fs::remove_dir_all(db);
-    }
-
-    #[test]
-    fn receiver_that_cannot_write_cancels_the_sender() {
-        let (da, db) = (xfile::test_dir("fx-nodir-a"), xfile::test_dir("fx-nodir-b"));
-        let (a, ra, _b, _rb, a_to_b) = connected(&da, &db);
-        std::fs::remove_dir_all(&db).unwrap();
-        a.send(write_file(&da, "a.bin", 5 * BLOB_CHUNK), Some(a_to_b), false);
-        assert_eq!(outcome(&ra, 5).2, FileState::Failed { reason: "cancelled".into() });
-        let _ = std::fs::remove_dir_all(da);
-    }
-
-    #[test]
-    fn abort_cancels_both_directions_and_removes_the_temp_file() {
-        let dir = xfile::test_dir("fx-abort");
-        let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (reply, _keep) = mpsc::channel();
+        let fs = FileSync::new_with_timeouts(ev, dir.clone(), Duration::from_millis(400), OFFER_REPLY);
+        let (reply, replies) = mpsc::channel();
         fs.blob_msg(
-            Msg::BlobStart { id: FILE_ID_BIT | 5, kind: BlobKind::File { name: "in.bin".into() }, len: 100 },
+            Msg::FilesOffer { batch: 1, root: Some("f".into()), count: 1, total: 1, empty_dirs: vec![] },
             reply.clone(),
         );
-        fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 5, data: vec![1; 10] }, reply);
-        let (link, _keep2) = mpsc::channel();
-        fs.send(write_file(&dir, "out.bin", 10 * BLOB_CHUNK), Some(link), false);
-        thread::sleep(Duration::from_millis(200));
-        fs.abort("paused");
-        let evs = file_events(&rx);
-        let paused = |d| evs.iter().any(|(dir, _, s)| *dir == d && *s == FileState::Failed { reason: "paused".into() });
-        assert!(paused(FileDir::Send) && paused(FileDir::Recv), "{evs:?}");
-        assert!(std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .all(|e| !e.file_name().to_string_lossy().ends_with(".lkvm-part")));
-        let _ = std::fs::remove_dir_all(dir);
+        assert!(matches!(msg(&replies), Msg::FilesReply { accept: true, .. }));
+        let (.., result) = final_batch(&rx, 3);
+        assert_eq!(result, BatchResult::Failed { reason: "timeout".into() });
+        assert!(matches!(msg(&replies), Msg::FilesCancel { batch: 1, reason: Some(r) } if r == "timeout"));
+        // The next batch can come in.
+        fs.blob_msg(
+            Msg::FilesOffer { batch: 2, root: Some("g".into()), count: 1, total: 1, empty_dirs: vec![] },
+            reply,
+        );
+        assert!(matches!(msg(&replies), Msg::FilesReply { accept: true, .. }));
+        rm(&[&dir]);
     }
 
     #[test]
-    fn peer_cancel_ends_our_send() {
-        let dir = xfile::test_dir("fx-peercancel");
-        let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (link, link_rx) = mpsc::channel();
-        fs.send(write_file(&dir, "a.bin", 10 * BLOB_CHUNK), Some(link), false);
-        let Ok(Msg::BlobStart { id, .. }) = link_rx.recv_timeout(Duration::from_secs(2)) else { panic!("no start") };
-        assert!(crate::protocol::is_file_id(id), "a file transfer id has the file bit");
-        let (reply, _keep) = mpsc::channel();
-        fs.blob_msg(Msg::BlobCancel { id }, reply);
-        assert_eq!(outcome(&rx, 5).2, FileState::Failed { reason: "cancelled".into() });
-        let _ = std::fs::remove_dir_all(dir);
+    fn a_file_without_an_open_batch_or_of_another_one_is_refused() {
+        let r = receiver("fx-nobatch");
+        r.start(1, 1, "a.txt", 1);
+        r.expect_cancel(1);
+        assert!(r.offer(2, Some("f"), 1, 1, &[]).0);
+        r.start(2, 7, "a.txt", 1);
+        r.expect_cancel(2);
+        rm(&[&r.dir]);
     }
 
     #[test]
-    fn image_transfers_are_refused() {
-        let dir = xfile::test_dir("fx-image");
-        let (ev, _rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (reply, replies) = mpsc::channel();
-        fs.blob_msg(Msg::BlobStart { id: 1, kind: BlobKind::ClipboardImage, len: 10 }, reply);
-        assert!(matches!(replies.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobCancel { id: 1 })));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// What a sender puts on its link up to and including `BlobEnd`, acknowledging like a
-    /// receiver would, except for the last acknowledgement.
-    fn drain_to_end(fs: &FileSync, link_rx: &Receiver<Msg>, reply: &Sender<Msg>) -> (u32, u64) {
-        let (mut id, mut got) = (0, 0u64);
-        let mut chunks = 0;
-        loop {
-            match link_rx.recv_timeout(Duration::from_secs(2)).expect("sender stalled") {
-                Msg::BlobStart { id: i, .. } => id = i,
-                Msg::BlobChunk { data, .. } => {
-                    got += data.len() as u64;
-                    chunks += 1;
-                    if chunks % 2 == 0 {
-                        fs.blob_msg(Msg::BlobAck { id, received: got }, reply.clone());
-                    }
-                }
-                Msg::BlobEnd { .. } => return (id, got),
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-    }
-
-    fn quiet_for(rx: &Receiver<Event>, ms: u64) -> Vec<(FileDir, String, FileState)> {
-        let end = Instant::now() + Duration::from_millis(ms);
-        let mut v = Vec::new();
-        while Instant::now() < end {
-            if let Ok(Event::File { dir, name, state }) = rx.recv_timeout(Duration::from_millis(50)) {
-                v.push((dir, name, state));
-            }
-        }
-        v
-    }
-
-    fn is_final(e: &(FileDir, String, FileState)) -> bool {
-        !matches!(e.2, FileState::Progress { .. })
-    }
-
-    #[test]
-    fn the_two_sides_use_different_ids_for_their_files() {
-        let (da, db) = (xfile::test_dir("fx-ids-a"), xfile::test_dir("fx-ids-b"));
-        let ((ea, _ra), (eb, _rb)) = (mpsc::channel(), mpsc::channel());
-        let (a, b) = (FileSync::new_with(ea, da.clone()), FileSync::new_with(eb, db.clone()));
-        a.set_side(true);
-        b.set_side(false);
-        let ((la, lra), (lb, lrb)) = (mpsc::channel(), mpsc::channel());
-        a.send(write_file(&da, "x", 10), Some(la), false);
-        b.send(write_file(&db, "x", 10), Some(lb), false);
-        let (Ok(Msg::BlobStart { id: ia, .. }), Ok(Msg::BlobStart { id: ib, .. })) =
-            (lra.recv_timeout(Duration::from_secs(2)), lrb.recv_timeout(Duration::from_secs(2)))
-        else {
-            panic!("no start")
-        };
-        assert!(crate::protocol::is_file_id(ia) && crate::protocol::is_file_id(ib));
-        assert_ne!(ia, ib, "the first file of each side must not share an id");
-        let _ = std::fs::remove_dir_all(da);
-        let _ = std::fs::remove_dir_all(db);
-    }
-
-    #[test]
-    fn files_sent_both_ways_at_once_both_arrive() {
-        let (da, db) = (xfile::test_dir("fx-both-a"), xfile::test_dir("fx-both-b"));
-        let (a, ra, b, rb, a_to_b) = connected(&da, &db);
-        // B's link to A: the helper joined it already; give B its own sender link too.
-        let (b_link, b_out) = mpsc::channel::<Msg>();
-        let a2 = a.clone();
-        let (a_reply, _keep) = mpsc::channel();
-        thread::spawn(move || {
-            while let Ok(m) = b_out.recv() {
-                a2.blob_msg(m, a_reply.clone());
-            }
-        });
-        let _ = b_link; // (replies from A to B travel through the helper's pump)
-        a.send(write_file(&da, "from-a.bin", 20 * BLOB_CHUNK), Some(a_to_b), false);
-        let (a_link, b_in) = mpsc::channel::<Msg>();
-        let b2 = b.clone();
-        let (b_reply, _keep2) = mpsc::channel();
-        thread::spawn(move || {
-            while let Ok(m) = b_in.recv() {
-                b2.blob_msg(m, b_reply.clone());
-            }
-        });
-        let _ = a_link;
-        let (fa, fb) = (outcome(&ra, 10), outcome(&rb, 10));
-        assert!(matches!(fa.2, FileState::Done { .. }), "{fa:?}");
-        assert!(matches!(fb.2, FileState::Done { .. }), "{fb:?}");
-        let _ = std::fs::remove_dir_all(da);
-        let _ = std::fs::remove_dir_all(db);
-    }
-
-    #[test]
-    fn a_cancel_for_the_incoming_id_leaves_our_send_alone() {
-        let dir = xfile::test_dir("fx-idsplit");
-        let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        fs.set_side(false);
-        let (link, link_rx) = mpsc::channel();
-        fs.send(write_file(&dir, "out.bin", 10 * BLOB_CHUNK), Some(link), false);
-        let Ok(Msg::BlobStart { id: out_id, .. }) = link_rx.recv_timeout(Duration::from_secs(2)) else { panic!() };
-        let in_id = out_id | 0x4000_0000; // what the other side would use for its first file
-        let (reply, _keep) = mpsc::channel();
-        fs.blob_msg(Msg::BlobStart { id: in_id, kind: BlobKind::File { name: "in".into() }, len: 100 }, reply.clone());
-        fs.blob_msg(Msg::BlobCancel { id: in_id }, reply);
-        let evs = quiet_for(&rx, 600);
-        assert!(evs.iter().any(|e| e.0 == FileDir::Recv && is_final(e)), "{evs:?}");
-        assert!(!evs.iter().any(|e| e.0 == FileDir::Send && is_final(e)), "our send must go on: {evs:?}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn sent_is_reported_only_after_the_receiver_confirmed() {
-        let dir = xfile::test_dir("fx-confirm");
-        let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (link, link_rx) = mpsc::channel();
-        let (reply, _keep) = mpsc::channel();
-        fs.send(write_file(&dir, "a.bin", 3 * BLOB_CHUNK), Some(link), false);
-        let (id, total) = drain_to_end(&fs, &link_rx, &reply);
-        let evs = quiet_for(&rx, 700);
-        assert!(!evs.iter().any(is_final), "nothing is final before the receiver says so: {evs:?}");
-        fs.blob_msg(Msg::BlobAck { id, received: total }, reply);
-        assert_eq!(outcome(&rx, 3).2, FileState::Done { path: None });
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_cancel_after_the_end_is_not_reported_as_sent() {
-        let dir = xfile::test_dir("fx-late-cancel");
-        let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (link, link_rx) = mpsc::channel();
-        let (reply, _keep) = mpsc::channel();
-        fs.send(write_file(&dir, "a.bin", 3 * BLOB_CHUNK), Some(link), false);
-        let (id, _) = drain_to_end(&fs, &link_rx, &reply);
-        thread::sleep(Duration::from_millis(400)); // longer than a tick: the old code reported Sent here
-        fs.blob_msg(Msg::BlobCancel { id }, reply);
-        assert_eq!(outcome(&rx, 3).2, FileState::Failed { reason: "cancelled".into() });
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn an_empty_file_waits_for_the_confirmation_too() {
-        let dir = xfile::test_dir("fx-empty-confirm");
-        let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (link, link_rx) = mpsc::channel();
-        let (reply, _keep) = mpsc::channel();
-        fs.send(write_file(&dir, "e", 0), Some(link), false);
-        let (id, total) = drain_to_end(&fs, &link_rx, &reply);
-        assert_eq!(total, 0);
-        assert!(!quiet_for(&rx, 600).iter().any(is_final));
-        fs.blob_msg(Msg::BlobAck { id, received: 0 }, reply);
-        assert_eq!(outcome(&rx, 3).2, FileState::Done { path: None });
-        let _ = std::fs::remove_dir_all(dir);
+    fn a_file_start_without_the_file_bit_and_image_transfers_are_refused() {
+        let r = receiver("fx-nobit");
+        assert!(r.offer(1, Some("f"), 1, 1, &[]).0);
+        let kind = BlobKind::File { batch: 1, path: "a".into() };
+        r.fs.blob_msg(Msg::BlobStart { id: 5, kind, len: 1 }, r.reply.clone());
+        assert!(matches!(msg(&r.replies), Msg::BlobCancel { id: 5 }));
+        r.fs.blob_msg(Msg::BlobStart { id: 1, kind: BlobKind::ClipboardImage, len: 10 }, r.reply.clone());
+        assert!(matches!(msg(&r.replies), Msg::BlobCancel { id: 1 }));
+        rm(&[&r.dir]);
     }
 
     #[test]
     fn the_receiver_confirms_the_whole_file() {
-        let dir = xfile::test_dir("fx-final-ack");
-        let (ev, _rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (reply, replies) = mpsc::channel();
-        let id = FILE_ID_BIT | 3;
-        fs.blob_msg(Msg::BlobStart { id, kind: BlobKind::File { name: "a".into() }, len: 5 }, reply.clone());
-        fs.blob_msg(Msg::BlobChunk { id, data: vec![1; 5] }, reply.clone());
-        fs.blob_msg(Msg::BlobEnd { id }, reply);
-        assert!(
-            matches!(replies.recv_timeout(Duration::from_secs(2)), Ok(Msg::BlobAck { id: i, received: 5 }) if i == id)
-        );
-        let _ = std::fs::remove_dir_all(dir);
+        let r = receiver("fx-final-ack");
+        assert!(r.offer(1, None, 1, 5, &[]).0);
+        r.start(3, 1, "a", 5);
+        r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 3, data: vec![1; 5] }, r.reply.clone());
+        r.fs.blob_msg(Msg::BlobEnd { id: FILE_ID_BIT | 3 }, r.reply.clone());
+        assert!(matches!(msg(&r.replies), Msg::BlobAck { received: 5, .. }));
+        rm(&[&r.dir]);
     }
 
     #[test]
-    fn pausing_tells_the_peer_to_stop() {
-        let dir = xfile::test_dir("fx-pause-tell");
-        let (ev, _rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        // Receiving: the sender must hear about it.
-        let (reply, replies) = mpsc::channel();
-        let id = FILE_ID_BIT | 3;
-        fs.blob_msg(Msg::BlobStart { id, kind: BlobKind::File { name: "a".into() }, len: 100 }, reply.clone());
-        fs.blob_msg(Msg::BlobChunk { id, data: vec![1; 5] }, reply);
-        fs.abort("paused");
-        assert!(matches!(replies.recv_timeout(Duration::from_secs(2)), Ok(Msg::BlobCancel { id: i }) if i == id));
-        // Sent in full but not yet confirmed: the receiver hears about it as well.
-        let (link, link_rx) = mpsc::channel();
-        let (reply2, _keep) = mpsc::channel();
-        fs.send(write_file(&dir, "b.bin", 2 * BLOB_CHUNK), Some(link), false);
-        let (sid, _) = drain_to_end(&fs, &link_rx, &reply2);
-        fs.abort("paused");
-        assert!(matches!(link_rx.recv_timeout(Duration::from_secs(2)), Ok(Msg::BlobCancel { id: i }) if i == sid));
-        let _ = std::fs::remove_dir_all(dir);
+    fn progress_shows_the_sanitized_name_and_the_position() {
+        let r = receiver("fx-progress-name");
+        assert!(r.offer(1, Some("f"), 3, 1000, &[]).0);
+        r.file(1, 1, "a", &[1; 3]);
+        r.start(2, 1, "x/y/we?rd.txt", 100);
+        r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 2, data: vec![1; 10] }, r.reply.clone());
+        let evs = file_events(&r.rx, 700);
+        let last = evs.iter().rfind(|e| e.0 == FileDir::Recv).expect("progress");
+        assert_eq!((last.1.as_str(), last.3, last.4), ("we_rd.txt", 2, 3), "{evs:?}");
+        rm(&[&r.dir]);
     }
 
     #[test]
-    fn a_receiver_that_cannot_save_tells_its_user() {
-        let dir = xfile::test_dir("fx-nosave");
-        let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        std::fs::remove_dir_all(&dir).unwrap();
-        let (reply, replies) = mpsc::channel();
-        let id = FILE_ID_BIT | 1;
-        fs.blob_msg(Msg::BlobStart { id, kind: BlobKind::File { name: "../x.pdf".into() }, len: 10 }, reply);
-        assert_eq!(outcome(&rx, 3), (FileDir::Recv, "x.pdf".into(), FileState::Failed { reason: "disk".into() }));
-        assert!(matches!(replies.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobCancel { .. })));
-    }
-
-    #[test]
-    fn a_too_large_file_is_reported_to_its_user() {
-        let dir = xfile::test_dir("fx-toolarge-recv");
-        let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (reply, replies) = mpsc::channel();
-        let id = FILE_ID_BIT | 1;
-        fs.blob_msg(Msg::BlobStart { id, kind: BlobKind::File { name: "big".into() }, len: MAX_FILE + 1 }, reply);
-        assert_eq!(outcome(&rx, 3).2, FileState::Failed { reason: "too_large".into() });
-        assert!(matches!(replies.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobCancel { .. })));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_file_start_without_the_file_bit_is_refused() {
-        let dir = xfile::test_dir("fx-nobit");
-        let (ev, _rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (reply, replies) = mpsc::channel();
-        fs.blob_msg(Msg::BlobStart { id: 5, kind: BlobKind::File { name: "a".into() }, len: 10 }, reply);
-        assert!(matches!(replies.recv_timeout(Duration::from_secs(1)), Ok(Msg::BlobCancel { id: 5 })));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn progress_shows_the_sanitized_name() {
-        let dir = xfile::test_dir("fx-progress-name");
-        let (ev, rx) = mpsc::channel();
-        let fs = FileSync::new_with(ev, dir.clone());
-        let (reply, _keep) = mpsc::channel();
-        let id = FILE_ID_BIT | 1;
-        fs.blob_msg(
-            Msg::BlobStart { id, kind: BlobKind::File { name: "../../etc/x".into() }, len: 100 },
-            reply.clone(),
-        );
-        fs.blob_msg(Msg::BlobChunk { id, data: vec![1; 10] }, reply);
-        let evs = quiet_for(&rx, 700);
-        assert!(evs.iter().any(|e| e.0 == FileDir::Recv), "{evs:?}");
-        assert!(evs.iter().all(|e| e.1 == "x"), "{evs:?}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn stale_parts_go_with_the_first_file_not_at_startup() {
+    fn stale_parts_go_with_the_first_batch_not_at_startup() {
         let dir = xfile::test_dir("fx-stale-lazy");
         let stale = xfile::temp_path(&dir, 99);
         std::fs::write(&stale, b"old").unwrap();
         let (ev, _rx) = mpsc::channel();
         let fs = FileSync::new_with(ev, dir.clone());
         thread::sleep(Duration::from_millis(300));
-        assert!(stale.exists(), "the folder is not read before a file comes");
-        let (reply, _keep) = mpsc::channel();
-        fs.blob_msg(Msg::BlobStart { id: FILE_ID_BIT | 1, kind: BlobKind::File { name: "a".into() }, len: 10 }, reply);
-        thread::sleep(Duration::from_millis(300));
+        assert!(stale.exists(), "the folder is not read before a batch comes");
+        let (reply, replies) = mpsc::channel();
+        fs.blob_msg(Msg::FilesOffer { batch: 1, root: None, count: 1, total: 1, empty_dirs: vec![] }, reply);
+        assert!(matches!(msg(&replies), Msg::FilesReply { accept: true, .. }));
         assert!(!stale.exists());
-        let _ = std::fs::remove_dir_all(dir);
+        rm(&[&dir]);
+    }
+
+    #[test]
+    fn a_receiver_that_cannot_make_the_root_refuses_with_disk() {
+        let r = receiver("fx-nodisk");
+        std::fs::remove_dir_all(&r.dir).unwrap();
+        assert_eq!(r.offer(1, Some("f"), 1, 1, &[]), (false, Some("disk".into())));
+    }
+
+    #[test]
+    fn an_offer_too_big_for_a_message_is_refused() {
+        let r = receiver("fx-offerbytes");
+        let long = "x".repeat(250);
+        let dirs: Vec<String> = (0..MAX_BATCH_DIRS).map(|i| format!("{i}{long}")).collect();
+        let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        assert_eq!(r.offer(1, Some("f"), 1, 1, &refs), (false, Some("too_many".into())));
+        assert!(std::fs::read_dir(&r.dir).unwrap().next().is_none());
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn an_offer_whose_empty_folders_would_make_too_many_folders_is_refused_and_cleaned_up() {
+        let r = receiver("fx-offerdirs");
+        // Short names, 32 levels each, all different: about 32 folders per entry.
+        let deep = |i: usize| format!("{i}{}", "/b".repeat(31));
+        let dirs: Vec<String> = (0..MAX_BATCH_DIRS).map(deep).collect();
+        let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        assert_eq!(r.offer(1, Some("f"), 1, 1, &refs), (false, Some("too_many".into())));
+        assert!(std::fs::read_dir(&r.dir).unwrap().next().is_none(), "what was made is removed again");
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn files_that_make_too_many_folders_end_the_batch() {
+        let r = receiver("fx-filedirs");
+        let n = MAX_BATCH_FILES as u32;
+        assert!(r.offer(1, Some("f"), n, n as u64, &[]).0);
+        let mut ended = false;
+        'files: for i in 0..n {
+            let id = FILE_ID_BIT | (i + 1);
+            r.start(i + 1, 1, &format!("{i}/y/z/f"), 1);
+            r.fs.blob_msg(Msg::BlobChunk { id, data: vec![1] }, r.reply.clone());
+            r.fs.blob_msg(Msg::BlobEnd { id }, r.reply.clone());
+            loop {
+                match msg(&r.replies) {
+                    Msg::BlobAck { received: 1, .. } => break,
+                    Msg::FilesCancel { reason: Some(why), .. } => {
+                        assert_eq!(why, "too_many");
+                        ended = true;
+                        break 'files;
+                    }
+                    Msg::BlobCancel { .. } => panic!("refused one file instead of the batch"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(ended, "the folder cap never applied");
+        assert_eq!(final_batch(&r.rx, 5).6, BatchResult::Failed { reason: "too_many".into() });
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn the_other_computer_pausing_is_not_our_own_pause() {
+        let (s, _) = sender("fx-peerpause", |d| (files(d, &[("a", 1)]), false));
+        s.fs.blob_msg(
+            Msg::FilesReply { batch: s.batch, accept: false, reason: Some("paused".into()) },
+            s.reply.clone(),
+        );
+        assert_eq!(final_batch(&s.rx, 3).6, BatchResult::Failed { reason: "peer_paused".into() });
+        rm(&[&s.dir]);
+        let r = receiver("fx-peerpause-recv");
+        assert!(r.offer(1, Some("f"), 1, 1, &[]).0);
+        r.fs.blob_msg(Msg::FilesCancel { batch: 1, reason: Some("paused".into()) }, r.reply.clone());
+        assert_eq!(final_batch(&r.rx, 3).6, BatchResult::Failed { reason: "peer_paused".into() });
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn a_batch_that_ends_with_nothing_received_leaves_no_folder_behind() {
+        let r = receiver("fx-noroot-left");
+        assert!(r.offer(1, Some("f"), 1, 1, &["leer/x"]).0);
+        assert!(r.dir.join("f").is_dir());
+        r.fs.blob_msg(Msg::FilesCancel { batch: 1, reason: None }, r.reply.clone());
+        final_batch(&r.rx, 3);
+        assert!(!r.dir.join("f").exists(), "an empty root and its empty folders go again");
+        // With a file saved the folder stays.
+        assert!(r.offer(2, Some("g"), 1, 1, &[]).0);
+        r.file(1, 2, "a.txt", b"x");
+        r.fs.blob_msg(Msg::FilesCancel { batch: 2, reason: None }, r.reply.clone());
+        final_batch(&r.rx, 3);
+        assert!(r.dir.join("g/a.txt").is_file());
+        // And an empty folder that was sent on purpose stays.
+        assert!(r.offer(3, Some("leer"), 0, 0, &[]).0);
+        r.done(3, 0, 0);
+        final_batch(&r.rx, 3);
+        assert!(r.dir.join("leer").is_dir());
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn the_part_file_of_a_file_in_a_subfolder_lives_at_the_top() {
+        let r = receiver("fx-parttop");
+        assert!(r.offer(1, Some("f"), 1, 10, &[]).0);
+        r.start(2, 1, "sub/deeper/b.bin", 10);
+        r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 2, data: vec![1; 4] }, r.reply.clone());
+        thread::sleep(Duration::from_millis(200));
+        assert!(xfile::temp_path(&r.dir, FILE_ID_BIT | 2).exists());
+        assert!(no_part_files(&r.dir.join("f")), "nothing a restart would never look at");
+        r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 2, data: vec![1; 6] }, r.reply.clone());
+        r.fs.blob_msg(Msg::BlobEnd { id: FILE_ID_BIT | 2 }, r.reply.clone());
+        assert!(matches!(msg(&r.replies), Msg::BlobAck { received: 10, .. }));
+        assert!(r.dir.join("f/sub/deeper/b.bin").is_file());
+        rm(&[&r.dir]);
+    }
+
+    // ---- sending, against a receiver played by hand ----
+
+    struct Send {
+        fs: FileSync,
+        rx: Receiver<Event>,
+        link: Receiver<Msg>,
+        reply: Sender<Msg>,
+        _keep: Receiver<Msg>,
+        dir: PathBuf,
+        batch: u32,
+    }
+
+    /// Sends `paths` and takes the offer off the link.
+    fn sender(name: &str, setup: impl FnOnce(&Path) -> (Vec<PathBuf>, bool)) -> (Send, Msg) {
+        let dir = xfile::test_dir(name);
+        let (ev, rx) = mpsc::channel();
+        let fs = FileSync::new_with(ev, dir.clone());
+        fs.set_side(true);
+        let (paths, folder) = setup(&dir);
+        let (link_tx, link) = mpsc::channel();
+        fs.send_files(paths, folder, Some(link_tx), false);
+        let offer = msg(&link);
+        let Msg::FilesOffer { batch, .. } = &offer else { panic!("{offer:?}") };
+        let batch = *batch;
+        let (reply, _keep) = mpsc::channel();
+        (Send { fs, rx, link, reply, _keep, dir, batch }, offer)
+    }
+
+    impl Send {
+        fn accept(&self) {
+            self.fs.blob_msg(Msg::FilesReply { batch: self.batch, accept: true, reason: None }, self.reply.clone());
+        }
+
+        /// Reads a file off the link, acknowledging it like a receiver; the last
+        /// acknowledgement goes out only if `confirm`. Returns `(id, path, data)`.
+        fn take_file(&self, confirm: bool) -> (u32, String, Vec<u8>) {
+            let Msg::BlobStart { id, kind, len } = msg(&self.link) else { panic!("no start") };
+            let BlobKind::File { batch, path } = kind else { panic!("not a file") };
+            assert_eq!(batch, self.batch);
+            let mut data = Vec::new();
+            loop {
+                match msg(&self.link) {
+                    Msg::BlobChunk { data: d, .. } => {
+                        data.extend_from_slice(&d);
+                        // Like a receiver, the last chunk is not acknowledged until saved.
+                        if (data.len() as u64) < len {
+                            let ack = Msg::BlobAck { id, received: data.len() as u64 };
+                            self.fs.blob_msg(ack, self.reply.clone());
+                        }
+                    }
+                    Msg::BlobEnd { .. } => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert_eq!(data.len() as u64, len);
+            if confirm {
+                self.fs.blob_msg(Msg::BlobAck { id, received: len }, self.reply.clone());
+            }
+            (id, path, data)
+        }
+    }
+
+    fn files(dir: &Path, rels: &[(&str, usize)]) -> Vec<PathBuf> {
+        rels.iter().map(|(r, n)| write_file(dir, r, *n)).collect()
+    }
+
+    #[test]
+    fn the_offer_describes_the_batch() {
+        let (s, offer) =
+            sender("fx-offer-send", |d| (vec![write_file(d, "f/b.txt", 3), write_file(d, "f/sub/a.txt", 4)], false));
+        let Msg::FilesOffer { root, count, total, empty_dirs, .. } = offer else { unreachable!() };
+        assert_eq!((root, count, total, empty_dirs.len()), (None, 2, 7, 0));
+        rm(&[&s.dir]);
+        let (s, offer) = sender("fx-offer-folder", |d| {
+            write_file(d, "사진/a.jpg", 3);
+            std::fs::create_dir_all(d.join("사진/빈")).unwrap();
+            (vec![d.join("사진")], true)
+        });
+        let Msg::FilesOffer { root, count, total, empty_dirs, .. } = offer else { unreachable!() };
+        assert_eq!((root.as_deref(), count, total, empty_dirs), (Some("사진"), 1, 3, vec!["빈".to_string()]));
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn files_go_one_after_another_and_the_batch_ends_with_files_done() {
+        let (s, _) = sender("fx-queue", |d| (files(d, &[("a.bin", 40 * BLOB_CHUNK + 5), ("b.bin", 3)]), false));
+        s.accept();
+        let (_, p1, d1) = s.take_file(true);
+        let (_, p2, d2) = s.take_file(true);
+        assert_eq!((p1.as_str(), d1.len(), p2.as_str(), d2.len()), ("a.bin", 40 * BLOB_CHUNK + 5, "b.bin", 3));
+        assert!(matches!(msg(&s.link), Msg::FilesDone { sent: 2, failed: 0, .. }));
+        let (dir, name, folder, count, ok, failed, result) = final_batch(&s.rx, 3);
+        assert_eq!((dir, name.as_str(), folder, count, ok, failed), (FileDir::Send, "a.bin", false, 2, 2, 0));
+        assert_eq!(result, BatchResult::Done { path: None });
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn progress_carries_the_position_in_the_batch() {
+        let (s, _) = sender("fx-sendprogress", |d| (files(d, &[("a", 10), ("b", 10)]), false));
+        s.accept();
+        s.take_file(true);
+        s.take_file(true);
+        let evs = file_events(&s.rx, 300);
+        assert!(evs.iter().any(|e| e.1 == "a" && e.3 == 1 && e.4 == 2), "{evs:?}");
+        assert!(evs.iter().any(|e| e.1 == "b" && e.3 == 2 && e.4 == 2), "{evs:?}");
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn a_refused_offer_reports_the_reason() {
+        let (s, _) = sender("fx-refused", |d| (files(d, &[("a", 1)]), false));
+        s.fs.blob_msg(Msg::FilesReply { batch: s.batch, accept: false, reason: Some("busy".into()) }, s.reply.clone());
+        let (.., result) = final_batch(&s.rx, 3);
+        assert_eq!(result, BatchResult::Failed { reason: "busy".into() });
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn no_answer_to_the_offer_times_out() {
+        let dir = xfile::test_dir("fx-noreply");
+        let (ev, rx) = mpsc::channel();
+        let fs = FileSync::new_with_timeouts(ev, dir.clone(), BATCH_IDLE, Duration::from_millis(300));
+        let (link_tx, link) = mpsc::channel();
+        fs.send_files(vec![write_file(&dir, "a", 1)], false, Some(link_tx), false);
+        assert!(matches!(msg(&link), Msg::FilesOffer { .. }));
+        let (.., result) = final_batch(&rx, 3);
+        assert_eq!(result, BatchResult::Failed { reason: "timeout".into() });
+        assert!(
+            matches!(msg(&link), Msg::FilesCancel { reason: Some(r), .. } if r == "timeout"),
+            "the receiver is told why"
+        );
+        rm(&[&dir]);
+    }
+
+    #[test]
+    fn scan_errors_are_reported_without_an_offer() {
+        let dir = xfile::test_dir("fx-scanerr");
+        let (ev, rx) = mpsc::channel();
+        let fs = FileSync::new_with(ev, dir.clone());
+        let (link_tx, link) = mpsc::channel();
+        let big = dir.join("big.bin");
+        std::fs::File::create(&big).unwrap().set_len(MAX_FILE + 1).unwrap(); // sparse
+        let jobs = [(vec![big], false), (vec![dir.join("nope")], false), (vec![dir.join("big.bin")], true)];
+        let reasons: Vec<_> = jobs
+            .into_iter()
+            .map(|(paths, folder)| {
+                fs.send_files(paths, folder, Some(link_tx.clone()), false); // one at a time: a scan is a batch
+                match final_batch(&rx, 3).6 {
+                    BatchResult::Failed { reason } => reason,
+                    other => panic!("{other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(reasons, ["too_large", "unreadable", "unreadable"]);
+        assert!(link.try_recv().is_err(), "nothing was offered");
+        rm(&[&dir]);
+    }
+
+    #[test]
+    fn no_link_and_pause_are_reported() {
+        let dir = xfile::test_dir("fx-reasons");
+        let (ev, rx) = mpsc::channel();
+        let fs = FileSync::new_with(ev, dir.clone());
+        let (link, _keep) = mpsc::channel();
+        let f = write_file(&dir, "a.txt", 10);
+        fs.send_files(vec![f.clone()], false, None, false);
+        fs.send_files(vec![f], false, Some(link), true);
+        let reasons: Vec<_> = (0..2)
+            .map(|_| match final_batch(&rx, 3).6 {
+                BatchResult::Failed { reason } => reason,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(reasons, ["not_connected", "paused"]);
+        rm(&[&dir]);
+    }
+
+    #[test]
+    fn a_second_send_while_a_batch_runs_is_busy() {
+        let (s, _) = sender("fx-busy-send", |d| (files(d, &[("a", BLOB_CHUNK * 10)]), false));
+        let (l2, _keep) = mpsc::channel();
+        s.fs.send_files(files(&s.dir, &[("b", 1)]), false, Some(l2), false);
+        let (.., result) = final_batch(&s.rx, 3);
+        assert_eq!(result, BatchResult::Failed { reason: "busy".into() });
+        rm(&[&s.dir]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_counts_as_a_failure_of_the_batch() {
+        use std::os::unix::fs::PermissionsExt;
+        let (s, _) = sender("fx-unreadable-dir", |d| {
+            write_file(d, "f/a.txt", 3);
+            std::fs::create_dir_all(d.join("f/locked")).unwrap();
+            std::fs::set_permissions(d.join("f/locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+            (vec![d.join("f")], true)
+        });
+        s.accept();
+        s.take_file(true);
+        let done = msg(&s.link);
+        assert!(matches!(done, Msg::FilesDone { sent: 1, .. }), "{done:?}");
+        let (_, _, _, count, ok, failed, _) = final_batch(&s.rx, 3);
+        assert_eq!((count, ok, failed), (2, 1, 1), "the folder is one thing that did not go");
+        std::fs::set_permissions(s.dir.join("f/locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn scanning_happens_off_the_worker_and_a_cancel_during_it_wins() {
+        let dir = xfile::test_dir("fx-scan-cancel");
+        let (ev, events) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let mut w = Worker::new(ev, dir.clone(), BATCH_IDLE, OFFER_REPLY, tx);
+        let (link, sent) = mpsc::channel();
+        w.start_send(files(&dir, &[("a", 1)]), false, Some(link.clone()), false);
+        w.start_send(files(&dir, &[("b", 1)]), false, Some(link.clone()), false);
+        let (.., second) = final_batch(&events, 3);
+        assert_eq!(second, BatchResult::Failed { reason: "busy".into() }, "a scan in progress is a batch");
+        w.abort("cancelled");
+        let (.., cancelled) = final_batch(&events, 3);
+        assert_eq!(cancelled, BatchResult::Cancelled);
+        let scanned = rx.recv_timeout(Duration::from_secs(3)).expect("the scan result");
+        w.handle(scanned);
+        assert!(sent.try_recv().is_err(), "nothing is offered for a cancelled batch");
+        assert!(w.send.is_none());
+        rm(&[&dir]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_is_skipped_and_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        let (s, _) = sender("fx-unreadable", |d| {
+            let v = files(d, &[("a", 3), ("b", 3), ("c", 3)]);
+            std::fs::set_permissions(&v[1], std::fs::Permissions::from_mode(0o000)).unwrap();
+            (v, false)
+        });
+        if std::fs::File::open(s.dir.join("b")).is_ok() {
+            return; // running as root: permissions do not apply
+        }
+        s.accept();
+        assert_eq!(s.take_file(true).1, "a");
+        assert_eq!(s.take_file(true).1, "c");
+        assert!(matches!(msg(&s.link), Msg::FilesDone { sent: 2, failed: 1, .. }));
+        let (.., count, ok, failed, _) = final_batch(&s.rx, 3);
+        assert_eq!((count, ok, failed), (3, 2, 1));
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn a_file_the_receiver_drops_is_skipped_and_the_rest_go_on() {
+        let (s, _) = sender("fx-dropped", |d| (files(d, &[("a", 5 * BLOB_CHUNK), ("b", 3)]), false));
+        s.accept();
+        let Msg::BlobStart { id, .. } = msg(&s.link) else { panic!() };
+        s.fs.blob_msg(Msg::BlobCancel { id }, s.reply.clone());
+        // Drain what the first sender thread already put on the link, up to the next start.
+        let next = loop {
+            match msg(&s.link) {
+                Msg::BlobStart { id: i, kind: BlobKind::File { path, .. }, .. } => break (i, path),
+                Msg::BlobChunk { .. } | Msg::BlobCancel { .. } | Msg::BlobEnd { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(next.1, "b");
+        loop {
+            // (Leftovers of the first file's sender thread may still arrive: other ids.)
+            match msg(&s.link) {
+                Msg::BlobChunk { .. } | Msg::BlobCancel { .. } => {}
+                Msg::BlobEnd { id } if id == next.0 => break,
+                Msg::BlobEnd { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        s.fs.blob_msg(Msg::BlobAck { id: next.0, received: 3 }, s.reply.clone());
+        // (The first sender thread's own BlobCancel may still arrive.)
+        let done = loop {
+            match msg(&s.link) {
+                Msg::BlobCancel { .. } | Msg::BlobChunk { .. } | Msg::BlobEnd { .. } => {}
+                other => break other,
+            }
+        };
+        assert!(matches!(done, Msg::FilesDone { sent: 1, failed: 1, .. }), "{done:?}");
+        let (.., ok, failed, _) = final_batch(&s.rx, 3);
+        assert_eq!((ok, failed), (1, 1));
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn a_file_is_sent_only_when_the_receiver_confirmed_all_of_it() {
+        let (s, _) = sender("fx-confirm", |d| (files(d, &[("a", 3 * BLOB_CHUNK)]), false));
+        s.accept();
+        let (id, _, data) = s.take_file(false);
+        assert!(no_batch_within(&s.rx, 700), "nothing is final before the receiver says so");
+        s.fs.blob_msg(Msg::BlobAck { id, received: data.len() as u64 }, s.reply.clone());
+        assert!(matches!(msg(&s.link), Msg::FilesDone { sent: 1, .. }));
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn a_cancel_after_the_end_is_not_counted_as_sent() {
+        let (s, _) = sender("fx-late-cancel", |d| (files(d, &[("a", 3 * BLOB_CHUNK)]), false));
+        s.accept();
+        let (id, ..) = s.take_file(false);
+        thread::sleep(Duration::from_millis(400)); // longer than a tick
+        s.fs.blob_msg(Msg::BlobCancel { id }, s.reply.clone());
+        assert!(matches!(msg(&s.link), Msg::FilesDone { sent: 0, failed: 1, .. }));
+        let (.., ok, failed, _) = final_batch(&s.rx, 3);
+        assert_eq!((ok, failed), (0, 1));
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn an_empty_file_waits_for_the_confirmation_too() {
+        let (s, _) = sender("fx-empty-confirm", |d| (files(d, &[("e", 0)]), false));
+        s.accept();
+        let (id, _, data) = s.take_file(false);
+        assert!(data.is_empty());
+        assert!(no_batch_within(&s.rx, 600));
+        s.fs.blob_msg(Msg::BlobAck { id, received: 0 }, s.reply.clone());
+        assert!(matches!(msg(&s.link), Msg::FilesDone { sent: 1, .. }));
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn the_receiver_cancelling_the_batch_ends_our_send() {
+        let (s, _) = sender("fx-peercancel", |d| (files(d, &[("a", 10 * BLOB_CHUNK)]), false));
+        s.accept();
+        msg(&s.link); // BlobStart
+        s.fs.blob_msg(Msg::FilesCancel { batch: s.batch, reason: None }, s.reply.clone());
+        let (.., result) = final_batch(&s.rx, 3);
+        assert_eq!(result, BatchResult::Cancelled);
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn abort_cancels_both_directions_and_tells_the_peer() {
+        let dir = xfile::test_dir("fx-abort");
+        let (ev, rx) = mpsc::channel();
+        let fs = FileSync::new_with(ev, dir.clone());
+        fs.set_side(true);
+        let (reply, replies) = mpsc::channel();
+        fs.blob_msg(
+            Msg::FilesOffer { batch: 5, root: Some("in".into()), count: 1, total: 100, empty_dirs: vec![] },
+            reply.clone(),
+        );
+        assert!(matches!(msg(&replies), Msg::FilesReply { accept: true, .. }));
+        let id = FILE_ID_BIT | 5;
+        let kind = BlobKind::File { batch: 5, path: "in.bin".into() };
+        fs.blob_msg(Msg::BlobStart { id, kind, len: 100 }, reply.clone());
+        fs.blob_msg(Msg::BlobChunk { id, data: vec![1; 10] }, reply);
+        let (link, link_rx) = mpsc::channel();
+        fs.send_files(files(&dir, &[("out.bin", 10 * BLOB_CHUNK)]), false, Some(link), false);
+        assert!(matches!(msg(&link_rx), Msg::FilesOffer { .. }));
+        thread::sleep(Duration::from_millis(200));
+        fs.abort("paused");
+        let mut results = Vec::new();
+        while results.len() < 2 {
+            let (d, _, _, _, _, _, r) = final_batch(&rx, 3);
+            results.push((d, r));
+        }
+        let paused = BatchResult::Failed { reason: "paused".into() };
+        assert!(
+            results.contains(&(FileDir::Send, paused.clone())) && results.contains(&(FileDir::Recv, paused)),
+            "{results:?}"
+        );
+        let mut told_receiver = false;
+        while let Ok(m) = replies.try_recv() {
+            told_receiver |= matches!(m, Msg::BlobCancel { .. } | Msg::FilesCancel { batch: 5, .. });
+        }
+        assert!(told_receiver);
+        let mut told_sender = false;
+        while let Ok(m) = link_rx.try_recv() {
+            told_sender |= matches!(m, Msg::FilesCancel { .. });
+        }
+        assert!(told_sender);
+        assert!(no_part_files(&dir));
+        rm(&[&dir]);
+    }
+
+    #[test]
+    fn the_two_sides_use_different_ids_for_their_files_and_batches() {
+        let (da, db) = (xfile::test_dir("fx-ids-a"), xfile::test_dir("fx-ids-b"));
+        let ((ea, _ra), (eb, _rb)) = (mpsc::channel(), mpsc::channel());
+        let (a, b) = (FileSync::new_with(ea, da.clone()), FileSync::new_with(eb, db.clone()));
+        a.set_side(true);
+        b.set_side(false);
+        let ((la, lra), (lb, lrb)) = (mpsc::channel(), mpsc::channel());
+        a.send_files(files(&da, &[("x", 10)]), false, Some(la), false);
+        b.send_files(files(&db, &[("x", 10)]), false, Some(lb), false);
+        let (Msg::FilesOffer { batch: ba, .. }, Msg::FilesOffer { batch: bb, .. }) = (msg(&lra), msg(&lrb)) else {
+            panic!("no offer")
+        };
+        assert_ne!(ba, bb, "the first batch of each side must not share an id");
+        let (r1, r2) = (mpsc::channel().0, mpsc::channel().0);
+        a.blob_msg(Msg::FilesReply { batch: ba, accept: true, reason: None }, r1);
+        b.blob_msg(Msg::FilesReply { batch: bb, accept: true, reason: None }, r2);
+        let (Msg::BlobStart { id: ia, .. }, Msg::BlobStart { id: ib, .. }) = (msg(&lra), msg(&lrb)) else {
+            panic!("no start")
+        };
+        assert!(is_file_id(ia) && is_file_id(ib));
+        assert_ne!(ia, ib, "the first file of each side must not share an id");
+        rm(&[&da, &db]);
+    }
+
+    #[test]
+    fn a_failure_the_peer_ends_the_batch_with_is_not_shown_as_a_cancel() {
+        let r = receiver("fx-cancel-reason");
+        assert!(r.offer(1, Some("f"), 1, 1, &[]).0);
+        r.fs.blob_msg(Msg::FilesCancel { batch: 1, reason: Some("timeout".into()) }, r.reply.clone());
+        assert_eq!(final_batch(&r.rx, 3).6, BatchResult::Failed { reason: "timeout".into() });
+        assert!(r.offer(2, Some("g"), 1, 1, &[]).0);
+        r.fs.blob_msg(Msg::FilesCancel { batch: 2, reason: Some("cancelled".into()) }, r.reply.clone());
+        assert_eq!(final_batch(&r.rx, 3).6, BatchResult::Cancelled, "the user's own cancel stays one");
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn an_abort_for_a_lost_connection_is_a_failure_and_tells_the_peer_why() {
+        let (s, _) = sender("fx-lost", |d| (files(d, &[("a", 10 * BLOB_CHUNK)]), false));
+        s.accept();
+        msg(&s.link); // BlobStart
+        s.fs.abort("not_connected");
+        let (.., result) = final_batch(&s.rx, 3);
+        assert_eq!(result, BatchResult::Failed { reason: "not_connected".into() });
+        let mut why = None;
+        while let Ok(m) = s.link.try_recv() {
+            if let Msg::FilesCancel { reason, .. } = m {
+                why = reason;
+            }
+        }
+        assert_eq!(why.as_deref(), Some("not_connected"));
+        rm(&[&s.dir]);
+    }
+
+    #[test]
+    fn a_file_that_shrinks_while_it_is_sent_is_skipped_and_the_batch_goes_on() {
+        let (s, _) = sender("fx-shrink", |d| (files(d, &[("a", 3000 * BLOB_CHUNK), ("b", 3)]), false));
+        s.accept();
+        let Msg::BlobStart { id, .. } = msg(&s.link) else { panic!("no start") };
+        std::fs::OpenOptions::new().write(true).open(s.dir.join("a")).unwrap().set_len(2 * BLOB_CHUNK as u64).unwrap();
+        // Acknowledge like a receiver until the sender gives up on the file.
+        let mut got = 0u64;
+        let next = loop {
+            match msg(&s.link) {
+                Msg::BlobChunk { id: i, data } if i == id => {
+                    got += data.len() as u64;
+                    s.fs.blob_msg(Msg::BlobAck { id, received: got }, s.reply.clone());
+                }
+                Msg::BlobCancel { .. } => {}
+                Msg::BlobStart { id: i, kind: BlobKind::File { path, .. }, .. } => break (i, path),
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(next.1, "b", "the next file follows, the batch is not over");
+        loop {
+            match msg(&s.link) {
+                Msg::BlobChunk { .. } => {}
+                Msg::BlobEnd { .. } => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        s.fs.blob_msg(Msg::BlobAck { id: next.0, received: 3 }, s.reply.clone());
+        assert!(matches!(msg(&s.link), Msg::FilesDone { sent: 1, failed: 1, .. }));
+        rm(&[&s.dir]);
+    }
+
+    // ---- both ends together ----
+
+    #[test]
+    fn two_workers_transfer_one_file_end_to_end() {
+        let (da, db) = (xfile::test_dir("fx-a"), xfile::test_dir("fx-b"));
+        let p = connected(&da, &db);
+        let src = write_file(&da, "문서.bin", 40 * BLOB_CHUNK + 123);
+        p.a.send_files(vec![src.clone()], false, Some(p.a_to_b.clone()), false);
+        let sent = final_batch(&p.ra, 10);
+        assert_eq!((sent.0, sent.1.as_str(), sent.3, sent.4, sent.5), (FileDir::Send, "문서.bin", 1, 1, 0));
+        let got = final_batch(&p.rb, 10);
+        assert_eq!((got.0, got.1.as_str(), got.2, got.4), (FileDir::Recv, "문서.bin", false, 1));
+        let BatchResult::Done { path: Some(path) } = got.6 else { panic!("{:?}", got.6) };
+        assert_eq!(std::fs::read(path).unwrap(), std::fs::read(&src).unwrap());
+        assert!(no_part_files(&db));
+        rm(&[&da, &db]);
+    }
+
+    #[test]
+    fn an_empty_file_is_sent() {
+        let (da, db) = (xfile::test_dir("fx-empty-a"), xfile::test_dir("fx-empty-b"));
+        let p = connected(&da, &db);
+        p.a.send_files(vec![write_file(&da, "e.txt", 0)], false, Some(p.a_to_b.clone()), false);
+        assert_eq!(final_batch(&p.ra, 5).4, 1);
+        assert_eq!(final_batch(&p.rb, 5).4, 1);
+        assert_eq!(std::fs::metadata(db.join("e.txt")).unwrap().len(), 0);
+        rm(&[&da, &db]);
+    }
+
+    #[test]
+    fn several_files_arrive_with_their_names_and_counts() {
+        let (da, db) = (xfile::test_dir("fx-many-a"), xfile::test_dir("fx-many-b"));
+        let p = connected(&da, &db);
+        let v = files(&da, &[("one.txt", 10), ("two.bin", 5 * BLOB_CHUNK), ("three.dat", 0)]);
+        p.a.send_files(v, false, Some(p.a_to_b.clone()), false);
+        let got = final_batch(&p.rb, 10);
+        assert_eq!((got.1.as_str(), got.3, got.4, got.5), ("one.txt", 3, 3, 0));
+        assert_eq!(got.6, BatchResult::Done { path: Some(db.to_string_lossy().into_owned()) });
+        for (n, len) in [("one.txt", 10), ("two.bin", 5 * BLOB_CHUNK), ("three.dat", 0)] {
+            assert_eq!(std::fs::metadata(db.join(n)).unwrap().len(), len as u64);
+        }
+        assert_eq!(final_batch(&p.ra, 10).4, 3);
+        rm(&[&da, &db]);
+    }
+
+    #[test]
+    fn a_folder_arrives_with_its_structure_and_empty_folders() {
+        let (da, db) = (xfile::test_dir("fx-folder-a"), xfile::test_dir("fx-folder-b"));
+        let p = connected(&da, &db);
+        write_file(&da, "사진/a.jpg", 3 * BLOB_CHUNK);
+        write_file(&da, "사진/2024/b.jpg", 7);
+        write_file(&da, "사진/.DS_Store", 7);
+        std::fs::create_dir_all(da.join("사진/빈 폴더/안쪽")).unwrap();
+        p.a.send_files(vec![da.join("사진")], true, Some(p.a_to_b.clone()), false);
+        let got = final_batch(&p.rb, 10);
+        assert_eq!((got.1.as_str(), got.2, got.3, got.4, got.5), ("사진", true, 2, 2, 0));
+        assert_eq!(got.6, BatchResult::Done { path: Some(db.join("사진").to_string_lossy().into_owned()) });
+        assert_eq!(std::fs::metadata(db.join("사진/a.jpg")).unwrap().len(), 3 * BLOB_CHUNK as u64);
+        assert!(db.join("사진/2024/b.jpg").is_file());
+        assert!(db.join("사진/빈 폴더/안쪽").is_dir());
+        assert!(!db.join("사진/.DS_Store").exists());
+        assert!(no_part_files(&db));
+        let sent = final_batch(&p.ra, 10);
+        assert_eq!((sent.2, sent.4), (true, 2));
+        rm(&[&da, &db]);
+    }
+
+    #[test]
+    fn a_folder_whose_name_is_taken_arrives_as_name_1() {
+        let (da, db) = (xfile::test_dir("fx-clash-a"), xfile::test_dir("fx-clash-b"));
+        let p = connected(&da, &db);
+        std::fs::create_dir_all(db.join("f")).unwrap();
+        write_file(&da, "f/a.txt", 3);
+        p.a.send_files(vec![da.join("f")], true, Some(p.a_to_b.clone()), false);
+        final_batch(&p.rb, 10);
+        assert!(db.join("f (1)/a.txt").is_file());
+        assert!(std::fs::read_dir(db.join("f")).unwrap().next().is_none(), "the existing folder is untouched");
+        rm(&[&da, &db]);
+    }
+
+    #[test]
+    fn files_sent_both_ways_at_once_both_arrive() {
+        let (da, db) = (xfile::test_dir("fx-both-a"), xfile::test_dir("fx-both-b"));
+        let p = connected(&da, &db);
+        p.a.send_files(files(&da, &[("from-a.bin", 20 * BLOB_CHUNK)]), false, Some(p.a_to_b.clone()), false);
+        p.b.send_files(files(&db, &[("from-b.bin", 20 * BLOB_CHUNK)]), false, Some(p.b_to_a.clone()), false);
+        for rx in [&p.ra, &p.rb] {
+            for _ in 0..2 {
+                let (_, _, _, _, ok, _, result) = final_batch(rx, 10);
+                assert_eq!(ok, 1);
+                assert!(matches!(result, BatchResult::Done { .. }));
+            }
+        }
+        assert!(db.join("from-a.bin").is_file() && da.join("from-b.bin").is_file());
+        rm(&[&da, &db]);
+    }
+
+    #[test]
+    fn cancel_stops_both_ends_and_leaves_no_part_files_and_the_next_batch_works() {
+        let (da, db) = (xfile::test_dir("fx-cancel-a"), xfile::test_dir("fx-cancel-b"));
+        let p = connected_slow(&da, &db, Duration::from_millis(3));
+        p.a.send_files(files(&da, &[("big.bin", 300 * BLOB_CHUNK)]), false, Some(p.a_to_b.clone()), false);
+        thread::sleep(Duration::from_millis(200));
+        p.a.cancel();
+        assert_eq!(final_batch(&p.ra, 5).6, BatchResult::Cancelled);
+        assert_eq!(final_batch(&p.rb, 5).6, BatchResult::Cancelled);
+        assert!(no_part_files(&db));
+        p.a.send_files(files(&da, &[("small.txt", 5)]), false, Some(p.a_to_b.clone()), false);
+        assert!(matches!(final_batch(&p.ra, 10).6, BatchResult::Done { .. }));
+        assert!(db.join("small.txt").is_file());
+        rm(&[&da, &db]);
+    }
+
+    #[test]
+    fn the_receiver_can_cancel_too() {
+        let (da, db) = (xfile::test_dir("fx-rcancel-a"), xfile::test_dir("fx-rcancel-b"));
+        let p = connected_slow(&da, &db, Duration::from_millis(3));
+        p.a.send_files(files(&da, &[("big.bin", 300 * BLOB_CHUNK)]), false, Some(p.a_to_b.clone()), false);
+        thread::sleep(Duration::from_millis(200));
+        p.b.cancel();
+        assert_eq!(final_batch(&p.rb, 5).6, BatchResult::Cancelled);
+        assert_eq!(final_batch(&p.ra, 5).6, BatchResult::Cancelled);
+        assert!(no_part_files(&db));
+        rm(&[&da, &db]);
+    }
+
+    #[test]
+    fn pausing_the_sender_ends_the_batch_on_both_ends() {
+        let (da, db) = (xfile::test_dir("fx-pause-a"), xfile::test_dir("fx-pause-b"));
+        let p = connected_slow(&da, &db, Duration::from_millis(3));
+        p.a.send_files(files(&da, &[("big.bin", 300 * BLOB_CHUNK)]), false, Some(p.a_to_b.clone()), false);
+        thread::sleep(Duration::from_millis(200));
+        p.a.abort("paused");
+        assert_eq!(final_batch(&p.ra, 5).6, BatchResult::Failed { reason: "paused".into() });
+        assert_eq!(final_batch(&p.rb, 5).6, BatchResult::Failed { reason: "peer_paused".into() }, "told why");
+        assert!(no_part_files(&db));
+        rm(&[&da, &db]);
     }
 }
