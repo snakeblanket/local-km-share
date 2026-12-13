@@ -841,7 +841,8 @@ mod tests {
     }
 
     fn msg(rx: &Receiver<Msg>) -> Msg {
-        rx.recv_timeout(Duration::from_secs(3)).expect("no message")
+        // Generous: making 10,000 folders (the folder-cap tests) takes a while on a Windows runner.
+        rx.recv_timeout(Duration::from_secs(30)).expect("no message")
     }
 
     /// Two workers joined by a pair of channels, like the two ends of a session; `a_to_b` and
