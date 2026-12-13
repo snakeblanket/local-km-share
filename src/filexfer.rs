@@ -331,6 +331,7 @@ impl Worker {
             count,
             total: scan.total,
             empty_dirs: scan.empty_dirs,
+            clip: false,
         });
         let first = scan.items.first().map(|i| last_component(&i.rel)).unwrap_or_default();
         let _ = self.events.send(file_event(
@@ -477,8 +478,8 @@ impl Worker {
                 let outcome = self.receiver.on_end(id);
                 self.answer(id, outcome, reply);
             }
-            Msg::FilesOffer { batch, root, count, total, empty_dirs } => {
-                self.on_offer(batch, root, count, total, empty_dirs, reply)
+            Msg::FilesOffer { batch, root, count, total, empty_dirs, clip } => {
+                self.on_offer(batch, root, count, total, empty_dirs, clip, reply)
             }
             Msg::FilesReply { batch, accept, reason } => {
                 let waiting = self.send.as_ref().is_some_and(|b| b.id == batch && b.offered_at.is_some());
@@ -523,6 +524,7 @@ impl Worker {
         count: u32,
         total: u64,
         empty_dirs: Vec<String>,
+        _clip: bool,
         reply: &Sender<Msg>,
     ) {
         let answer = |accept: bool, reason: Option<&str>| {
@@ -925,6 +927,7 @@ mod tests {
                     count,
                     total,
                     empty_dirs: empty.iter().map(|s| s.to_string()).collect(),
+                    clip: false,
                 },
                 self.reply.clone(),
             );
@@ -1188,7 +1191,7 @@ mod tests {
         let fs = FileSync::new_with_timeouts(ev, dir.clone(), Duration::from_millis(400), OFFER_REPLY);
         let (reply, replies) = mpsc::channel();
         fs.blob_msg(
-            Msg::FilesOffer { batch: 1, root: Some("f".into()), count: 1, total: 1, empty_dirs: vec![] },
+            Msg::FilesOffer { batch: 1, root: Some("f".into()), count: 1, total: 1, empty_dirs: vec![], clip: false },
             reply.clone(),
         );
         assert!(matches!(msg(&replies), Msg::FilesReply { accept: true, .. }));
@@ -1197,7 +1200,7 @@ mod tests {
         assert!(matches!(msg(&replies), Msg::FilesCancel { batch: 1, reason: Some(r) } if r == "timeout"));
         // The next batch can come in.
         fs.blob_msg(
-            Msg::FilesOffer { batch: 2, root: Some("g".into()), count: 1, total: 1, empty_dirs: vec![] },
+            Msg::FilesOffer { batch: 2, root: Some("g".into()), count: 1, total: 1, empty_dirs: vec![], clip: false },
             reply,
         );
         assert!(matches!(msg(&replies), Msg::FilesReply { accept: true, .. }));
@@ -1261,7 +1264,10 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         assert!(stale.exists(), "the folder is not read before a batch comes");
         let (reply, replies) = mpsc::channel();
-        fs.blob_msg(Msg::FilesOffer { batch: 1, root: None, count: 1, total: 1, empty_dirs: vec![] }, reply);
+        fs.blob_msg(
+            Msg::FilesOffer { batch: 1, root: None, count: 1, total: 1, empty_dirs: vec![], clip: false },
+            reply,
+        );
         assert!(matches!(msg(&replies), Msg::FilesReply { accept: true, .. }));
         assert!(!stale.exists());
         rm(&[&dir]);
@@ -1723,7 +1729,14 @@ mod tests {
         fs.set_side(true);
         let (reply, replies) = mpsc::channel();
         fs.blob_msg(
-            Msg::FilesOffer { batch: 5, root: Some("in".into()), count: 1, total: 100, empty_dirs: vec![] },
+            Msg::FilesOffer {
+                batch: 5,
+                root: Some("in".into()),
+                count: 1,
+                total: 100,
+                empty_dirs: vec![],
+                clip: false,
+            },
             reply.clone(),
         );
         assert!(matches!(msg(&replies), Msg::FilesReply { accept: true, .. }));
