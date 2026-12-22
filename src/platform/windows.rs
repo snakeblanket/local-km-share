@@ -2,10 +2,13 @@
 
 use crate::input::{Button, HookHandler, RawEvent, Rect};
 use crate::keymap::{hook_vk, win_key};
-use anyhow::Result;
+use crate::win::desktop;
+use anyhow::{bail, Result};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 use ::windows::core::BOOL;
 use ::windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, RECT, WPARAM};
@@ -20,9 +23,10 @@ use ::windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, GetSystemMetrics, SetCursorPos, SetProcessDPIAware,
-    SetWindowsHookExW, TranslateMessage, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
-    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    CallNextHookEx, DispatchMessageW, GetMessageW, GetSystemMetrics, PeekMessageW, SetCursorPos, SetProcessDPIAware,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    WH_KEYBOARD_LL, WH_MOUSE_LL,
 };
 
 const WM_KEYDOWN: u32 = 0x0100;
@@ -136,9 +140,7 @@ pub fn screens() -> Vec<Rect> {
 }
 
 pub fn set_cursor_pos(x: i32, y: i32) {
-    unsafe {
-        let _ = SetCursorPos(x, y);
-    }
+    on_input_desktop(|| unsafe { SetCursorPos(x, y).is_ok() });
     LAST_X.store(x, Ordering::SeqCst);
     LAST_Y.store(y, Ordering::SeqCst);
 }
@@ -227,22 +229,97 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-/// Installs the global hooks and runs the message loop on the calling thread (blocks).
-pub fn run_hook(handler: Arc<dyn HookHandler>) -> Result<()> {
-    let _ = HANDLER.set(handler);
-    boost_thread_priority();
+/// Both global hooks, removed on drop.
+struct Hooks(Vec<HHOOK>);
+
+impl Hooks {
+    /// Installs them for the calling thread, which must then pump messages.
+    fn install() -> Result<Hooks> {
+        unsafe {
+            let inst = HINSTANCE(GetModuleHandleW(None)?.0);
+            let mut hooks = Hooks(vec![SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(inst), 0)?]);
+            hooks.0.push(SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(inst), 0)?);
+            Ok(hooks)
+        }
+    }
+}
+
+impl Drop for Hooks {
+    fn drop(&mut self) {
+        for hook in self.0.drain(..) {
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        }
+    }
+}
+
+/// Dispatches messages (which runs the hook callbacks) until `WM_QUIT`.
+fn pump_messages() {
+    let mut msg = MSG::default();
     unsafe {
-        let _ = SetProcessDPIAware();
-        let hmod = GetModuleHandleW(None)?;
-        let inst = HINSTANCE(hmod.0);
-        let _mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(inst), 0)?;
-        let _kbd = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(inst), 0)?;
-        let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
+}
+
+/// Installs the global hooks and runs the message loop (blocks): on the calling thread, or, when
+/// following the input desktop, on a new thread per desktop.
+pub fn run_hook(handler: Arc<dyn HookHandler>) -> Result<()> {
+    let _ = HANDLER.set(handler.clone());
+    unsafe {
+        let _ = SetProcessDPIAware();
+    }
+    if desktop::following() {
+        return follow_desktops(handler.as_ref());
+    }
+    boost_thread_priority();
+    let _hooks = Hooks::install()?;
+    pump_messages();
+    Ok(())
+}
+
+/// A thread with hooks cannot move to another desktop, so every desktop gets its own.
+fn follow_desktops(handler: &dyn HookHandler) -> Result<()> {
+    let mut seen = desktop::generation();
+    let mut failing = false;
+    loop {
+        let round = thread::Builder::new().name("hook".into()).spawn(hooked_round)?;
+        let error = match round.join() {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(format!("{e:#}")),
+            Err(_) => Some("the hook thread panicked".into()),
+        };
+        if let Some(e) = &error {
+            if !failing {
+                log::warn!("input hooks not installed, retrying: {e}");
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        failing = error.is_some();
+        let now = desktop::generation();
+        if now != seen {
+            seen = now;
+            handler.on_desktop_changed();
+        }
+    }
+}
+
+/// Hooks the current input desktop until the watcher ends the round with `WM_QUIT`.
+fn hooked_round() -> Result<()> {
+    boost_thread_priority();
+    if !desktop::attach_current_thread() {
+        bail!("cannot attach to the input desktop");
+    }
+    // Creates the message queue, which must exist before the watcher can post to it.
+    unsafe {
+        let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+    }
+    let _registered = desktop::register_hook_thread();
+    let _hooks = Hooks::install()?; // dropped first: unhooked before unregistering
+    pump_messages();
     Ok(())
 }
 
@@ -336,7 +413,16 @@ fn mouse_input(flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
 }
 
 fn send(inputs: &[INPUT]) {
-    unsafe {
-        SendInput(inputs, size_of::<INPUT>() as i32);
+    on_input_desktop(|| unsafe { SendInput(inputs, size_of::<INPUT>() as i32) } != 0);
+}
+
+/// Runs `call` (false: it failed) with this thread on the input desktop.
+fn on_input_desktop(call: impl Fn() -> bool) {
+    desktop::attach_current_thread();
+    if !call() && desktop::following() {
+        // The desktop switched and the watcher has not seen it yet. A release lost here would
+        // leave the key stuck, so look now and try once more.
+        desktop::resync();
+        call();
     }
 }

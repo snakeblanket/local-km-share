@@ -47,6 +47,11 @@ pub trait HookHandler: Send + Sync {
     fn capturing(&self) -> bool {
         false
     }
+
+    /// The input desktop changed (Windows: UAC prompt, lock screen), so releases may have been
+    /// missed. Called with no hooks installed.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn on_desktop_changed(&self) {}
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

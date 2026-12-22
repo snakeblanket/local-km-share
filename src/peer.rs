@@ -25,6 +25,9 @@
 //! authenticated session to this engine through `EngineLink`. Motion goes over UDP sealed
 //! with `udpcrypt`; everything else over the Noise channel.
 //!
+//! A Windows desktop switch (UAC prompt, lock screen) can swallow key and button releases, so
+//! everything held across one is released (`on_desktop_changed`).
+//!
 //! Our own injected events never reach `on_event` (Windows flags them as injected, the
 //! macOS backend marks them), so only real local input can take control back.
 
@@ -94,6 +97,42 @@ struct HookState {
     /// Their UP must also go through locally or they would stay stuck here.
     local_keys: HashSet<u16>,
     local_buttons: HashSet<Button>,
+    /// Keys/buttons the other machine holds because we forwarded their DOWN.
+    sent: Sent,
+}
+
+#[derive(Default)]
+struct Sent {
+    keys: HashSet<u16>,
+    buttons: HashSet<Button>,
+}
+
+impl Sent {
+    /// Notes a key or button message on its way to the other machine.
+    fn record(&mut self, m: &Msg) {
+        match *m {
+            Msg::Key { vk, down: true } => {
+                self.keys.insert(vk);
+            }
+            Msg::Key { vk, down: false } => {
+                self.keys.remove(&vk);
+            }
+            Msg::MouseButton { button, down: true } => {
+                self.buttons.insert(button);
+            }
+            Msg::MouseButton { button, down: false } => {
+                self.buttons.remove(&button);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The messages that release everything in `sent`, which is left empty.
+fn release_sent(sent: &mut Sent) -> Vec<Msg> {
+    let keys = sent.keys.drain().map(|vk| Msg::Key { vk, down: false });
+    let buttons = sent.buttons.drain().map(|button| Msg::MouseButton { button, down: false });
+    keys.chain(buttons).collect()
 }
 
 /// Keys/buttons we injected on behalf of the other machine and have not released yet.
@@ -525,7 +564,8 @@ impl Peer {
     }
 
     /// LOCAL to FORWARDING at `ratio` along the edge: the other machine takes over our input.
-    fn start_forwarding(&self, h: &HookState, ratio: f32) {
+    fn start_forwarding(&self, h: &mut HookState, ratio: f32) {
+        h.sent = Sent::default(); // the other machine released everything when we last left
         send_tcp(h, Msg::EnterScreen { ratio });
         if h.link.is_some() {
             self.share.send(ShareCmd::Push); // read off the hook thread, sent after EnterScreen
@@ -541,7 +581,7 @@ impl Peer {
     }
 
     /// The switch hotkey: hand control to the other machine, take it back, or take it from there.
-    fn switch(&self, h: &HookState) {
+    fn switch(&self, h: &mut HookState) {
         match self.mode.load(Ordering::SeqCst) {
             FORWARDING => {
                 if self.stop_forwarding(h) {
@@ -601,13 +641,17 @@ impl Peer {
             }
             RawEvent::Scroll { sx, sy } => send_motion(h, [0, 0, sx, sy]),
             RawEvent::Button { button, down } => {
-                send_tcp(h, Msg::MouseButton { button, down });
+                let msg = Msg::MouseButton { button, down };
+                h.sent.record(&msg);
+                send_tcp(h, msg);
                 if !down && h.local_buttons.remove(&button) {
                     return false; // let the local UP through to avoid a stuck button
                 }
             }
             RawEvent::Key { vk, down } => {
-                send_tcp(h, Msg::Key { vk, down });
+                let msg = Msg::Key { vk, down };
+                h.sent.record(&msg);
+                send_tcp(h, msg);
                 if !down && h.local_keys.remove(&vk) {
                     return false; // let the local UP through to avoid a stuck key
                 }
@@ -643,6 +687,27 @@ impl HookHandler for Peer {
         self.mode.load(Ordering::SeqCst) == FORWARDING
     }
 
+    /// The hook saw nothing of what was released during the switch: let go of everything.
+    fn on_desktop_changed(&self) {
+        let mode = {
+            let mut h = self.hook.lock().unwrap();
+            let mode = self.mode.load(Ordering::SeqCst);
+            if mode == FORWARDING {
+                for msg in release_sent(&mut h.sent) {
+                    send_tcp(&h, msg);
+                }
+                platform::lock_cursor(); // the new desktop has its own cursor position
+            }
+            h.local_keys.clear();
+            h.local_buttons.clear();
+            h.mods = 0;
+            mode
+        };
+        if mode == CONTROLLED {
+            self.release_injected(); // outside the hook lock: injecting can be slow
+        }
+    }
+
     fn on_event(&self, ev: &RawEvent) -> bool {
         let mut h = self.hook.lock().unwrap();
 
@@ -662,7 +727,7 @@ impl HookHandler for Peer {
             let paused = self.hotkey_paused_until.load(Ordering::SeqCst) > self.epoch.elapsed().as_millis() as u64;
             let key = if paused { None } else { self.settings.lock().unwrap().switch_hotkey };
             if key.is_some_and(|k| k.pressed(h.mods, vk, true)) {
-                self.switch(&h);
+                self.switch(&mut h);
                 return true; // swallow the key
             }
         }
@@ -1048,6 +1113,28 @@ impl MotionSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_change_releases_what_was_forwarded() {
+        let mut s = Sent::default();
+        s.keys.insert(0x12);
+        s.buttons.insert(Button::Left);
+        let msgs = release_sent(&mut s);
+        assert!(msgs.contains(&Msg::Key { vk: 0x12, down: false }));
+        assert!(msgs.contains(&Msg::MouseButton { button: Button::Left, down: false }));
+        assert!(s.keys.is_empty() && s.buttons.is_empty());
+        assert!(release_sent(&mut s).is_empty());
+    }
+
+    #[test]
+    fn only_what_is_still_held_over_there_is_remembered() {
+        let mut s = Sent::default();
+        s.record(&Msg::Key { vk: 0x41, down: true });
+        s.record(&Msg::Key { vk: 0x41, down: true }); // auto-repeat
+        s.record(&Msg::MouseButton { button: Button::Right, down: true });
+        s.record(&Msg::MouseButton { button: Button::Right, down: false });
+        assert_eq!(release_sent(&mut s), [Msg::Key { vk: 0x41, down: false }]);
+    }
 
     #[test]
     fn what_the_sharing_made_for_an_old_link_is_not_sent_on_a_new_one() {
