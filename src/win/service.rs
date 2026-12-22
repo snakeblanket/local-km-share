@@ -72,6 +72,18 @@ const STOP_HINT: Duration = Duration::from_secs(10);
 
 define_windows_service!(ffi_service_main, service_main);
 
+/// The session this process is in.
+pub fn own_session() -> Result<u32> {
+    let mut session = 0;
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }?;
+    Ok(session)
+}
+
+/// The session at the screen and keyboard (`svcpolicy::NO_SESSION` while none is).
+pub fn console_session() -> u32 {
+    unsafe { WTSGetActiveConsoleSessionId() }
+}
+
 /// Hands this process to the service control manager; fails when it did not start it.
 pub fn run() -> Result<()> {
     service_dispatcher::start(SERVICE_NAME, ffi_service_main).context("starting the service dispatcher")
@@ -251,8 +263,8 @@ fn start_for(engine: &mut Option<Engine>, conn: &Duplex) -> Result<Engine> {
     match svcpolicy::decide(engine.as_ref().map(|e| e.session), session, console) {
         Decision::Start => {}
         Decision::Replace => engine.take().into_iter().for_each(Engine::end),
-        Decision::Refuse if session != console => bail!("not the console session"),
-        Decision::Refuse => bail!("an engine is already running"),
+        Decision::Refuse if session != console => bail!(svcpolicy::NOT_CONSOLE),
+        Decision::Refuse => bail!(svcpolicy::ALREADY_RUNNING),
     }
     Engine::start(session)
 }

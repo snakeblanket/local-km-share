@@ -9,6 +9,10 @@ pub const SERVICE_NAME: &str = "LocalKVM";
 /// Where the GUI asks the service for an engine: one JSON line each way (`"start"`, then a
 /// `Reply`). The engine lives while the connection stays open.
 pub const CONTROL_PIPE: &str = r"\\.\pipe\LocalKVM.control";
+/// The two refusals that pass by themselves: the GUI asks again instead of doing without the
+/// service.
+pub const NOT_CONSOLE: &str = "not the console session";
+pub const ALREADY_RUNNING: &str = "an engine is already running";
 /// What `WTSGetActiveConsoleSessionId` gives while no session has the console.
 pub const NO_SESSION: u32 = u32::MAX;
 

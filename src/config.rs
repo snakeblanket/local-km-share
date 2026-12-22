@@ -59,6 +59,9 @@ pub struct Settings {
     /// Hands control to the peer, takes it back, or takes it from the peer. `None` (`"off"`) disables it.
     #[serde(with = "hotkey_opt")]
     pub switch_hotkey: Option<Hotkey>,
+    /// Windows: run the engine through the service, so that admin windows and the lock screen
+    /// can be controlled too (the GUI reads it; macOS ignores it).
+    pub service_mode: bool,
     /// Absent, or a v5 config's `peer = "ip:port"` string, means unpaired; a malformed `[peer]` table is an error.
     #[serde(deserialize_with = "lenient_peer", skip_serializing_if = "Option::is_none")]
     pub peer: Option<PeerRecord>,
@@ -77,6 +80,7 @@ impl Default for Settings {
             check_updates: true,
             edge_crossing: true,
             switch_hotkey: Some(Hotkey::SWITCH),
+            service_mode: true,
             peer: None,
         }
     }
@@ -107,6 +111,7 @@ pub struct Prefs {
     pub edge_crossing: bool,
     #[serde(with = "hotkey_opt")]
     pub switch_hotkey: Option<Hotkey>,
+    pub service_mode: bool,
 }
 
 impl Prefs {
@@ -122,6 +127,7 @@ impl Prefs {
             check_updates: s.check_updates,
             edge_crossing: s.edge_crossing,
             switch_hotkey: s.switch_hotkey,
+            service_mode: s.service_mode,
         }
     }
 
@@ -137,6 +143,7 @@ impl Prefs {
         s.check_updates = self.check_updates;
         s.edge_crossing = self.edge_crossing;
         s.switch_hotkey = self.switch_hotkey;
+        s.service_mode = self.service_mode;
     }
 }
 
@@ -295,6 +302,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lkvm-config-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("config.toml")
+    }
+
+    #[test]
+    fn old_config_defaults_to_service_mode() {
+        assert!(toml::from_str::<Settings>("").unwrap().service_mode);
+        assert!(!toml::from_str::<Settings>("service_mode = false").unwrap().service_mode);
+        assert!(Prefs::of(&Settings::default()).service_mode);
     }
 
     #[test]

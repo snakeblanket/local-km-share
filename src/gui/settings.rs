@@ -408,6 +408,17 @@ fn general(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi, out: &mut Ve
         toggle(ui, &mut p.clipboard);
         ui.end_row();
 
+        if cfg!(windows) {
+            ui.label(T::ServiceMode.s(lang));
+            ui.vertical(|ui| {
+                toggle(ui, &mut p.service_mode);
+                if let Some(why) = &m.service_fallback {
+                    ui.label(RichText::new(fill(T::ServiceFallback.s(lang), why)).small().color(c.warn));
+                }
+            });
+            ui.end_row();
+        }
+
         ui.label(T::CheckUpdates.s(lang));
         ui.horizontal(|ui| {
             toggle(ui, &mut p.check_updates);

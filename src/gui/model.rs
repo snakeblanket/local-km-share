@@ -138,6 +138,8 @@ pub struct Model {
     pub prefs: Prefs,
     pub engine_running: bool,
     pub error: Option<String>,
+    /// Why the running engine does without the service, though wanted (set by the shell).
+    pub service_fallback: Option<String>,
     /// A newer release found by the update check (set by the shell).
     pub update: Option<super::update::Release>,
     /// The download of that release's package (set by the shell).
@@ -307,6 +309,7 @@ impl Model {
             prefs,
             engine_running: false,
             error: None,
+            service_fallback: None,
             update: None,
             update_pkg: super::update::PkgState::None,
             update_check: super::update::CheckState::Idle,
