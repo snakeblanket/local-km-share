@@ -11,6 +11,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,10 +24,13 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::{define_windows_service, service_dispatcher};
 
 use ::windows::core::{PCWSTR, PWSTR};
-use ::windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use ::windows::Win32::Foundation::{GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, WAIT_OBJECT_0};
+use ::windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
 use ::windows::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenPrimary, TokenSessionId, TOKEN_ALL_ACCESS,
-    TOKEN_DUPLICATE, TOKEN_QUERY,
+    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenPrimary, TokenSessionId, PSECURITY_DESCRIPTOR,
+    SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_QUERY,
 };
 use ::windows::Win32::System::Com::CoTaskMemFree;
 use ::windows::Win32::System::JobObjects::{
@@ -38,8 +42,10 @@ use ::windows::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
 };
 use ::windows::Win32::System::Threading::{
-    CreateProcessAsUserW, OpenProcess, OpenProcessToken, ResumeThread, TerminateProcess, WaitForSingleObject,
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    CreateEventW, CreateProcessAsUserW, GetCurrentProcessId, GetExitCodeProcess, OpenEventW, OpenProcess,
+    OpenProcessToken, ResumeThread, SetEvent, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+    CREATE_SUSPENDED, INFINITE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    SYNCHRONIZATION_SYNCHRONIZE,
 };
 use ::windows::Win32::UI::Shell::{FOLDERID_RoamingAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
@@ -53,12 +59,16 @@ const TICK: Duration = Duration::from_millis(100);
 const REQUEST_WAIT: Duration = Duration::from_secs(5);
 /// Connections waiting with their request; the oldest makes room for another.
 const MAX_REQUESTS: usize = 8;
-/// What an engine whose GUI is gone gets to release the held keys and exit by itself.
+/// What an engine told to stop gets to release the held keys and exit by itself.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 const KILL_WAIT_MS: u32 = 5000;
 /// Everyone logged on interactively: nobody may be logged on yet when the service starts.
 const CONTROL_USERS: &str = "IU";
 const LOCAL_SYSTEM: &str = "S-1-5-18";
+/// Only SYSTEM may set or wait for the stop event.
+const STOP_EVENT_SDDL: &str = "D:P(A;;GA;;;SY)";
+/// How long the service manager is told stopping may take: the grace and the kill.
+const STOP_HINT: Duration = Duration::from_secs(10);
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -75,15 +85,25 @@ enum Input {
 }
 
 fn service_main(_: Vec<OsString>) {
-    // There is nowhere to write an error to; the service manager learns it from the exit code.
-    let _ = serve();
+    if let Err(e) = serve() {
+        log::error!("the service stopped: {e:#}");
+    }
 }
 
 fn serve() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let events = tx.clone();
+    let registered: Arc<OnceLock<ServiceStatusHandle>> = Arc::new(OnceLock::new());
+    let stopping = registered.clone();
     let status = service_control_handler::register(SERVICE_NAME, move |control| match control {
         ServiceControl::Stop => {
+            // Here, before returning: the handler is freed after Stop, so no control may
+            // follow it.
+            if let Some(status) = stopping.get() {
+                if let Err(e) = set_status(status, ServiceState::StopPending, 0) {
+                    log::warn!("cannot report that the service is stopping: {e:#}");
+                }
+            }
             let _ = events.send(Input::Stop);
             ServiceControlHandlerResult::NoError
         }
@@ -97,6 +117,7 @@ fn serve() -> Result<()> {
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
+    let _ = registered.set(status);
     let result = listen(tx).and_then(|()| {
         set_status(&status, ServiceState::Running, 0)?;
         control_loop(&rx);
@@ -117,8 +138,8 @@ fn set_status(status: &ServiceStatusHandle, state: ServiceState, exit: u32) -> R
         current_state: state,
         controls_accepted: accepted,
         exit_code: ServiceExitCode::Win32(exit),
-        checkpoint: 0,
-        wait_hint: Duration::default(),
+        checkpoint: u32::from(state == ServiceState::StopPending),
+        wait_hint: if state == ServiceState::StopPending { STOP_HINT } else { Duration::default() },
         process_id: None,
     })?;
     Ok(())
@@ -216,6 +237,7 @@ fn answer(engine: &mut Option<Engine>, request: Request) {
             Err(_) => new.end(),
         },
         Err(e) => {
+            log::warn!("no engine: {e:#}");
             let _ = conn.w.write_all(svcpolicy::reply_line(Err(&format!("{e:#}"))).as_bytes());
         }
     }
@@ -240,9 +262,11 @@ struct Engine {
     process: OwnedHandle,
     /// Kills the engine when closed, so it cannot outlive the service.
     job: OwnedHandle,
+    /// Set, it tells the engine to release what it holds and exit.
+    stop: OwnedHandle,
     /// The engine lives while this is open.
     control: Option<Duplex>,
-    /// Set once the GUI is gone: when to stop waiting for the engine to exit.
+    /// Set once the engine was told to stop: when to stop waiting for it.
     closing: Option<Instant>,
 }
 
@@ -293,47 +317,123 @@ impl Engine {
         }
         .context("starting the engine")?;
         let (process, main_thread) = unsafe { (own(info.hProcess), own(info.hThread)) };
-        let started = unsafe { AssignProcessToJobObject(raw(&job), raw(&process)) }
-            .map_err(anyhow::Error::from)
-            .and_then(|()| match unsafe { ResumeThread(raw(&main_thread)) } {
-                u32::MAX => Err(std::io::Error::last_os_error().into()),
-                _ => Ok(()),
+        let started =
+            unsafe { AssignProcessToJobObject(raw(&job), raw(&process)) }.map_err(anyhow::Error::from).and_then(|()| {
+                // Named for the pid, and there before the engine runs and looks for it.
+                let stop = create_stop_event(info.dwProcessId)?;
+                match unsafe { ResumeThread(raw(&main_thread)) } {
+                    u32::MAX => Err(std::io::Error::last_os_error().into()),
+                    _ => Ok(stop),
+                }
             });
-        if let Err(e) = started {
-            let _ = unsafe { TerminateProcess(raw(&process), 1) };
-            return Err(e.context("starting the engine"));
+        match started {
+            Ok(stop) => {
+                log::info!("engine started for session {session}");
+                Ok(Engine { session, process, job, stop, control: None, closing: None })
+            }
+            Err(e) => {
+                let _ = unsafe { TerminateProcess(raw(&process), 1) };
+                Err(e.context("starting the engine"))
+            }
         }
-        Ok(Engine { session, process, job, control: None, closing: None })
     }
 
-    /// The engine as long as it runs and is to go on running.
+    /// The engine as long as it runs, told to stop once it is not to go on running.
     fn check(mut self, gone: Option<u32>) -> Option<Engine> {
-        if unsafe { WaitForSingleObject(raw(&self.process), 0) } == WAIT_OBJECT_0 {
+        if self.exited(0) {
             // Closing the control connection with it tells the GUI.
+            self.log_exit();
             return None;
+        }
+        if let Some(deadline) = self.closing {
+            if Instant::now() >= deadline {
+                self.end();
+                return None;
+            }
+            return Some(self);
         }
         let console = unsafe { WTSGetActiveConsoleSessionId() };
-        let overdue = self.closing.is_some_and(|at| Instant::now() >= at);
-        if overdue || svcpolicy::must_end(self.session, console, gone) {
-            self.end();
-            return None;
-        }
         // Nothing more is expected from the client; reading keeps its going visible.
         let mut ignored = [0; 64];
-        if self.control.as_mut().is_some_and(|c| pipe::read_ready(&mut c.r, &mut ignored).is_err()) {
-            self.control = None;
-            self.closing = Some(Instant::now() + EXIT_GRACE);
+        let client_gone = self.control.as_mut().is_some_and(|c| pipe::read_ready(&mut c.r, &mut ignored).is_err());
+        if client_gone || svcpolicy::must_end(self.session, console, gone) {
+            self.close();
         }
         Some(self)
     }
 
-    /// Kills it and waits until it is gone, so that its port and pipes are free again.
-    fn end(self) {
-        unsafe {
-            let _ = TerminateJobObject(raw(&self.job), 1);
-            WaitForSingleObject(raw(&self.process), KILL_WAIT_MS);
+    /// Tells it to stop; it has `EXIT_GRACE` to do so.
+    fn close(&mut self) {
+        if let Err(e) = unsafe { SetEvent(raw(&self.stop)) } {
+            log::warn!("cannot tell the engine to stop: {e}");
+        }
+        self.closing = Some(Instant::now() + EXIT_GRACE);
+    }
+
+    /// Stops it, kills it if the grace runs out, and waits until it is gone, so that its port
+    /// and pipes are free again.
+    fn end(mut self) {
+        if self.closing.is_none() {
+            self.close();
+        }
+        let left = self.closing.map_or(EXIT_GRACE, |at| at.saturating_duration_since(Instant::now()));
+        if !self.exited(left.as_millis() as u32) {
+            log::warn!("the engine did not stop in time: killing it");
+            let _ = unsafe { TerminateJobObject(raw(&self.job), 1) };
+            self.exited(KILL_WAIT_MS);
+        }
+        self.log_exit();
+    }
+
+    /// Whether it has exited, waiting up to `wait_ms` for that.
+    fn exited(&self, wait_ms: u32) -> bool {
+        unsafe { WaitForSingleObject(raw(&self.process), wait_ms) == WAIT_OBJECT_0 }
+    }
+
+    fn log_exit(&self) {
+        let mut code = 0;
+        match unsafe { GetExitCodeProcess(raw(&self.process), &mut code) } {
+            Ok(()) => log::info!("engine for session {} exited with code {code:#x}", self.session),
+            Err(e) => log::warn!("engine for session {}: no exit code: {e}", self.session),
         }
     }
+}
+
+/// The stop event of engine process `pid`, which only SYSTEM can reach. Fails when the name
+/// is taken already: whoever made that one could hold its handle.
+fn create_stop_event(pid: u32) -> Result<OwnedHandle> {
+    let name = wide(&svcpolicy::stop_event(pid));
+    let sddl = wide(STOP_EVENT_SDDL);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let created = CreateEventW(Some(&attributes), true, false, PCWSTR(name.as_ptr()));
+        // Before anything else can change it.
+        let taken = GetLastError() == ERROR_ALREADY_EXISTS;
+        LocalFree(Some(HLOCAL(sd.0)));
+        let event = own(created.context("creating the stop event")?);
+        if taken {
+            bail!("the stop event's name is taken");
+        }
+        Ok(event)
+    }
+}
+
+/// For the engine: runs `stop` on a thread of its own once the service says to.
+pub fn on_stop_signal(stop: impl FnOnce() + Send + 'static) -> Result<()> {
+    let name = wide(&svcpolicy::stop_event(unsafe { GetCurrentProcessId() }));
+    let event = unsafe { own(OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr()))?) };
+    thread::Builder::new().name("service-stop".into()).spawn(move || {
+        if unsafe { WaitForSingleObject(raw(&event), INFINITE) } == WAIT_OBJECT_0 {
+            stop();
+        }
+    })?;
+    Ok(())
 }
 
 /// `%APPDATA%\local-kvm\config.toml` of the user logged on to `session`.

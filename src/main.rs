@@ -16,6 +16,8 @@ mod identity;
 mod input;
 mod ipc;
 mod keymap;
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows service mode uses it
+mod logfile;
 mod net;
 mod pairing;
 mod peer;
@@ -143,6 +145,7 @@ fn run_engine(
 mod service_mode {
     use super::*;
     use crate::helper::{run_helper, RemoteShare};
+    use crate::logfile::{LogFile, Tee};
     use crate::share::ShareCmd;
     use crate::svcpolicy::{engine_pipe, helper_pipe, Mode};
     use crate::win::pipe::{self, Duplex, Listener};
@@ -155,27 +158,48 @@ mod service_mode {
     const HELPER_WAIT: Duration = Duration::from_secs(10);
     /// How long the last events and log lines get to reach the GUI.
     const DRAIN_WAIT: Duration = Duration::from_secs(1);
+    /// Size of a log file before it is rotated.
+    const LOG_CAP: u64 = 1024 * 1024;
 
     pub fn run(mode: Mode) -> Result<()> {
         match mode {
-            Mode::Service => win::service::run(),
-            Mode::Engine { session, config } => engine(session, &config),
+            Mode::Service => {
+                start_log("service", None);
+                win::service::run().inspect_err(|e| log::error!("{e:#}"))
+            }
+            Mode::Engine { session, config } => {
+                start_log("engine", Some(ipc::LogWriter::default()));
+                engine(session, &config)
+            }
             Mode::Helper { session } => helper(session),
         }
     }
 
-    fn engine(session: u32, config: &Path) -> Result<()> {
+    /// What the engine needs before the GUI can hear of it.
+    struct Ready {
+        gui: Duplex,
+        /// Holds the GUI pipe's name for as long as the engine runs.
+        _gui_name: Arc<Listener>,
+        helpers: Listener,
+    }
+
+    fn prepare(session: u32) -> Result<Ready> {
         // Before any file is touched: without the user's token `as_user` would run as SYSTEM.
         win::user::impersonate_session(session).context("impersonating the user of the session")?;
+        win::service::on_stop_signal(|| status::shutdown(0)).context("waiting for the service's stop signal")?;
         let sid = win::user::session_sid(session)?;
-        // Both names are held for as long as the engine runs.
-        let gui = Arc::new(Listener::bind(&engine_pipe(session), &sid).context("binding the engine pipe")?);
+        let name = Arc::new(Listener::bind(&engine_pipe(session), &sid).context("binding the engine pipe")?);
         let helpers = Listener::bind(&helper_pipe(session), &sid).context("binding the helper pipe")?;
-        let Duplex { r, w } = accept_gui(gui.clone())?;
+        let gui = accept_gui(name.clone())?;
+        Ok(Ready { gui, _gui_name: name, helpers })
+    }
 
-        let (out, drain) = ipc::queued(w)?;
+    fn engine(session: u32, config: &Path) -> Result<()> {
+        // Up to here only the log file can tell what went wrong.
+        let ready = prepare(session).inspect_err(|e| log::error!("the engine could not start: {e:#}"))?;
+        let Ready { gui: Duplex { r, w }, _gui_name, helpers } = ready;
+        let (out, drain) = ipc::queued(w).inspect_err(|e| log::error!("the engine could not start: {e}"))?;
         ipc::set_output(Box::new(out));
-        log_to_gui();
         win::desktop::follow(true);
         let commands = move || ipc::commands_from(BufReader::new(r));
         let drain = Arc::new(drain);
@@ -205,15 +229,38 @@ mod service_mode {
         Ok(rx.recv_timeout(GUI_WAIT).context("the GUI did not connect")??)
     }
 
-    /// The log goes to the GUI with the events, one record per line.
-    fn log_to_gui() {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-            .target(env_logger::Target::Pipe(Box::new(ipc::LogWriter::default())))
+    /// Logs to `local-kvm-<name>.log` beside the executable and, for the engine, to the GUI
+    /// with the events; a panic is logged and ends the process, so that it is noticed.
+    fn start_log(name: &str, gui: Option<ipc::LogWriter>) {
+        let file = log_file(name);
+        let gui: Box<dyn Write + Send> = match gui {
+            Some(gui) => Box::new(gui),
+            None => Box::new(std::io::sink()),
+        };
+        // Not from the environment: debug records can quote what was typed, such as a code.
+        env_logger::Builder::new()
+            .filter_level(log::LevelFilter::Info)
+            .target(env_logger::Target::Pipe(Box::new(Tee(file, gui))))
             .format(|f, record| {
                 let line = ipc::log_line(f.timestamp(), record.level(), record.target(), record.args());
                 f.write_all(line.as_bytes())
             })
             .init();
+        std::panic::set_hook(Box::new(|info| {
+            log::error!("{info}");
+            std::process::exit(101);
+        }));
+    }
+
+    /// Only under Program Files, where only administrators write: a SYSTEM process must not
+    /// write where a user could have put a link. Without a file the process carries on.
+    fn log_file(name: &str) -> Option<LogFile> {
+        let exe = std::env::current_exe().ok()?;
+        let program_files = std::env::var("ProgramFiles").ok()?;
+        if !svcpolicy::in_folder(exe.to_str()?, &program_files) {
+            return None;
+        }
+        LogFile::open(exe.with_file_name(format!("local-kvm-{name}.log")), LOG_CAP).ok()
     }
 
     /// Clipboard and files in the helper, which may come, go and come again.

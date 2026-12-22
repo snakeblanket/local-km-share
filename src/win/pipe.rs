@@ -155,13 +155,15 @@ pub fn client_pid(r: &File) -> io::Result<u32> {
     Ok(pid)
 }
 
-/// The client's process id and a handle that can end it, however its pid is reused later.
+/// The client's process id and a handle that can end it, however its pid is reused later. The
+/// process behind the handle must run this executable.
 pub fn client_process(r: &File) -> io::Result<(u32, OwnedHandle)> {
     let pid = client_pid(r)?;
     let process = unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, false, pid)?;
+        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
         OwnedHandle::from_raw_handle(h.0)
     };
+    check_process(&process, &image_of(unsafe { GetCurrentProcess() })?)?;
     Ok((pid, process))
 }
 
@@ -386,7 +388,12 @@ fn check_image(pid: u32, ours: &[u16]) -> io::Result<()> {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
         OwnedHandle::from_raw_handle(h.0)
     };
-    let theirs = image_of(handle(&process))?;
+    check_process(&process, ours)
+}
+
+/// As `check_image`, for a process opened with `PROCESS_QUERY_LIMITED_INFORMATION`.
+fn check_process(process: &OwnedHandle, ours: &[u16]) -> io::Result<()> {
+    let theirs = image_of(handle(process))?;
     let fold = |c: &u16| if *c < 128 { u16::from((*c as u8).to_ascii_lowercase()) } else { *c };
     if !theirs.iter().map(fold).eq(ours.iter().map(fold)) {
         return Err(io::Error::new(
@@ -493,6 +500,7 @@ mod tests {
         let name = name("ready");
         let (mut server, mut client) = pair(&listen(&name), &name);
         assert_eq!(client_pid(&server.r).unwrap(), std::process::id());
+        assert_eq!(client_process(&server.r).unwrap().0, std::process::id());
         let mut buf = [0; 8];
         assert_eq!(read_ready(&mut server.r, &mut buf).unwrap(), 0);
         client.w.write_all(b"last").unwrap();

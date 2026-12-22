@@ -22,6 +22,20 @@ pub fn helper_pipe(session: u32) -> String {
     format!(r"\\.\pipe\LocalKVM.helper.{session}")
 }
 
+/// The event with which the service tells its engine, process `pid`, to stop.
+pub fn stop_event(pid: u32) -> String {
+    format!(r"Global\LocalKVM.engine.{pid}.stop")
+}
+
+/// Whether the Windows path `path` lies inside `folder` (here: only administrators write
+/// under Program Files). Text only, so anything with `..` does not.
+pub fn in_folder(path: &str, folder: &str) -> bool {
+    let folder = folder.trim_end_matches('\\').to_lowercase();
+    !folder.is_empty()
+        && !path.split('\\').any(|part| part == "..")
+        && path.to_lowercase().strip_prefix(&folder).is_some_and(|rest| rest.starts_with('\\'))
+}
+
 /// What the service does with a request to start an engine.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -162,9 +176,25 @@ mod tests {
     }
 
     #[test]
+    fn a_log_goes_only_under_program_files() {
+        let pf = r"C:\Program Files";
+        assert!(in_folder(r"C:\Program Files\Local KVM\local-kvm.exe", pf));
+        assert!(in_folder(r"c:\program files\Local KVM\local-kvm.exe", r"C:\Program Files\"));
+        for other in [
+            r"C:\Users\a\Downloads\local-kvm.exe",
+            r"C:\Program Files (x86)\x\local-kvm.exe",
+            r"C:\Program Files\..\Users\a\local-kvm.exe",
+        ] {
+            assert!(!in_folder(other, pf), "{other}");
+        }
+        assert!(!in_folder(r"C:\x.exe", ""));
+    }
+
+    #[test]
     fn pipe_names() {
         assert_eq!(CONTROL_PIPE, r"\\.\pipe\LocalKVM.control");
         assert_eq!(engine_pipe(3), r"\\.\pipe\LocalKVM.engine.3");
         assert_eq!(helper_pipe(3), r"\\.\pipe\LocalKVM.helper.3");
+        assert_eq!(stop_event(42), r"Global\LocalKVM.engine.42.stop");
     }
 }
