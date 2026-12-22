@@ -10,6 +10,9 @@ mod conn;
 mod discovery;
 mod filexfer;
 mod gui;
+// The `--helper` and `--engine` modes (Task 6 of the service mode) are its only users.
+#[allow(dead_code)]
+mod helper;
 mod identity;
 mod input;
 mod ipc;

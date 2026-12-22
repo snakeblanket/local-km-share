@@ -20,8 +20,9 @@ use std::thread;
 pub enum ShareCmd {
     /// Clipboard sharing switched on or off.
     Enabled(bool),
-    /// A link to the other machine came up, or is gone.
-    Link(bool),
+    /// A link to the other machine came up (with its number, which `ShareOut::ToPeer` hands
+    /// back), or is gone (`None`).
+    Link(Option<u64>),
     /// Which side of the session this machine is (`SessionInfo::wins_ties`).
     Side(bool),
     /// New connection: the peer's clipboard is unknown again.
@@ -38,11 +39,11 @@ pub enum ShareCmd {
     CancelFiles,
 }
 
-/// Sharing -> engine.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// Sharing -> engine. Across processes it travels as `helper::WireOut`.
+#[derive(Clone, Debug, PartialEq)]
 pub enum ShareOut {
-    /// For the other machine; dropped when there is no link.
-    ToPeer(Msg),
+    /// For the other machine, over the link of this number; dropped when that link is gone.
+    ToPeer(u64, Msg),
     /// For the GUI.
     Event(Event),
 }
@@ -71,7 +72,12 @@ impl LocalShare {
 
     /// Like `new`, with the download and clipboard staging folders somewhere else (tests).
     #[cfg(test)]
-    fn new_with_dirs(clipboard_on: bool, out: Sender<ShareOut>, dir: PathBuf, clip_dir: PathBuf) -> LocalShare {
+    pub(crate) fn new_with_dirs(
+        clipboard_on: bool,
+        out: Sender<ShareOut>,
+        dir: PathBuf,
+        clip_dir: PathBuf,
+    ) -> LocalShare {
         LocalShare::build(clipboard_on, out, |events| FileSync::new_with_clip_dir(events, dir, clip_dir))
     }
 
@@ -103,19 +109,17 @@ impl LocalShare {
         self.link.lock().unwrap().clone()
     }
 
-    fn set_link(&self, up: bool) {
+    fn set_link(&self, up: Option<u64>) {
         let mut link = self.link.lock().unwrap();
         let mine = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         *link = None;
-        if !up {
-            return;
-        }
+        let Some(number) = up else { return };
         let (tx, rx) = mpsc::channel();
         let (out, epoch) = (self.out.clone(), self.epoch.clone());
         let spawned = thread::Builder::new().name("share-link".into()).spawn(move || {
             for m in rx {
                 // Stopping drops `rx`: sending on this link then fails, as on a dead connection.
-                if epoch.load(Ordering::SeqCst) != mine || out.send(ShareOut::ToPeer(m)).is_err() {
+                if epoch.load(Ordering::SeqCst) != mine || out.send(ShareOut::ToPeer(number, m)).is_err() {
                     return;
                 }
             }
@@ -238,28 +242,28 @@ mod tests {
     #[test]
     fn disabled_clipboard_refuses_an_image() {
         let (s, rx) = share("share-disabled", false);
-        s.send(ShareCmd::Link(true));
+        s.send(ShareCmd::Link(Some(1)));
         s.send(ShareCmd::Peer(Msg::BlobStart { id: 1, kind: BlobKind::ClipboardImage, len: 10 }));
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            ShareOut::ToPeer(Msg::BlobCancel { id: 1 })
+            ShareOut::ToPeer(1, Msg::BlobCancel { id: 1 })
         ));
     }
 
     #[test]
     fn what_was_meant_for_an_old_link_does_not_reach_a_new_one() {
         let (s, rx) = share("share-old-link", true);
-        s.send(ShareCmd::Link(true));
+        s.send(ShareCmd::Link(Some(1)));
         let old = s.link().expect("linked");
-        s.send(ShareCmd::Link(false));
+        s.send(ShareCmd::Link(None));
         assert!(s.link().is_none());
-        s.send(ShareCmd::Link(true));
+        s.send(ShareCmd::Link(Some(2)));
         let _ = old.send(Msg::ReleaseAll);
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the old link is dead");
         s.link().expect("linked").send(Msg::BlobCancel { id: 2 }).unwrap();
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            ShareOut::ToPeer(Msg::BlobCancel { id: 2 })
+            ShareOut::ToPeer(2, Msg::BlobCancel { id: 2 })
         ));
     }
 

@@ -79,6 +79,8 @@ struct Link {
     tcp: Sender<Msg>,
     /// [dx, dy, scroll_x, scroll_y] handed to the UDP sender (never blocks the hook).
     motion: Sender<[i32; 4]>,
+    /// Number of this connection (`gen`); what the sharing made for another one is not sent.
+    epoch: u64,
 }
 
 /// State touched by the input hook. One lock, held only briefly.
@@ -219,7 +221,7 @@ impl Peer {
     /// for the GUI.
     pub fn share_out(&self, out: ShareOut) {
         match out {
-            ShareOut::ToPeer(m) => send_tcp(&self.hook.lock().unwrap(), m),
+            ShareOut::ToPeer(epoch, m) => send_shared(&self.hook.lock().unwrap(), epoch, m),
             ShareOut::Event(e) => {
                 let _ = self.events.send(e);
             }
@@ -304,7 +306,7 @@ impl Peer {
         self.share.send(ShareCmd::Reset);
         self.share.send(ShareCmd::Abort("not_connected".into()));
         self.share.send(ShareCmd::Side(s.wins_ties));
-        self.share.send(ShareCmd::Link(true));
+        self.share.send(ShareCmd::Link(Some(gen)));
         // Displays may have been plugged in or rearranged since the last connection.
         self.refresh_displays();
         if let Ok(a) = s.udp.local_addr() {
@@ -329,7 +331,7 @@ impl Peer {
         let _ = thread::Builder::new().name("peer-udp-watch".into()).spawn(move || me.watch_udp(gen, tcp));
         let me = self.clone();
         let _ = thread::Builder::new().name("peer-displays".into()).spawn(move || me.watch_displays(gen));
-        self.hook.lock().unwrap().link = Some(Link { tcp: s.tcp, motion: mtx });
+        self.hook.lock().unwrap().link = Some(Link { tcp: s.tcp, motion: mtx, epoch: gen });
         info!("connected ({:?}); move the cursor to the {:?} edge to cross over", s.peer_os, s.edge);
     }
 
@@ -470,7 +472,7 @@ impl Peer {
     pub fn disconnect(&self) {
         *self.udp_rx.lock().unwrap() = None;
         self.share.send(ShareCmd::Abort("not_connected".into()));
-        self.share.send(ShareCmd::Link(false));
+        self.share.send(ShareCmd::Link(None));
         let prev = {
             let mut h = self.hook.lock().unwrap();
             h.link = None;
@@ -936,6 +938,13 @@ fn send_tcp(h: &HookState, msg: Msg) {
     }
 }
 
+/// `send_tcp` for what the sharing made for link `epoch`: by now it may be another one.
+fn send_shared(h: &HookState, epoch: u64, msg: Msg) {
+    if h.link.as_ref().is_some_and(|l| l.epoch == epoch) {
+        send_tcp(h, msg);
+    }
+}
+
 fn send_motion(h: &HookState, m: [i32; 4]) {
     if let Some(l) = &h.link {
         let _ = l.motion.send(m);
@@ -1039,6 +1048,16 @@ impl MotionSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_sharing_made_for_an_old_link_is_not_sent_on_a_new_one() {
+        let (tcp, sent) = mpsc::channel();
+        let (motion, _motion) = mpsc::channel();
+        let h = HookState { link: Some(Link { tcp, motion, epoch: 2 }), ..Default::default() };
+        send_shared(&h, 1, Msg::BlobCancel { id: 1 });
+        send_shared(&h, 2, Msg::BlobCancel { id: 2 });
+        assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Msg::BlobCancel { id: 2 }]);
+    }
 
     #[test]
     fn a_file_offer_is_refused_while_the_part_it_belongs_to_is_off() {
