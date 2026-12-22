@@ -1,7 +1,9 @@
 //! JSON-line IPC between the GUI and the supervised engine.
 //!
 //! Events go engine -> GUI on stdout, commands go GUI -> engine on stdin, one JSON object
-//! per line. Logs stay on stderr.
+//! per line. Logs stay on stderr. An engine that is not the GUI's child points the same
+//! streams elsewhere ([`set_output`], [`commands_from`]) and may send its log lines along
+//! ([`LogWriter`]).
 
 use crate::config::Prefs;
 use crate::input::Edge;
@@ -9,6 +11,7 @@ use crate::protocol::Os;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Read, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,12 +206,66 @@ pub enum Command {
     CancelFiles,
 }
 
-/// Writes one event line to stdout.
-pub fn emit(ev: &Event) {
-    let Ok(line) = serde_json::to_string(ev) else { return };
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{line}");
+/// Where events (and [`LogWriter`] lines) go; `None` is stdout.
+static OUTPUT: Mutex<Option<Box<dyn Write + Send>>> = Mutex::new(None);
+
+fn output() -> MutexGuard<'static, Option<Box<dyn Write + Send>>> {
+    // A writer that panicked must not silence every later event.
+    OUTPUT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Writes `bytes` (whole lines) in one piece and flushes; errors are ignored.
+fn send(bytes: &[u8]) {
+    let mut set = output();
+    let mut stdout;
+    let out: &mut dyn Write = match set.as_mut() {
+        Some(w) => w,
+        None => {
+            stdout = std::io::stdout().lock();
+            &mut stdout
+        }
+    };
+    let _ = out.write_all(bytes);
     let _ = out.flush();
+}
+
+/// Sends events to `w` instead of stdout.
+// Used by the SYSTEM engine's named pipe (Task 6 of the service mode).
+#[allow(dead_code)]
+pub fn set_output(w: Box<dyn Write + Send>) {
+    *output() = Some(w);
+}
+
+/// Writes one event line to the output (stdout unless [`set_output`] changed it).
+pub fn emit(ev: &Event) {
+    let Ok(mut line) = serde_json::to_string(ev) else { return };
+    line.push('\n');
+    send(line.as_bytes());
+}
+
+/// Log lines on the same output as the events (`env_logger::Target::Pipe`). Only whole lines
+/// are passed on, so a log line never splits an event line; an unfinished one is held back.
+// Used by the SYSTEM engine's logger (Task 6 of the service mode).
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct LogWriter {
+    partial: Vec<u8>,
+}
+
+impl Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.partial.extend_from_slice(buf);
+        if let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') {
+            send(&self.partial[..=end]);
+            self.partial.drain(..=end);
+        }
+        Ok(buf.len())
+    }
+
+    /// Whole lines are already flushed by `write`.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Longest accepted command line; longer lines are discarded.
@@ -260,9 +317,16 @@ fn read_commands(mut r: impl BufRead, tx: &Sender<Command>) -> usize {
 
 /// Spawns the stdin reader. EOF (GUI stopped or died) runs the shutdown path and exits.
 pub fn commands() -> Receiver<Command> {
+    // Not `stdin().lock()`: the lock cannot move to the reader thread.
+    commands_from(std::io::BufReader::new(std::io::stdin()))
+}
+
+/// Spawns a command reader over `r`. EOF (GUI stopped or died) runs the shutdown path and
+/// exits.
+pub fn commands_from(r: impl BufRead + Send + 'static) -> Receiver<Command> {
     let (tx, rx) = mpsc::channel();
     let _ = thread::Builder::new().name("ipc-commands".into()).spawn(move || {
-        read_commands(std::io::stdin().lock(), &tx);
+        read_commands(r, &tx);
         crate::status::shutdown(0);
     });
     rx
@@ -272,6 +336,7 @@ pub fn commands() -> Receiver<Command> {
 mod tests {
     use super::*;
     use crate::config::{Prefs, Settings};
+    use std::sync::{Mutex, PoisonError};
 
     #[test]
     fn new_messages_roundtrip() {
@@ -383,6 +448,48 @@ mod tests {
         read_commands(input.as_bytes(), &tx);
         drop(tx);
         assert_eq!(rx.iter().collect::<Vec<_>>(), vec![Command::Unpair]);
+    }
+
+    #[derive(Clone, Default)]
+    struct Shared(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs `f` with the output going to a buffer and returns what was written. The output is
+    /// process-wide, so these tests take turns; it goes back to stdout afterwards.
+    fn captured(f: impl FnOnce()) -> String {
+        static TURN: Mutex<()> = Mutex::new(());
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let buf = Shared::default();
+        set_output(Box::new(buf.clone()));
+        f();
+        *output() = None;
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn emit_goes_to_the_set_output() {
+        assert_eq!(captured(|| emit(&Event::Unpaired)), "{\"type\":\"Unpaired\"}\n");
+    }
+
+    #[test]
+    fn log_writer_keeps_lines_whole() {
+        let out = captured(|| {
+            let mut log = LogWriter::default();
+            log.write_all(b"a").unwrap();
+            emit(&Event::Unpaired);
+            log.write_all(b"b\n").unwrap();
+        });
+        assert_eq!(out, "{\"type\":\"Unpaired\"}\nab\n");
     }
 
     fn run(bytes: &[u8]) -> (usize, Vec<Command>) {
