@@ -102,7 +102,7 @@ pub struct RemoteShare {
 
 struct State {
     out: Sender<ShareOut>,
-    /// Bumped at every `attach`, so that the reader of a replaced helper changes nothing.
+    /// Bumped whenever a helper is let go, so that its threads change nothing any more.
     conn: u64,
     /// The attached helper's writer thread.
     helper: Option<Sender<ShareCmd>>,
@@ -112,9 +112,17 @@ struct State {
     link: Option<Option<u64>>,
     /// Ids of the batches offered over the current link, either way, and not yet over.
     offered: BTreeSet<u32>,
-    /// Name and file count of the batch that reported progress and no outcome yet.
-    sending: Option<(String, u32)>,
-    receiving: Option<(String, u32)>,
+    /// The batch under way, which has had no outcome yet.
+    sending: Option<Open>,
+    receiving: Option<Open>,
+}
+
+/// What the `Batch` of a batch cut off by the helper says.
+struct Open {
+    name: String,
+    folder: bool,
+    /// 0 until the first `File` event, which also gives the name.
+    count: u32,
 }
 
 impl RemoteShare {
@@ -139,7 +147,6 @@ impl RemoteShare {
         let conn = {
             let mut s = self.state.lock().unwrap();
             s.lost();
-            s.conn += 1;
             let replay = [s.enabled.map(ShareCmd::Enabled), s.side.map(ShareCmd::Side), s.link.map(ShareCmd::Link)];
             for cmd in replay.into_iter().flatten() {
                 let _ = tx.send(cmd);
@@ -147,24 +154,28 @@ impl RemoteShare {
             s.helper = Some(tx);
             s.conn
         };
-        let state = self.state.clone();
-        let spawned =
-            thread::Builder::new().name("helper-write".into()).spawn(move || write_frames(rx, w)).and_then(|_| {
-                thread::Builder::new().name("helper-read".into()).spawn(move || loop {
-                    let frame = read_frame::<WireOut>(&mut r);
-                    let mut s = state.lock().unwrap();
-                    if s.conn != conn {
-                        return;
+        let (state, written) = (self.state.clone(), self.state.clone());
+        let writer = move || {
+            write_frames(rx, w);
+            // A failed write: a pipe need not end the reader for it.
+            written.lock().unwrap().lost_if(conn);
+        };
+        let spawned = thread::Builder::new().name("helper-write".into()).spawn(writer).and_then(|_| {
+            thread::Builder::new().name("helper-read".into()).spawn(move || loop {
+                let frame = read_frame::<WireOut>(&mut r);
+                let mut s = state.lock().unwrap();
+                if s.conn != conn {
+                    return;
+                }
+                match frame {
+                    Ok(f) => s.on_frame(f),
+                    Err(e) => {
+                        warn!("clipboard and file helper gone: {e}");
+                        return s.lost();
                     }
-                    match frame {
-                        Ok(f) => s.on_frame(f),
-                        Err(e) => {
-                            warn!("clipboard and file helper gone: {e}");
-                            return s.lost();
-                        }
-                    }
-                })
-            });
+                }
+            })
+        });
         if let Err(e) = spawned {
             warn!("clipboard and file sharing disabled: {e}");
             self.state.lock().unwrap().lost();
@@ -187,26 +198,61 @@ impl Share for RemoteShare {
             ShareCmd::Peer(m) if s.helper.is_some() => s.track(m),
             _ => {}
         }
+        // Noted only once the helper has it: what it never got is answered below instead.
+        let sent = match &cmd {
+            ShareCmd::SendFiles { paths, folder, .. } => {
+                Some(Open { name: file_name(paths), folder: *folder, count: 0 })
+            }
+            _ => None,
+        };
         let cmd = match &s.helper {
             Some(helper) => match helper.send(cmd) {
-                Ok(()) => return,
+                Ok(()) => {
+                    if let Some(open) = sent {
+                        s.sending.get_or_insert(open);
+                    }
+                    return;
+                }
                 Err(SendError(cmd)) => cmd,
             },
             None => cmd,
         };
-        if let ShareCmd::SendFiles { paths, folder, .. } = cmd {
-            let name = paths.first().and_then(|p| Path::new(p).file_name());
-            let name = name.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            s.not_connected(FileDir::Send, name, folder, 0);
+        match cmd {
+            ShareCmd::SendFiles { paths, folder, .. } => {
+                s.not_connected(FileDir::Send, Open { name: file_name(&paths), folder, count: 0 })
+            }
+            ShareCmd::Peer(m) => s.refuse(&m),
+            _ => {}
         }
     }
 }
 
+fn file_name(paths: &[String]) -> String {
+    let name = paths.first().and_then(|p| Path::new(p).file_name());
+    name.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
 impl State {
-    fn not_connected(&self, dir: FileDir, name: String, folder: bool, count: u32) {
+    fn not_connected(&self, dir: FileDir, open: Open) {
+        let Open { name, folder, count } = open;
         let result = BatchResult::Failed { reason: "not_connected".into() };
         let event = Event::Batch { dir, name, folder, count, ok: 0, failed: 0, result, clip: false };
         let _ = self.out.send(ShareOut::Event(event));
+    }
+
+    /// Answers for the helper what would leave the peer waiting.
+    fn refuse(&mut self, m: &Msg) {
+        let Some(link) = self.link.flatten() else { return };
+        let answer = match *m {
+            Msg::FilesOffer { batch, .. } => {
+                Msg::FilesReply { batch, accept: false, reason: Some("not_connected".into()) }
+            }
+            Msg::BlobStart { id, .. } => Msg::BlobCancel { id },
+            _ => return,
+        };
+        // A refused offer is over.
+        self.track(&answer);
+        let _ = self.out.send(ShareOut::ToPeer(link, answer));
     }
 
     /// Follows which batches are offered and not over.
@@ -247,7 +293,11 @@ impl State {
     fn watch(&mut self, event: &Event) {
         match event {
             Event::File { dir, name, count, .. } => {
-                self.open(*dir).get_or_insert_with(|| (name.clone(), *count));
+                let unnamed = || Open { name: String::new(), folder: false, count: 0 };
+                let open = self.open(*dir).get_or_insert_with(unnamed);
+                if open.count == 0 {
+                    (open.name, open.count) = (name.clone(), *count);
+                }
             }
             // "busy" refuses another batch: the running one goes on.
             Event::Batch { result: BatchResult::Failed { reason }, .. } if reason == "busy" => {}
@@ -256,15 +306,23 @@ impl State {
         }
     }
 
-    fn open(&mut self, dir: FileDir) -> &mut Option<(String, u32)> {
+    fn open(&mut self, dir: FileDir) -> &mut Option<Open> {
         match dir {
             FileDir::Send => &mut self.sending,
             FileDir::Recv => &mut self.receiving,
         }
     }
 
+    /// `lost`, unless helper `conn` was let go already.
+    fn lost_if(&mut self, conn: u64) {
+        if self.conn == conn {
+            self.lost();
+        }
+    }
+
     /// The helper is gone: what it had in progress ends here, for the GUI and the peer.
     fn lost(&mut self) {
+        self.conn += 1;
         self.helper = None;
         let offered = std::mem::take(&mut self.offered);
         if let Some(link) = self.link.flatten() {
@@ -274,8 +332,8 @@ impl State {
             }
         }
         for dir in [FileDir::Send, FileDir::Recv] {
-            if let Some((name, count)) = self.open(dir).take() {
-                self.not_connected(dir, name, false, count);
+            if let Some(open) = self.open(dir).take() {
+                self.not_connected(dir, open);
             }
         }
     }
@@ -431,6 +489,76 @@ mod tests {
         drop(old_w);
         s.send(ShareCmd::Reset);
         assert_eq!(cmd(&mut r), ShareCmd::Reset);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn without_a_helper_what_the_peer_starts_is_refused() {
+        let (s, rx) = remote();
+        s.send(ShareCmd::Peer(offer(1))); // no link: nobody to answer
+        s.send(ShareCmd::Link(Some(3)));
+        s.send(ShareCmd::Peer(offer(9)));
+        let reason = Some("not_connected".into());
+        assert_eq!(next(&rx), ShareOut::ToPeer(3, Msg::FilesReply { batch: 9, accept: false, reason }));
+        s.send(ShareCmd::Peer(Msg::BlobStart { id: 7, kind: BlobKind::ClipboardImage, len: 10 }));
+        assert_eq!(next(&rx), ShareOut::ToPeer(3, Msg::BlobCancel { id: 7 }));
+    }
+
+    fn send_folder(s: &RemoteShare) {
+        s.send(ShareCmd::SendFiles { paths: vec!["/a/dir".into()], folder: true, paused: false });
+    }
+
+    /// The `Batch` a folder send ends with when the helper goes.
+    fn folder_lost(name: &str, count: u32) -> ShareOut {
+        let mut e = batch(FileDir::Send, name, count, "not_connected");
+        if let Event::Batch { folder, .. } = &mut e {
+            *folder = true;
+        }
+        ShareOut::Event(e)
+    }
+
+    #[test]
+    fn helper_death_during_the_scan_fails_the_send() {
+        let (s, rx) = remote();
+        let (r, w) = attach(&s);
+        send_folder(&s);
+        drop((r, w));
+        assert_eq!(next(&rx), folder_lost("dir", 0));
+    }
+
+    #[test]
+    fn a_send_handed_to_the_helper_is_open_until_its_batch() {
+        let (s, rx) = remote();
+        let (r, mut w) = attach(&s);
+        // The first progress names it; a second send refused as busy does not close it.
+        send_folder(&s);
+        event(&mut w, &progress(FileDir::Send, "a.txt"));
+        event(&mut w, &batch(FileDir::Send, "other", 0, "busy"));
+        next(&rx);
+        next(&rx);
+        drop((r, w));
+        assert_eq!(next(&rx), folder_lost("a.txt", 3));
+        // One that ended before any progress is not failed again.
+        let (r, mut w) = attach(&s);
+        send_folder(&s);
+        event(&mut w, &batch(FileDir::Send, "dir", 0, "unreadable"));
+        next(&rx);
+        drop((r, w));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn a_failed_write_detaches_the_helper() {
+        let (s, rx) = remote();
+        let (r, mut w) = attach(&s);
+        event(&mut w, &progress(FileDir::Send, "s"));
+        next(&rx);
+        // Its input is gone, but its output does not end.
+        drop(r);
+        s.send(ShareCmd::Reset);
+        assert_eq!(next(&rx), ShareOut::Event(batch(FileDir::Send, "s", 3, "not_connected")));
+        // What the detached helper still says is not listened to.
+        let _ = write_frame(&mut w, &WireOut::ToPeer(1, offer(1)));
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
     }
 
