@@ -61,6 +61,8 @@ Source: "..\..\dist\windows\local-kvm.exe"; DestDir: "{app}"; Flags: ignoreversi
 [Icons]
 Name: "{autoprograms}\Local KVM"; Filename: "{app}\local-kvm.exe"
 Name: "{autodesktop}\Local KVM"; Filename: "{app}\local-kvm.exe"; Tasks: desktopicon
+; In place of the per-user install's desktop shortcut, which goes away with it.
+Name: "{autodesktop}\Local KVM"; Filename: "{app}\local-kvm.exe"; Check: HadOldDesktopIcon
 
 [Registry]
 ; "Open at login" (set by the app) is removed on uninstall; nothing is written on install.
@@ -69,8 +71,6 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: 
 [Run]
 ; As the user, not as the administrator setup runs as.
 Filename: "{app}\local-kvm.exe"; Description: "{cm:LaunchProgram,Local KVM}"; Flags: nowait postinstall skipifsilent runasoriginaluser
-; The app updating itself runs this installer silently with /RELAUNCH=1 and wants to be back afterwards.
-Filename: "{app}\local-kvm.exe"; Flags: nowait runasoriginaluser; Check: RelaunchRequested
 
 [UninstallDelete]
 ; The logs of the service and its engine.
@@ -84,9 +84,20 @@ const
   OldUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{0C3F2396-5F37-4925-9989-D94855F13026}_is1';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
 
+var
+  // The service was running when setup stopped it; the install got to where it starts it again.
+  StoppedService, ReachedPostInstall: Boolean;
+
+// The app updating itself runs this installer silently with /RELAUNCH=1 and wants to be back
+// afterwards.
 function RelaunchRequested: Boolean;
 begin
   Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
+function HadOldDesktopIcon: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{userdesktop}\Local KVM.lnk'));
 end;
 
 // Runs a program of System32 hidden and waits; its exit code, or -1 when it did not start.
@@ -139,12 +150,20 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
+  if OutputHas('sc query ' + ServiceName, 'RUNNING') then
+    StoppedService := True;
   if not StopEverything then
   begin
     Result := 'Local KVM is still running. Restart the computer and run this setup again.';
     Log(Result);
-    Sc('start ' + ServiceName);
   end;
+end;
+
+// Setup ended early, cancelled or failed: do not leave the service stopped.
+procedure DeinitializeSetup;
+begin
+  if StoppedService and not ReachedPostInstall then
+    Sc('start ' + ServiceName);
 end;
 
 procedure Report(const Failed: String);
@@ -210,6 +229,21 @@ begin
     Log('cannot delete ' + FileName);
 end;
 
+// Where the per-user install is: what its uninstall key says, when that is a full path to a
+// folder with the app in it (the user can write the key), else its default folder.
+function OldInstallDir: String;
+var
+  Value: String;
+begin
+  Result := ExpandConstant('{localappdata}\Programs\Local KVM');
+  if not RegQueryStringValue(HKEY_CURRENT_USER, OldUninstallKey, 'InstallLocation', Value) then
+    exit;
+  Value := RemoveBackslashUnlessRoot(Value);
+  if (Length(Value) > 3) and (Copy(Value, 2, 2) = ':\') then
+    if FileExists(Value + '\local-kvm.exe') then
+      Result := ExpandFileName(Value);
+end;
+
 // Removes the per-user install by hand: its uninstaller ends the process tree of local-kvm.exe,
 // which this setup is in when the app updates itself. Only these files; %APPDATA%\local-kvm
 // (settings and pairing) stays.
@@ -217,8 +251,8 @@ procedure RemoveOldInstall;
 var
   Dir: String;
 begin
-  Dir := ExpandConstant('{localappdata}\Programs\Local KVM');
-  // Not when /DIR= put this install there.
+  Dir := OldInstallDir;
+  // Not when this install is in that folder.
   if CompareText(Dir, ExpandConstant('{app}')) = 0 then
     exit;
   DeleteOld(Dir + '\local-kvm.exe');
@@ -228,6 +262,7 @@ begin
   // Only when empty.
   RemoveDir(Dir);
   DeleteOld(ExpandConstant('{userprograms}\Local KVM.lnk'));
+  // [Icons] has put one for all users in its place.
   DeleteOld(ExpandConstant('{userdesktop}\Local KVM.lnk'));
   if RegKeyExists(HKEY_CURRENT_USER, OldUninstallKey) then
     RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, OldUninstallKey);
@@ -238,13 +273,21 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
 begin
   if CurStep = ssPostInstall then
   begin
+    ReachedPostInstall := True;
     RemoveOldInstall;
     RegisterService;
     AddFirewallRule;
     StartService;
+    // Here and not in [Run], which comes before the service is there: the app would do without
+    // it. As the user, not as the administrator setup runs as.
+    if RelaunchRequested then
+      if not ExecAsOriginalUser(ExpandConstant('{app}\local-kvm.exe'), '', '', SW_SHOWNORMAL, ewNoWait, Code) then
+        Log(Format('cannot start the app again (error %d)', [Code]));
   end;
 end;
 
