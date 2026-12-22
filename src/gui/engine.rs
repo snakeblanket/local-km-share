@@ -43,6 +43,11 @@ pub fn is_current(live: Option<u64>, gen: u64, msg: &Incoming) -> bool {
 
 /// What an engine told to stop, and then its helper, get before they are killed.
 const STOP_GRACE: Duration = Duration::from_millis(1500);
+/// The same for an engine of the service, which the service gives 2 s.
+const SERVICE_STOP_GRACE: Duration = Duration::from_secs(3);
+/// How long an installed service that cannot be used is asked before doing without it: it may
+/// not be up yet right after login.
+const SERVICE_GRACE: Duration = Duration::from_secs(60);
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 /// Starts the helper of the engine in a session.
@@ -73,9 +78,37 @@ pub enum NoEngine {
 /// What asking the service came to.
 enum Opened {
     Service(Link),
-    /// Do without the service, for this reason.
-    User(String),
-    Wait(String),
+    /// It will by itself later.
+    Refused(String),
+    /// The service cannot be used: `Grace` says what then.
+    Broken {
+        why: String,
+        installed: bool,
+        console: bool,
+    },
+}
+
+/// Since when an installed service has been unusable at the console.
+#[derive(Default)]
+pub struct Grace {
+    since: Option<Instant>,
+}
+
+impl Grace {
+    /// Whether to do without the service after it failed at `now`: at once when it is not
+    /// installed (a portable copy), else only after `SERVICE_GRACE` at the console. A session
+    /// that is not at the console never does: a user's engine there would be of no use, and a
+    /// second one.
+    fn fall_back(&mut self, installed: bool, console: bool, now: Instant) -> bool {
+        if !installed {
+            return true;
+        }
+        if !console {
+            self.since = None;
+            return false;
+        }
+        now.saturating_duration_since(*self.since.get_or_insert(now)) >= SERVICE_GRACE
+    }
 }
 
 /// Whether to run through the service: only on Windows, when wanted and `connect` succeeds;
@@ -90,9 +123,13 @@ fn choose_mode(windows: bool, wanted: bool, connect: impl FnOnce() -> Result<(),
     }
 }
 
-/// Asks the service for an engine. A session that is not at the console never does without
-/// the service: a user's engine there would be of no use, and a second one.
-fn open_service(connect: impl FnOnce() -> Result<Link, NoEngine>, console: impl FnOnce() -> bool) -> Opened {
+/// Asks the service for an engine; on failure also whether it is installed and whether this
+/// session has the console.
+fn open_service(
+    connect: impl FnOnce() -> Result<Link, NoEngine>,
+    installed: impl FnOnce() -> bool,
+    console: impl FnOnce() -> bool,
+) -> Opened {
     let (mut link, mut refused) = (None, None);
     let (_, broken) = choose_mode(true, true, || match connect() {
         Ok(l) => {
@@ -106,11 +143,11 @@ fn open_service(connect: impl FnOnce() -> Result<Link, NoEngine>, console: impl 
         }
         Err(NoEngine::Broken(why)) => Err(why),
     });
-    match (link, refused, broken) {
-        (Some(link), ..) => Opened::Service(link),
-        (_, Some(why), _) => Opened::Wait(why),
-        (.., Some(why)) if console() => Opened::User(why),
-        (.., why) => Opened::Wait(why.unwrap_or_default()),
+    match (link, broken) {
+        (Some(link), _) => Opened::Service(link),
+        (None, Some(why)) => Opened::Broken { why, installed: installed(), console: console() },
+        // Neither a link nor a failure: it refused.
+        (None, None) => Opened::Refused(refused.unwrap_or_default()),
     }
 }
 
@@ -159,7 +196,27 @@ mod service_link {
     /// How long a given-up engine gets to be gone, so that its port is free.
     const GONE_WAIT: Duration = Duration::from_secs(8);
 
+    /// Whether the service is registered here; a portable copy has none.
+    pub fn installed() -> bool {
+        use windows_service::service::ServiceAccess;
+        use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+        const DOES_NOT_EXIST: i32 = 1060;
+        let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else {
+            return false;
+        };
+        match manager.open_service(crate::svcpolicy::SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
+            Ok(_) => true,
+            // Refused access, say: it is there.
+            Err(windows_service::Error::Winapi(e)) => e.raw_os_error() != Some(DOES_NOT_EXIST),
+            Err(_) => false,
+        }
+    }
+
     pub fn connect() -> Result<Link, NoEngine> {
+        // Not worth waiting for its pipe.
+        if !installed() {
+            return Err(NoEngine::Broken("the service is not installed".into()));
+        }
         let broken = |what: &str, e: &dyn std::fmt::Display| NoEngine::Broken(format!("{what}: {e}"));
         let session = crate::win::service::own_session().map_err(|e| broken("no session id", &e))?;
         let Duplex { mut r, mut w } =
@@ -201,6 +258,10 @@ mod service_link {
 
 #[cfg(not(windows))]
 mod service_link {
+    pub fn installed() -> bool {
+        false
+    }
+
     pub fn connect() -> Result<super::Link, super::NoEngine> {
         Err(super::NoEngine::Broken("there is no service on this system".into()))
     }
@@ -307,6 +368,40 @@ impl Output {
     }
 }
 
+/// A start given up while under way. It is over once its engine, if it still got one, is gone:
+/// until then another engine would run beside it.
+pub struct Abandoned {
+    opened: Receiver<Opened>,
+    gone: Option<Arc<AtomicBool>>,
+}
+
+impl Abandoned {
+    pub fn done(&mut self) -> bool {
+        if let Some(gone) = &self.gone {
+            return gone.load(Ordering::SeqCst);
+        }
+        match self.opened.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => false,
+            Ok(Opened::Service(Link { mut r, w, control, .. })) => {
+                // Closing them ends the engine; its pipe ending says it is gone.
+                drop((w, control));
+                let gone = Arc::new(AtomicBool::new(false));
+                let ended = gone.clone();
+                let spawned = thread::Builder::new().name("engine-abandoned".into()).spawn(move || {
+                    let _ = io::copy(&mut r, &mut io::sink());
+                    ended.store(true, Ordering::SeqCst);
+                });
+                if spawned.is_err() {
+                    return true;
+                }
+                self.gone = Some(gone);
+                false
+            }
+            _ => true,
+        }
+    }
+}
+
 /// How a start that was not done at once ended.
 #[derive(Debug)]
 pub enum Started {
@@ -374,7 +469,7 @@ impl EngineProcess {
     ) -> Result<EngineProcess> {
         let wake: Wake = Arc::new(wake);
         if cfg!(windows) && service {
-            let open = || open_service(service_link::connect, in_console_session);
+            let open = || open_service(service_link::connect, service_link::installed, in_console_session);
             return Self::starting(config, generation, tx, wake, open, Box::new(spawn_helper));
         }
         let out = Output { generation, tx, wake };
@@ -430,7 +525,7 @@ impl EngineProcess {
     }
 
     /// Takes the outcome of a start that was not done at once: `Some` one time.
-    pub fn poll_start(&mut self) -> Option<Started> {
+    pub fn poll_start(&mut self, grace: &mut Grace) -> Option<Started> {
         let Backend::Starting(rx, _) = &self.backend else { return None };
         let opened = match rx.try_recv() {
             Ok(opened) => Some(opened),
@@ -440,6 +535,7 @@ impl EngineProcess {
         let Backend::Starting(_, spawn) = std::mem::replace(&mut self.backend, Backend::Over) else { return None };
         Some(match opened {
             Some(Opened::Service(link)) => {
+                *grace = Grace::default();
                 let ended = Arc::new(AtomicBool::new(false));
                 self.out.pump(link.r, true, Some(ended.clone()));
                 let mut helper =
@@ -448,15 +544,23 @@ impl EngineProcess {
                 self.backend = Backend::Service(Service { w: link.w, _control: link.control, ended, helper });
                 Started::Ready
             }
-            Some(Opened::User(why)) => match Self::child(&self.config, &self.out) {
-                Ok(backend) => {
-                    self.backend = backend;
-                    self.fallback = Some(why);
-                    Started::Ready
+            Some(Opened::Refused(why)) => {
+                *grace = Grace::default();
+                Started::Wait(why)
+            }
+            Some(Opened::Broken { why, installed, console }) => {
+                if !grace.fall_back(installed, console, Instant::now()) {
+                    return Some(Started::Wait(why));
                 }
-                Err(e) => Started::Failed(format!("{e:#} (the service was not used: {why})")),
-            },
-            Some(Opened::Wait(why)) => Started::Wait(why),
+                match Self::child(&self.config, &self.out) {
+                    Ok(backend) => {
+                        self.backend = backend;
+                        self.fallback = Some(why);
+                        Started::Ready
+                    }
+                    Err(e) => Started::Failed(format!("{e:#} (the service was not used: {why})")),
+                }
+            }
             None => Started::Failed("starting the engine ended without a result".into()),
         })
     }
@@ -495,11 +599,16 @@ impl EngineProcess {
         }
     }
 
-    /// Closing stdin (or the pipes) tells the engine to release keys/buttons and exit; it, or
-    /// the helper of a service engine, is killed if it has not within 1.5 s. A start still
-    /// under way is abandoned.
-    pub fn stop(self) {
-        let deadline = Instant::now() + STOP_GRACE;
+    /// Closing stdin (or the pipes) tells the engine to release keys/buttons and exit. A child
+    /// engine is killed if it has not within 1.5 s; a service engine, which the service ends,
+    /// is waited for 3 s, and its helper is killed then. A start still under way is given up
+    /// and returned: its engine may yet appear.
+    pub fn stop(self) -> Option<Abandoned> {
+        let grace = match self.backend {
+            Backend::Service(_) => SERVICE_STOP_GRACE,
+            _ => STOP_GRACE,
+        };
+        let deadline = Instant::now() + grace;
         let wait = |done: &mut dyn FnMut() -> bool| {
             while Instant::now() < deadline {
                 if done() {
@@ -526,8 +635,10 @@ impl EngineProcess {
                 });
                 // Dropping `helper` kills what is left.
             }
-            Backend::Starting(..) | Backend::Over => {}
+            Backend::Starting(opened, _) => return Some(Abandoned { opened, gone: None }),
+            Backend::Over => {}
         }
+        None
     }
 }
 
@@ -605,13 +716,80 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_or_displaced_start_waits_and_never_falls_back() {
+    fn what_asking_the_service_came_to() {
         let refused = || Err(NoEngine::Refused("not the console session".into()));
-        assert!(matches!(open_service(refused, || true), Opened::Wait(e) if e == "not the console session"));
-        let broken = || Err(NoEngine::Broken("gone".into()));
-        assert!(matches!(open_service(broken, || false), Opened::Wait(e) if e == "gone"));
-        assert!(matches!(open_service(broken, || true), Opened::User(e) if e == "gone"));
-        assert!(matches!(open_service(|| Ok(link().0), || true), Opened::Service(_)));
+        let got = open_service(refused, || panic!(), || panic!());
+        assert!(matches!(got, Opened::Refused(e) if e == "not the console session"));
+        let got = open_service(|| Err(NoEngine::Broken("gone".into())), || true, || false);
+        assert!(matches!(got, Opened::Broken { why, installed: true, console: false } if why == "gone"));
+        assert!(matches!(open_service(|| Ok(link().0), || panic!(), || panic!()), Opened::Service(_)));
+    }
+
+    #[test]
+    fn an_installed_service_is_given_time_before_doing_without_it() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut g = Grace::default();
+        assert!(g.fall_back(false, true, t0), "a portable copy: at once, at the console or not");
+        assert!(g.fall_back(false, false, t0));
+        let mut g = Grace::default();
+        assert!(!g.fall_back(true, true, at(0)));
+        assert!(!g.fall_back(true, true, at(59)));
+        assert!(g.fall_back(true, true, at(60)));
+        // Another session: never, and the time starts over afterwards.
+        assert!(!g.fall_back(true, false, at(1000)));
+        assert!(!g.fall_back(true, true, at(2000)));
+        assert!(g.fall_back(true, true, at(2060)));
+    }
+
+    #[test]
+    fn a_broken_service_within_the_grace_is_waited_for() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let open = || Opened::Broken { why: "not up yet".into(), installed: true, console: true };
+        let helper: HelperSpawn = Box::new(|_| panic!("no engine, no helper"));
+        let mut e = EngineProcess::starting(Path::new("x"), 1, tx, Arc::new(|| {}), open, helper).unwrap();
+        let mut grace = Grace::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let got = loop {
+            if let Some(got) = e.poll_start(&mut grace) {
+                break got;
+            }
+            assert!(Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(matches!(got, Started::Wait(r) if r == "not up yet"));
+    }
+
+    /// A start given up is not over until the engine it may still get is gone.
+    #[test]
+    fn an_abandoned_start_is_over_once_its_engine_is_gone() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (link, events, mut commands) = link();
+        let open = move || {
+            wait.recv().unwrap();
+            Opened::Service(link)
+        };
+        let helper: HelperSpawn = Box::new(|_| panic!("given up: no helper"));
+        let e = EngineProcess::starting(Path::new("x"), 1, tx, Arc::new(|| {}), open, helper).unwrap();
+        let mut abandoned = e.stop().expect("a start under way");
+        assert!(!abandoned.done(), "still asking");
+        go.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // The engine got is given up (its pipes are closed), and not over while it runs.
+        let (closed_tx, closed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || closed_tx.send(commands.read(&mut [0; 1]).unwrap()));
+        while closed.try_recv().is_err() {
+            assert!(!abandoned.done(), "the engine still runs");
+            assert!(Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!abandoned.done(), "the engine still runs");
+        drop(events);
+        while !abandoned.done() {
+            assert!(Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -655,7 +833,7 @@ mod tests {
             EngineProcess::starting(Path::new("x"), 5, tx, Arc::new(|| {}), move || Opened::Service(link), helper)
                 .unwrap();
         assert!(!e.is_ready(), "nothing blocks the caller");
-        assert!(matches!(wait_for(|| e.poll_start()), Started::Ready));
+        assert!(matches!(wait_for(|| e.poll_start(&mut Grace::default())), Started::Ready));
         assert!(e.is_ready() && e.fallback().is_none());
         (e, rx, TestPipes { events, commands, spawned })
     }
@@ -706,9 +884,27 @@ mod tests {
     fn a_waiting_start_is_reported() {
         let (tx, _rx) = std::sync::mpsc::channel();
         let helper: HelperSpawn = Box::new(|_| panic!("no engine, no helper"));
-        let open = || Opened::Wait("not the console session".into());
+        let open = || Opened::Refused("not the console session".into());
         let mut e = EngineProcess::starting(Path::new("x"), 1, tx, Arc::new(|| {}), open, helper).unwrap();
-        assert!(matches!(wait_for(|| e.poll_start()), Started::Wait(r) if r == "not the console session"));
+        assert!(
+            matches!(wait_for(|| e.poll_start(&mut Grace::default())), Started::Wait(r) if r == "not the console session")
+        );
+    }
+
+    /// The service gives its engine 2 s to stop: the port is not free before that.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_waits_for_a_slow_service_engine() {
+        let (e, _rx, p) = service_engine("sleep 30");
+        let events = p.events;
+        let engine = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(2200));
+            drop(events);
+        });
+        let started = Instant::now();
+        e.stop();
+        assert!(started.elapsed() >= Duration::from_millis(2200), "{:?}", started.elapsed());
+        engine.join().unwrap();
     }
 
     #[test]

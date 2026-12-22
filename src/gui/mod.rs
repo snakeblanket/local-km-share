@@ -19,7 +19,9 @@ use crate::ipc::{Command, PeerSummary};
 use crate::platform::PermissionStatus;
 use anyhow::{anyhow, Result};
 use eframe::egui;
-use engine::{in_console_session, is_current, EngineProcess, Incoming, RestartPolicy, Started, Tagged};
+use engine::{
+    in_console_session, is_current, Abandoned, EngineProcess, Grace, Incoming, RestartPolicy, Started, Tagged,
+};
 use i18n::{fill, Lang, T};
 use model::{Action, Confirm, Model, Screen};
 use onboarding::OnboardingUi;
@@ -37,6 +39,8 @@ const PROBE_EVERY: Duration = Duration::from_millis(1500);
 const PROBE_MAX: Duration = Duration::from_secs(30);
 /// How often the service is asked again while it will not start an engine for this session.
 const SERVICE_RETRY: Duration = Duration::from_secs(2);
+/// How soon a given-up start is looked at again when an engine is to be started.
+const ABANDONED_POLL: Duration = Duration::from_millis(100);
 
 fn config_path() -> PathBuf {
     config::config_dir().join("config.toml")
@@ -196,8 +200,10 @@ struct App {
     restarts: RestartPolicy,
     /// When to ask the service again (another session has the console, for one).
     retry_at: Option<Instant>,
-    /// The service's refusal is in the log: not again until an engine runs.
-    waiting: bool,
+    /// How long the installed service has been unusable.
+    grace: Grace,
+    /// A start given up while under way: no other engine before it is over.
+    abandoned: Option<Abandoned>,
     /// Prefs written to config.toml while an engine was starting, which may have read it before.
     unsent_prefs: bool,
     instance: Receiver<()>,
@@ -256,7 +262,8 @@ impl App {
             engine_rx,
             restarts: RestartPolicy::default(),
             retry_at: None,
-            waiting: false,
+            grace: Grace::default(),
+            abandoned: None,
             unsent_prefs: false,
             instance,
             tray,
@@ -282,6 +289,11 @@ impl App {
         if !self.config_ok || !perms_ok(self.perms) || self.engine.is_some() {
             return;
         }
+        if self.abandoned.as_mut().is_some_and(|a| !a.done()) {
+            self.retry_at = Some(Instant::now() + ABANDONED_POLL);
+            return;
+        }
+        self.abandoned = None;
         self.retry_at = None;
         self.unsent_prefs = false;
         let ctx = self.ctx.clone();
@@ -301,13 +313,14 @@ impl App {
     }
 
     fn engine_failed(&mut self, msg: String) {
+        self.model.service_waiting = None;
         self.model.push_log(msg.clone());
         self.model.error = Some(msg);
     }
 
     fn engine_ready(&mut self) {
         self.model.error = None; // a fresh start clears an earlier spawn or restart failure
-        self.waiting = false;
+        self.model.service_waiting = None;
         let fallback = self.engine.as_ref().and_then(EngineProcess::fallback).map(str::to_string);
         if let Some(why) = &fallback {
             self.model.push_log(format!("running without the service: {why}"));
@@ -363,7 +376,7 @@ impl App {
     /// while none runs, and one of the other kind is started.
     fn switch_mode(&mut self, p: &Prefs) {
         self.stop_engine();
-        self.model.service_fallback = None;
+        self.grace = Grace::default();
         self.model.act(Action::SetPrefs(p.clone()), Instant::now()); // no engine: nothing to send
         self.save_prefs(p);
         self.restarts = RestartPolicy::default();
@@ -622,6 +635,7 @@ impl App {
             self.model.push_log("engine stopped for restart".to_string());
         }
         self.restarts = RestartPolicy::default();
+        self.grace = Grace::default();
         self.start_engine();
     }
 
@@ -629,9 +643,11 @@ impl App {
     fn stop_engine(&mut self) -> bool {
         let engine = self.engine.take();
         let stopped = engine.is_some();
-        if let Some(e) = engine {
-            e.stop();
+        if let Some(abandoned) = engine.and_then(EngineProcess::stop) {
+            self.abandoned = Some(abandoned);
         }
+        self.model.service_fallback = None;
+        self.model.service_waiting = None;
         // Also covers an exit still being handled, which the caller supersedes.
         if self.model.engine_running {
             self.model.act(Action::EngineExited { permissions_ok: true }, Instant::now());
@@ -644,7 +660,7 @@ impl App {
     /// A start that has ended, or an engine that exited by itself: re-check permissions, then
     /// restart it or ask for them.
     fn poll_engine(&mut self) {
-        match self.engine.as_mut().and_then(EngineProcess::poll_start) {
+        match self.engine.as_mut().and_then(|e| e.poll_start(&mut self.grace)) {
             Some(Started::Ready) => self.engine_ready(),
             Some(Started::Wait(why)) => {
                 self.engine = None;
@@ -662,8 +678,9 @@ impl App {
 
     /// No engine for now, and none of the restarts used up: ask again in a while.
     fn wait_for_service(&mut self, why: &str) {
-        if !std::mem::replace(&mut self.waiting, true) {
+        if self.model.service_waiting.as_deref() != Some(why) {
             self.model.push_log(format!("no engine yet ({why}); trying again until there is one"));
+            self.model.service_waiting = Some(why.to_string());
         }
         self.retry_at = Some(Instant::now() + SERVICE_RETRY);
     }
@@ -673,7 +690,7 @@ impl App {
             return;
         }
         // While another session has the console there is nothing to ask for.
-        if self.waiting && !in_console_session() {
+        if self.model.service_waiting.is_some() && !in_console_session() {
             self.retry_at = Some(now + SERVICE_RETRY);
         } else {
             self.start_engine();
@@ -686,6 +703,7 @@ impl App {
         if let Some(e) = self.engine.take() {
             e.stop(); // returns at once when it has exited
         }
+        self.model.service_fallback = None;
         self.model.push_log(why);
         // Down at once: nothing is shown as connected, its late events are dropped, and
         // prefs set before the probe returns are written directly.

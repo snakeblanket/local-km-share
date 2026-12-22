@@ -95,6 +95,7 @@ macro_rules! tr {
 
 tr! {
     ServiceMode => ("관리자 권한 창과 잠금 화면에서도 조작", "Also control admin windows and the lock screen"),
+    ServiceWaiting => ("서비스를 기다리는 중: {name}", "Waiting for the service: {name}"),
     ServiceFallback => (
         "서비스를 사용할 수 없어 일반 권한으로 동작 중: {name}",
         "Running without administrator rights, the service cannot be used: {name}"

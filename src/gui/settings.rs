@@ -152,6 +152,17 @@ fn slow_hint(ui: &mut Ui, m: &Model, lang: Lang) {
     }
 }
 
+/// What keeps the engine from running through the service, if anything does.
+fn service_note(ui: &mut Ui, m: &Model, lang: Lang) {
+    let note = [(T::ServiceWaiting, &m.service_waiting), (T::ServiceFallback, &m.service_fallback)];
+    let color = palette(ui.visuals().dark_mode).warn;
+    for (text, why) in note {
+        if let Some(why) = why {
+            ui.label(RichText::new(fill(text.s(lang), why)).small().color(color));
+        }
+    }
+}
+
 /// Draws the settings window (sidebar of tabs, the active tab on the right); returns what the user did.
 pub fn show(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi) -> Vec<Action> {
     let mut out = Vec::new();
@@ -412,9 +423,7 @@ fn general(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi, out: &mut Ve
             ui.label(T::ServiceMode.s(lang));
             ui.vertical(|ui| {
                 toggle(ui, &mut p.service_mode);
-                if let Some(why) = &m.service_fallback {
-                    ui.label(RichText::new(fill(T::ServiceFallback.s(lang), why)).small().color(c.warn));
-                }
+                service_note(ui, m, lang);
             });
             ui.end_row();
         }
@@ -515,6 +524,7 @@ fn troubleshoot(ui: &mut Ui, m: &Model, lang: Lang, st: &mut SettingsUi) {
     ui.add_space(4.0);
     ui.label(header_text(m, lang));
     slow_hint(ui, m, lang);
+    service_note(ui, m, lang);
     if let Some((id, _)) = &m.me {
         ui.horizontal(|ui| {
             ui.label(muted(ui, T::DeviceId.s(lang)));
