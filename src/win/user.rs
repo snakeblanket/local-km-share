@@ -7,8 +7,9 @@ use std::io;
 #[cfg(all(windows, test))]
 pub(super) use imp::current_sid;
 #[cfg(windows)]
-#[allow(unused_imports)] // used by the `--engine` and `--service` modes (Task 6)
 pub use imp::{impersonate_session, session_sid};
+#[cfg(windows)]
+pub(super) use imp::{session_token, token_sid};
 
 /// Runs `f` as the user stored by `impersonate_session`, or plainly when none is stored (and
 /// always on macOS). If that user cannot be impersonated, `f` does not run at all.
@@ -43,7 +44,6 @@ mod imp {
 
     /// Stores the token of the user logged on to `session`, for `as_user`. Only SYSTEM may ask.
     /// A failure leaves an earlier token in place.
-    #[allow(dead_code)] // called by the `--engine` mode (Task 6)
     pub fn impersonate_session(session: u32) -> io::Result<()> {
         let token = session_token(session)?;
         *TOKEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(token);
@@ -51,12 +51,11 @@ mod imp {
     }
 
     /// The SID (`S-1-5-...`) of the user logged on to `session`. Only SYSTEM may ask.
-    #[allow(dead_code)] // called by the `--engine` mode (Task 6)
     pub fn session_sid(session: u32) -> io::Result<String> {
         token_sid(&session_token(session)?)
     }
 
-    fn session_token(session: u32) -> io::Result<OwnedHandle> {
+    pub fn session_token(session: u32) -> io::Result<OwnedHandle> {
         let mut token = HANDLE::default();
         unsafe {
             WTSQueryUserToken(session, &mut token)?;
@@ -64,7 +63,7 @@ mod imp {
         }
     }
 
-    fn token_sid(token: &OwnedHandle) -> io::Result<String> {
+    pub fn token_sid(token: &OwnedHandle) -> io::Result<String> {
         let token = HANDLE(token.as_raw_handle());
         let mut len = 0;
         // Fails, and only reports the size needed.

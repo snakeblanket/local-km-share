@@ -6,13 +6,10 @@
 //! synchronous pipe handle serializes its reads and writes, so one duplex handle shared by a
 //! reader and a writer thread would deadlock.
 
-// Used by the service, engine and helper modes (Task 6).
-#![allow(dead_code)]
-
 use log::warn;
 use std::ffi::c_void;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -39,11 +36,12 @@ use ::windows::Win32::Storage::FileSystem::{
 };
 use ::windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
-    SetNamedPipeHandleState, NAMED_PIPE_MODE, PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PeekNamedPipe, SetNamedPipeHandleState, NAMED_PIPE_MODE, PIPE_NOWAIT, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use ::windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_NATIVE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 
 const BUFFER: u32 = 64 * 1024;
@@ -148,6 +146,42 @@ fn connect_with(name: &str, timeout: Duration, check: fn(&File) -> io::Result<()
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the two pipes have different servers"));
     }
     Ok(Duplex { r, w })
+}
+
+/// The process id of the client, asked on the server's read half.
+pub fn client_pid(r: &File) -> io::Result<u32> {
+    let mut pid = 0;
+    unsafe { GetNamedPipeClientProcessId(HANDLE(r.as_raw_handle()), &mut pid) }?;
+    Ok(pid)
+}
+
+/// The client's process id and a handle that can end it, however its pid is reused later.
+pub fn client_process(r: &File) -> io::Result<(u32, OwnedHandle)> {
+    let pid = client_pid(r)?;
+    let process = unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, false, pid)?;
+        OwnedHandle::from_raw_handle(h.0)
+    };
+    Ok((pid, process))
+}
+
+/// Ends a process from `client_process`; nothing happens if it is gone already.
+pub fn terminate(process: &OwnedHandle) {
+    let _ = unsafe { TerminateProcess(handle(process), 1) };
+}
+
+/// Reads what has arrived, without waiting: `Ok(0)` when nothing has, an error once the other
+/// end is gone.
+pub fn read_ready(r: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut available = 0;
+    unsafe { PeekNamedPipe(HANDLE(r.as_raw_handle()), None, 0, None, Some(&mut available), None) }?;
+    if available == 0 {
+        return Ok(0);
+    }
+    match r.read(buf)? {
+        0 => Err(io::ErrorKind::BrokenPipe.into()),
+        n => Ok(n),
+    }
 }
 
 /// Fails unless SYSTEM or the administrators own the pipe: an ordinary user cannot make an
@@ -387,7 +421,7 @@ fn is(e: &::windows::core::Error, code: HRESULT) -> bool {
     e.code() == code
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(super) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
@@ -452,6 +486,21 @@ mod tests {
         let b = run(client, 2, 1);
         a.join().unwrap();
         b.join().unwrap();
+    }
+
+    #[test]
+    fn read_ready_never_waits_and_sees_the_client_go() {
+        let name = name("ready");
+        let (mut server, mut client) = pair(&listen(&name), &name);
+        assert_eq!(client_pid(&server.r).unwrap(), std::process::id());
+        let mut buf = [0; 8];
+        assert_eq!(read_ready(&mut server.r, &mut buf).unwrap(), 0);
+        client.w.write_all(b"last").unwrap();
+        drop(client);
+        // What was sent is still read, then the end shows.
+        assert_eq!(read_ready(&mut server.r, &mut buf).unwrap(), 4);
+        assert_eq!(&buf[..4], b"last");
+        assert!(read_ready(&mut server.r, &mut buf).is_err());
     }
 
     #[test]

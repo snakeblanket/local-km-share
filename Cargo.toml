@@ -49,6 +49,7 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Com",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_Registry",
@@ -60,6 +61,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 clipboard-win = "5" # RTF on the clipboard (already pulled in by arboard)
+windows-service = "0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.9"

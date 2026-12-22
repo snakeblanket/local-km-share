@@ -43,7 +43,6 @@ struct State {
 }
 
 /// Starts following the input desktop. Call before `platform::run_hook`.
-#[allow(dead_code)] // called by the `--engine` mode (Task 6)
 pub fn follow(enable: bool) {
     FOLLOWING.store(enable, Ordering::SeqCst);
     if !enable {

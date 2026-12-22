@@ -4,4 +4,6 @@
 pub mod desktop;
 #[cfg(windows)]
 pub mod pipe;
+#[cfg(windows)]
+pub mod service;
 pub mod user;
