@@ -70,7 +70,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: 
 
 [Run]
 ; As the user, not as the administrator setup runs as.
-Filename: "{app}\local-kvm.exe"; Description: "{cm:LaunchProgram,Local KVM}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\local-kvm.exe"; Description: "{cm:LaunchProgram,Local KVM}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: NotRelaunched
 
 [UninstallDelete]
 ; The logs of the service and its engine.
@@ -87,6 +87,8 @@ const
 var
   // The service was running when setup stopped it; the install got to where it starts it again.
   StoppedService, ReachedPostInstall: Boolean;
+  // The app ran when setup ended it; setup has started it again.
+  AppWasRunning, Relaunched: Boolean;
 
 // The app updating itself runs this installer silently with /RELAUNCH=1 and wants to be back
 // afterwards.
@@ -98,6 +100,12 @@ end;
 function HadOldDesktopIcon: Boolean;
 begin
   Result := FileExists(ExpandConstant('{userdesktop}\Local KVM.lnk'));
+end;
+
+// The check of the "Launch" box on the last page: not when setup has started the app itself.
+function NotRelaunched: Boolean;
+begin
+  Result := not Relaunched;
 end;
 
 // Runs a program of System32 hidden and waits; its exit code, or -1 when it did not start.
@@ -136,6 +144,9 @@ var
 begin
   // Returns only once the service has stopped; it fails when there is none or it is not running.
   RunHidden(ExpandConstant('{sys}\net.exe'), 'stop ' + ServiceName);
+  // What is left now is the app and its own children, not the service or its engine.
+  if AppRunning then
+    AppWasRunning := True;
   // No /T: when the app updates itself, this setup is its child.
   RunHidden(ExpandConstant('{sys}\taskkill.exe'), '/F /IM local-kvm.exe');
   Tries := 0;
@@ -188,6 +199,8 @@ begin
     Code := Sc('config ' + Settings);
   if Code <> 0 then
     Report(Format('registering the service (sc error %d)', [Code]));
+  // Start it again when it dies (a failure here is only logged).
+  Sc('failure ' + ServiceName + ' reset= 86400 actions= restart/5000/restart/5000/restart/30000');
 end;
 
 procedure StartService;
@@ -229,8 +242,16 @@ begin
     Log('cannot delete ' + FileName);
 end;
 
+// Whether Dir is Folder or lies inside it.
+function IsUnder(const Dir, Folder: String): Boolean;
+begin
+  Result := Pos(Lowercase(AddBackslash(Folder)), Lowercase(AddBackslash(Dir))) = 1;
+end;
+
 // Where the per-user install is: what its uninstall key says, when that is a full path to a
-// folder with the app in it (the user can write the key), else its default folder.
+// folder with the app in it, else its default folder. The user can write the key, and setup
+// deletes there as administrator: no folder of the system or of all users' programs, and no
+// short name (~) that could stand for one.
 function OldInstallDir: String;
 var
   Value: String;
@@ -241,7 +262,13 @@ begin
   Value := RemoveBackslashUnlessRoot(Value);
   if (Length(Value) > 3) and (Copy(Value, 2, 2) = ':\') then
     if FileExists(Value + '\local-kvm.exe') then
-      Result := ExpandFileName(Value);
+    begin
+      // Without "..", so that the text says where it is.
+      Value := ExpandFileName(Value);
+      if (Pos('~', Value) = 0) and not IsUnder(Value, ExpandConstant('{autopf}'))
+        and not IsUnder(Value, ExpandConstant('{commonpf32}')) and not IsUnder(Value, ExpandConstant('{win}')) then
+        Result := Value;
+    end;
 end;
 
 // Removes the per-user install by hand: its uninstaller ends the process tree of local-kvm.exe,
@@ -284,10 +311,14 @@ begin
     AddFirewallRule;
     StartService;
     // Here and not in [Run], which comes before the service is there: the app would do without
-    // it. As the user, not as the administrator setup runs as.
-    if RelaunchRequested then
-      if not ExecAsOriginalUser(ExpandConstant('{app}\local-kvm.exe'), '', '', SW_SHOWNORMAL, ewNoWait, Code) then
+    // it. As the user, not as the administrator setup runs as. Also after a setup run by hand
+    // that ended the app.
+    if RelaunchRequested or (AppWasRunning and not WizardSilent) then
+    begin
+      Relaunched := ExecAsOriginalUser(ExpandConstant('{app}\local-kvm.exe'), '', '', SW_SHOWNORMAL, ewNoWait, Code);
+      if not Relaunched then
         Log(Format('cannot start the app again (error %d)', [Code]));
+    end;
   end;
 end;
 

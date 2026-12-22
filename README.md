@@ -190,7 +190,7 @@ Local KVM checks GitHub for a newer release about once a day (it sends a plain r
 
 When the release carries a package signed by the project's update key, the app also downloads it in the background (from this repository's releases only), checks the signature with the key built into the app, and the menu then offers **Update and restart**. Nothing is installed or restarted until you choose it. If the check fails, the file is not installed and the menu opens the release page as before. A version run from `target/` or ad-hoc signed cannot update itself.
 
-Set the log level with the environment variable `RUST_LOG=debug` (the engine log is shown on the Troubleshooting tab in Settings).
+Set the log level with the environment variable `RUST_LOG=debug` (the engine log is shown on the Troubleshooting tab in Settings). On Windows this applies only with the service setting off; in service mode the variable is ignored.
 
 ## Key mapping
 

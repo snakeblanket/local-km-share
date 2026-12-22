@@ -95,8 +95,8 @@ pub struct Grace {
 }
 
 impl Grace {
-    /// Whether to do without the service after it failed at `now`: at once when it is not
-    /// installed (a portable copy), else only after `SERVICE_GRACE` at the console. A session
+    /// Whether to do without the service after it failed at `now`: at once when none is
+    /// installed for this copy (a portable one), else only after `SERVICE_GRACE` at the console. A session
     /// that is not at the console never does: a user's engine there would be of no use, and a
     /// second one.
     fn fall_back(&mut self, installed: bool, console: bool, now: Instant) -> bool {
@@ -181,7 +181,7 @@ pub fn in_console_session() -> bool {
 #[cfg(windows)]
 mod service_link {
     use super::{read_reply, Link, NoEngine};
-    use crate::svcpolicy::{engine_pipe, CONTROL_PIPE};
+    use crate::svcpolicy::{engine_pipe, service_runs, CONTROL_PIPE};
     use crate::win::pipe::{self, Duplex};
     use std::fs::File;
     use std::io::Write;
@@ -196,7 +196,8 @@ mod service_link {
     /// How long a given-up engine gets to be gone, so that its port is free.
     const GONE_WAIT: Duration = Duration::from_secs(8);
 
-    /// Whether the service is registered here; a portable copy has none.
+    /// Whether the service registered here is this copy's. A portable copy has none, also
+    /// beside an installed one: that service serves only its own executable.
     pub fn installed() -> bool {
         use windows_service::service::ServiceAccess;
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -204,18 +205,30 @@ mod service_link {
         let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else {
             return false;
         };
-        match manager.open_service(crate::svcpolicy::SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
-            Ok(_) => true,
+        let access = ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG;
+        match manager.open_service(crate::svcpolicy::SERVICE_NAME, access) {
+            // What cannot be told is taken to be this copy's.
+            Ok(service) => service.query_config().map_or(true, |config| runs_this_exe(&config.executable_path)),
             // Refused access, say: it is there.
             Err(windows_service::Error::Winapi(e)) => e.raw_os_error() != Some(DOES_NOT_EXIST),
             Err(_) => false,
         }
     }
 
+    /// Whether the service's command line `registered` starts this executable.
+    fn runs_this_exe(registered: &std::path::Path) -> bool {
+        let Ok(exe) = std::env::current_exe() else { return true };
+        // Both in one spelling: a short name or a junction is the same file.
+        let real = |p: &str| std::fs::canonicalize(p).ok().and_then(|p| p.to_str().map(str::to_owned));
+        let (Some(registered), Some(exe)) = (registered.to_str(), exe.to_str()) else { return true };
+        let theirs = crate::svcpolicy::command_exe(registered);
+        service_runs(&real(theirs).unwrap_or_else(|| theirs.to_owned()), &real(exe).unwrap_or_else(|| exe.to_owned()))
+    }
+
     pub fn connect() -> Result<Link, NoEngine> {
         // Not worth waiting for its pipe.
         if !installed() {
-            return Err(NoEngine::Broken("the service is not installed".into()));
+            return Err(NoEngine::Broken("the service is not installed for this copy".into()));
         }
         let broken = |what: &str, e: &dyn std::fmt::Display| NoEngine::Broken(format!("{what}: {e}"));
         let session = crate::win::service::own_session().map_err(|e| broken("no session id", &e))?;

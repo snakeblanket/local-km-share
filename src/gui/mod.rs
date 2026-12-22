@@ -27,6 +27,7 @@ use model::{Action, Confirm, Model, Screen};
 use onboarding::OnboardingUi;
 use settings::SettingsUi;
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use tray::{tray_view, Tray, TrayItem};
@@ -189,7 +190,9 @@ struct App {
     /// The version whose download was tried this run: a failed one is not retried in a loop.
     update_tried: Option<String>,
     /// The installer being prepared on a background thread (`Err`: the reason it failed).
-    update_install: Option<Receiver<Result<(), String>>>,
+    update_install: Option<Receiver<Result<Option<Child>, String>>>,
+    /// The update's setup, running while the app still does (Windows).
+    update_setup: Option<Child>,
     /// The engine exited by itself; handled once the permission probe returns.
     exit_pending: bool,
     engine: Option<EngineProcess>,
@@ -255,6 +258,7 @@ impl App {
             update_file: None,
             update_tried: None,
             update_install: None,
+            update_setup: None,
             exit_pending: false,
             engine: None,
             engine_gen: 0,
@@ -517,6 +521,8 @@ impl App {
             || self.update_file.as_ref().is_some_and(|(v, ..)| *v == r.version)
             || self.update_tried.as_ref() == Some(&r.version)
             || self.model.update_pkg == update::PkgState::Installing
+            // A download would empty the folder setup runs from.
+            || self.update_setup.is_some()
         {
             return;
         }
@@ -563,9 +569,16 @@ impl App {
         }
         if let Some(rx) = &self.update_install {
             match rx.try_recv() {
-                Ok(Ok(())) => {
+                // The swap script waits for this app to be gone.
+                Ok(Ok(None)) => {
                     self.update_install = None;
                     self.quit();
+                }
+                // Setup ends this app itself, once it has been allowed to run.
+                Ok(Ok(Some(setup))) => {
+                    self.update_install = None;
+                    self.update_setup = Some(setup);
+                    self.model.push_log("update setup started; allow it in the Windows prompt".to_string());
                 }
                 Ok(Err(e)) => {
                     self.update_install = None;
@@ -583,12 +596,28 @@ impl App {
                 }
             }
         }
+        self.poll_setup();
+    }
+
+    /// Offers the update again when its setup ended and left this app running: the elevation
+    /// was declined, or it failed.
+    fn poll_setup(&mut self) {
+        let Some(setup) = &mut self.update_setup else { return };
+        let Some(why) = updater::setup_over(setup.try_wait()) else { return };
+        self.update_setup = None;
+        self.model.push_log(why);
+        let shown = self.model.update.as_ref().map(|r| r.version.as_str());
+        self.model.update_pkg =
+            self.update_file.as_ref().map_or(update::PkgState::None, |(v, ..)| update::ready_state(shown, v));
+        // A newer release may have been found while setup ran.
+        self.start_download();
     }
 
     /// [Update now] / the tray's "Update and restart": installs the verified package (on a
-    /// background thread: the macOS copy takes seconds) and quits once the installer has it.
+    /// background thread: the macOS copy takes seconds). On macOS the app then quits; on
+    /// Windows setup ends it (see `updater::install`).
     fn install_update(&mut self) {
-        if self.update_install.is_some() {
+        if self.update_install.is_some() || self.update_setup.is_some() {
             return;
         }
         let (Some(key), Some(r), Some((v, pkg, file))) =
@@ -598,6 +627,10 @@ impl App {
         };
         if v != r.version {
             return;
+        }
+        // Setup ends the app without asking it: what is still being edited is saved now.
+        if let Some(a) = self.settings.commit_pending(&self.model) {
+            self.act(a);
         }
         self.model.update_pkg = update::PkgState::Installing;
         let (tx, rx) = mpsc::channel();

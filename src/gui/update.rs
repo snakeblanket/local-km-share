@@ -40,7 +40,7 @@ pub enum PkgState {
     Downloading,
     /// Downloaded and its signature checked: [Update now] can install it.
     Ready,
-    /// Being installed; the app quits when that is done.
+    /// Being installed; the app quits, or is ended by setup, when that goes well.
     Installing,
 }
 

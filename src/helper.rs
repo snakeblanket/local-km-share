@@ -555,8 +555,17 @@ mod tests {
         next(&rx);
         // Its input is gone, but its output does not end.
         drop(r);
-        s.send(ShareCmd::Reset);
-        assert_eq!(next(&rx), ShareOut::Event(batch(FileDir::Send, "s", 3, "not_connected")));
+        // A process that another test is spawning may hold the read end a moment longer, and a
+        // write then succeeds: send until one fails.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let failed = loop {
+            s.send(ShareCmd::Reset);
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(out) => break out,
+                Err(e) => assert!(std::time::Instant::now() < deadline, "{e}"),
+            }
+        };
+        assert_eq!(failed, ShareOut::Event(batch(FileDir::Send, "s", 3, "not_connected")));
         // What the detached helper still says is not listened to.
         let _ = write_frame(&mut w, &WireOut::ToPeer(1, offer(1)));
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());

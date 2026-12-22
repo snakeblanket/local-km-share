@@ -40,6 +40,20 @@ pub fn in_folder(path: &str, folder: &str) -> bool {
         && path.to_lowercase().strip_prefix(&folder).is_some_and(|rest| rest.starts_with('\\'))
 }
 
+/// The executable in a service's command line (`"<exe>" --service`).
+pub fn command_exe(command: &str) -> &str {
+    match command.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next().unwrap_or_default(),
+        None => command.split(" --").next().unwrap_or_default().trim_end(),
+    }
+}
+
+/// Whether the service whose executable is `registered` serves the copy at `exe` (Windows
+/// paths: case does not matter). The pipes accept only the same executable.
+pub fn service_runs(registered: &str, exe: &str) -> bool {
+    registered.to_lowercase() == exe.to_lowercase()
+}
+
 /// What the service does with a request to start an engine.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -192,6 +206,16 @@ mod tests {
             assert!(!in_folder(other, pf), "{other}");
         }
         assert!(!in_folder(r"C:\x.exe", ""));
+    }
+
+    #[test]
+    fn a_service_serves_only_its_own_executable() {
+        let installed = r"C:\Program Files\Local KVM\local-kvm.exe";
+        assert_eq!(command_exe(&format!(r#""{installed}" --service"#)), installed);
+        assert_eq!(command_exe(r"C:\kvm\local-kvm.exe --service"), r"C:\kvm\local-kvm.exe");
+        assert_eq!(command_exe(""), "");
+        assert!(service_runs(installed, &installed.to_uppercase()));
+        assert!(!service_runs(installed, r"C:\Users\a\Downloads\local-kvm.exe"), "a portable copy");
     }
 
     #[test]
