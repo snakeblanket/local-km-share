@@ -26,7 +26,7 @@
 //! with `udpcrypt`; everything else over the Noise channel.
 //!
 //! A Windows desktop switch (UAC prompt, lock screen) can swallow key and button releases, so
-//! everything held across one is released (`on_desktop_changed`).
+//! everything held for the other side of a crossing is released (`on_desktop_changed`).
 //!
 //! Our own injected events never reach `on_event` (Windows flags them as injected, the
 //! macOS backend marks them), so only real local input can take control back.
@@ -128,6 +128,19 @@ impl Sent {
     }
 }
 
+impl HookState {
+    /// A desktop switch: returns what to send the other machine. `local_keys` and
+    /// `local_buttons` stay, as the UP of what went down locally must still get through.
+    fn at_desktop_change(&mut self, mode: u8) -> Vec<Msg> {
+        self.mods = 0;
+        if mode == FORWARDING {
+            release_sent(&mut self.sent)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 /// The messages that release everything in `sent`, which is left empty.
 fn release_sent(sent: &mut Sent) -> Vec<Msg> {
     let keys = sent.keys.drain().map(|vk| Msg::Key { vk, down: false });
@@ -140,6 +153,44 @@ fn release_sent(sent: &mut Sent) -> Vec<Msg> {
 struct Held {
     keys: HashSet<u16>,
     buttons: HashSet<Button>,
+    /// Released by the last desktop switch. The desktop we switched away from may still hold
+    /// them, so they are released once more at the next one.
+    released_keys: HashSet<u16>,
+    released_buttons: HashSet<Button>,
+}
+
+impl Held {
+    fn key(&mut self, vk: u16, down: bool) {
+        if down {
+            self.keys.insert(vk);
+            self.released_keys.remove(&vk);
+        } else {
+            self.keys.remove(&vk);
+        }
+    }
+
+    fn button(&mut self, button: Button, down: bool) {
+        if down {
+            self.buttons.insert(button);
+            self.released_buttons.remove(&button);
+        } else {
+            self.buttons.remove(&button);
+        }
+    }
+
+    /// A desktop switch: returns the keys and buttons to send UP now. While `controlled`, that
+    /// includes everything held, which is remembered for the next switch.
+    fn at_desktop_change(&mut self, controlled: bool) -> (Vec<u16>, Vec<Button>) {
+        let mut keys = std::mem::take(&mut self.released_keys);
+        let mut buttons = std::mem::take(&mut self.released_buttons);
+        if controlled {
+            self.released_keys = std::mem::take(&mut self.keys);
+            self.released_buttons = std::mem::take(&mut self.buttons);
+            keys.extend(&self.released_keys);
+            buttons.extend(&self.released_buttons);
+        }
+        (keys.into_iter().collect(), buttons.into_iter().collect())
+    }
 }
 
 /// Work the hook thread must not do itself (injecting from inside a low-level hook can
@@ -692,19 +743,22 @@ impl HookHandler for Peer {
         let mode = {
             let mut h = self.hook.lock().unwrap();
             let mode = self.mode.load(Ordering::SeqCst);
+            for msg in h.at_desktop_change(mode) {
+                send_tcp(&h, msg);
+            }
             if mode == FORWARDING {
-                for msg in release_sent(&mut h.sent) {
-                    send_tcp(&h, msg);
-                }
                 platform::lock_cursor(); // the new desktop has its own cursor position
             }
-            h.local_keys.clear();
-            h.local_buttons.clear();
-            h.mods = 0;
             mode
         };
-        if mode == CONTROLLED {
-            self.release_injected(); // outside the hook lock: injecting can be slow
+        // Outside the hook lock: injecting can be slow.
+        let mut held = self.held.lock().unwrap();
+        let (keys, buttons) = held.at_desktop_change(mode == CONTROLLED);
+        for vk in keys {
+            self.inj.key(self.translate_key(vk), false);
+        }
+        for b in buttons {
+            self.inj.button(b, false);
         }
     }
 
@@ -821,11 +875,7 @@ impl Peer {
             return;
         }
         let mut held = self.held.lock().unwrap();
-        if down {
-            held.keys.insert(vk);
-        } else {
-            held.keys.remove(&vk);
-        }
+        held.key(vk, down);
         self.inj.key(self.translate_key(vk), down);
     }
 
@@ -834,11 +884,7 @@ impl Peer {
             return;
         }
         let mut held = self.held.lock().unwrap();
-        if down {
-            held.buttons.insert(button);
-        } else {
-            held.buttons.remove(&button);
-        }
+        held.button(button, down);
         self.inj.button(button, down);
     }
 
@@ -1134,6 +1180,48 @@ mod tests {
         s.record(&Msg::MouseButton { button: Button::Right, down: true });
         s.record(&Msg::MouseButton { button: Button::Right, down: false });
         assert_eq!(release_sent(&mut s), [Msg::Key { vk: 0x41, down: false }]);
+    }
+
+    #[test]
+    fn a_desktop_change_releases_over_there_only_while_forwarding() {
+        for mode in [LOCAL, FORWARDING, CONTROLLED] {
+            let mut h = HookState { mods: 7, ..Default::default() };
+            h.sent.record(&Msg::Key { vk: 0x41, down: true });
+            h.local_keys.insert(0x10);
+            h.local_buttons.insert(Button::Left);
+            let msgs = h.at_desktop_change(mode);
+            let expected: &[Msg] = if mode == FORWARDING { &[Msg::Key { vk: 0x41, down: false }] } else { &[] };
+            assert_eq!(msgs, expected, "mode {mode}");
+            assert_eq!(h.mods, 0);
+            // Their DOWN went through locally, so their UP still has to.
+            assert!(h.local_keys.contains(&0x10) && h.local_buttons.contains(&Button::Left), "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn what_a_desktop_change_released_is_released_once_more_at_the_next() {
+        let mut held = Held::default();
+        held.key(0x12, true);
+        held.button(Button::Left, true);
+        let first = (vec![0x12], vec![Button::Left]);
+        assert_eq!(held.at_desktop_change(true), first);
+        assert!(held.keys.is_empty() && held.buttons.is_empty());
+        // The old desktop may not have seen those, even if control has moved on since.
+        assert_eq!(held.at_desktop_change(false), first);
+        assert_eq!(held.at_desktop_change(false), (vec![], vec![]), "only once more");
+    }
+
+    #[test]
+    fn what_was_pressed_again_is_not_released_again() {
+        let mut held = Held::default();
+        held.key(0x12, true);
+        held.key(0x41, true);
+        held.button(Button::Left, true);
+        held.at_desktop_change(true);
+        held.key(0x12, true);
+        held.button(Button::Left, true);
+        assert_eq!(held.at_desktop_change(false), (vec![0x41], vec![]));
+        assert!(held.keys.contains(&0x12) && held.buttons.contains(&Button::Left), "still held for the other side");
     }
 
     #[test]

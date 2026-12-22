@@ -423,6 +423,9 @@ fn on_input_desktop(call: impl Fn() -> bool) {
         // The desktop switched and the watcher has not seen it yet. A release lost here would
         // leave the key stuck, so look now and try once more.
         desktop::resync();
-        call();
+        desktop::attach_current_thread(); // the hook thread cannot move; its round is ending
+        if !call() {
+            log::debug!("input call still failing after looking for a desktop switch");
+        }
     }
 }
