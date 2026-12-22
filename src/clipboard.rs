@@ -103,10 +103,6 @@ impl ClipSync {
         self.send(Cmd::ForgetFiles);
     }
 
-    pub fn is_enabled(&self) -> bool {
-        self.enabled()
-    }
-
     pub fn apply_rich(&self, b: Bundle) {
         if !self.enabled() {
             return;

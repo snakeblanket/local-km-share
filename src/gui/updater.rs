@@ -4,7 +4,7 @@
 use super::update::{Package, DOWNLOADS, MAX_PACKAGE};
 use crate::update_sig;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 
 /// The key the release files are signed with, `None` while `update_key.hex` is empty: the app
 /// then installs nothing by itself and sends the user to the release page.
@@ -139,20 +139,32 @@ pub fn swap_script(pid: u32, new: &Path, app: &Path, old: &Path) -> String {
     )
 }
 
-/// Hands the verified package at `file` to the system's installer. On success the caller must
-/// quit the app: the installer (Windows) or the swap script (macOS) replaces it as soon as it
-/// has exited.
-pub fn install(file: &Path, pkg: &Package, key: &str) -> Result<(), String> {
+/// Hands the verified package at `file` to the system's installer. `Ok(None)` (macOS): the
+/// caller must quit the app, which the swap script waits for before it replaces it.
+/// `Ok(Some(setup))` (Windows): the app must keep running. Setup asks for elevation first (a
+/// UAC prompt that the other computer can answer only while the engine runs, and that can be
+/// declined), and then ends the app itself; the caller watches it with `setup_over`.
+pub fn install(file: &Path, pkg: &Package, key: &str) -> Result<Option<Child>, String> {
     // Checked again here: the file sat on disk since the download.
     verify_file(file, &pkg.name, key)?;
     install_verified(file)
+}
+
+/// Why setup is over, from polling it: `None` while it runs. It ends the app before it
+/// replaces anything, so one that is over while the app still runs did not update it.
+pub fn setup_over<S: std::fmt::Display>(polled: std::io::Result<Option<S>>) -> Option<String> {
+    match polled {
+        Ok(None) => None,
+        Ok(Some(status)) => Some(format!("update setup ended without installing ({status})")),
+        Err(e) => Some(format!("cannot watch the update setup: {e}")),
+    }
 }
 
 /// The registry key the installer (installer/windows/LocalKVM.iss, its AppId) writes for the
 /// installed app.
 #[cfg(windows)]
 const UNINSTALL_KEY: &str =
-    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{0C3F2396-5F37-4925-9989-D94855F13026}_is1";
+    r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\{0C3F2396-5F37-4925-9989-D94855F13026}_is1";
 
 /// The folder in `reg query ... /v InstallLocation` output
 /// ("    InstallLocation    REG_SZ    C:\Users\me\AppData\Local\Programs\Local KVM\").
@@ -173,7 +185,7 @@ pub fn is_installed_copy(exe_dir: &str, installed: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn install_verified(file: &Path) -> Result<(), String> {
+fn install_verified(file: &Path) -> Result<Option<Child>, String> {
     use std::os::windows::process::CommandExt;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -197,12 +209,12 @@ fn install_verified(file: &Path) -> Result<(), String> {
         .args(setup_args())
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
-        .map(|_| ())
+        .map(Some)
         .map_err(|e| format!("cannot start the installer: {e}"))
 }
 
 #[cfg(target_os = "macos")]
-fn install_verified(file: &Path) -> Result<(), String> {
+fn install_verified(file: &Path) -> Result<Option<Child>, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let app = app_bundle_of(&exe).ok_or("this build does not run from an app bundle")?;
     let parent = app.parent().ok_or("the app has no folder")?;
@@ -248,7 +260,7 @@ fn install_verified(file: &Path) -> Result<(), String> {
         .stderr(std::process::Stdio::null())
         .process_group(0)
         .spawn()
-        .map(|_| ())
+        .map(|_| None)
         .map_err(|e| {
             let _ = std::fs::remove_dir_all(&new);
             format!("cannot start the swap: {e}")
@@ -276,7 +288,7 @@ fn check_new_app(new: &Path, app: &Path, run: &dyn Fn(Command, &str) -> Result<S
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn install_verified(_file: &Path) -> Result<(), String> {
+fn install_verified(_file: &Path) -> Result<Option<Child>, String> {
     Err("automatic installation is not supported on this system".into())
 }
 
@@ -379,6 +391,14 @@ mod tests {
         let file = fetch_with("=file", &pkg, &public, &dir).unwrap();
         std::fs::write(&file, b"something else").unwrap();
         assert!(install(&file, &pkg, &public).is_err());
+    }
+
+    #[test]
+    fn setup_is_watched_until_it_is_over() {
+        assert_eq!(setup_over(Ok(None::<i32>)), None);
+        assert!(setup_over(Ok(Some(5))).unwrap().contains("(5)"), "declined or failed: said so");
+        assert!(setup_over(Ok(Some(0))).is_some(), "still running means not updated");
+        assert!(setup_over::<i32>(Err(std::io::ErrorKind::Other.into())).is_some());
     }
 
     #[test]

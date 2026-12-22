@@ -13,11 +13,21 @@ The two computers pair once with a **6-digit code**. After that, all traffic (ke
 2. Run LocalKVM from Applications. It has no Dock icon, only a menu bar icon. On first run a setup window opens.
 
 ### Windows
-1. Run `LocalKVM-<version>-windows-x64-setup.exe`. It installs for your user only (no administrator rights needed), adds Local KVM to the Start menu and starts it. A tray icon appears, and on first run a setup window opens.
+1. Run `LocalKVM-<version>-windows-x64-setup.exe` and accept the User Account Control prompt (it needs an administrator account). It installs into `Program Files\Local KVM`, registers the LocalKVM service and the firewall rule, adds Local KVM to the Start menu and starts it. A tray icon appears, and on first run a setup window opens. A per-user install of an earlier version is removed; your settings and pairing are kept. Updates show the same prompt once.
    - Prefer no installer? `LocalKVM-<version>-windows-x64.exe` is the same app as a single exe. Put it where it will stay before turning on "Open at login", which registers the exe at its current path.
 2. If the files are not code-signed, the first run shows "Windows protected your PC". Click **More info** > **Run anyway**.
 
 The setup window walks you through permissions and the firewall step by step.
+
+### Admin windows and the lock screen (Windows)
+
+With **Also control admin windows and the lock screen** on (Settings > General, on by default), the LocalKVM service runs the engine as SYSTEM, the way Mouse Without Borders does, so mouse and keyboard keep working in both directions over windows run as administrator, User Account Control prompts and the lock screen. The clipboard and file transfer stay in a helper with your own rights. Turned off, the app runs the engine itself with your rights. The portable exe has no service and always works that way. If the installed service cannot be used, the app does the same and says why under the toggle. Read [SECURITY.md](SECURITY.md) for what running as SYSTEM risks.
+
+Not supported:
+- The screen before anyone has logged in (after a restart).
+- Sending Ctrl+Alt+Del from the Mac. A lock screen set to require it cannot be unlocked from the Mac.
+- Remote Desktop sessions and several users at once: only the session at the screen and keyboard is served.
+- Standard (non-administrator) Windows accounts.
 
 ## Running and pairing
 
@@ -174,13 +184,13 @@ How to make the signed, notarized macOS DMG and the Windows exe is described in 
   New-NetFirewallRule -DisplayName "local-kvm" -Direction Inbound -Program "C:\path\to\local-kvm.exe" -Action Allow -Profile Private
   ```
 - On macOS, turn on LocalKVM under System Settings > Privacy & Security > **Accessibility** and **Input Monitoring**. Without them the setup window shows how. Allow the "Accept incoming connections" and "Local Network" prompts when they appear.
-- On Windows, input may not reach windows running as administrator (Task Manager, UAC prompts and so on). Run local-kvm as administrator too if you need that.
+- On Windows, with the portable exe or the service toggle off, input may not reach windows running as administrator (Task Manager, UAC prompts and so on). See [Admin windows and the lock screen](#admin-windows-and-the-lock-screen-windows).
 
 Local KVM checks GitHub for a newer release about once a day (it sends a plain request to the GitHub API for the latest release of this repository, nothing else) and shows "Update available" in the menu when there is one. Turn it off with **Check for updates** in Settings > General, or press **Check now** there to check at once and see whether you have the latest version.
 
 When the release carries a package signed by the project's update key, the app also downloads it in the background (from this repository's releases only), checks the signature with the key built into the app, and the menu then offers **Update and restart**. Nothing is installed or restarted until you choose it. If the check fails, the file is not installed and the menu opens the release page as before. A version run from `target/` or ad-hoc signed cannot update itself.
 
-Set the log level with the environment variable `RUST_LOG=debug` (the engine log is shown on the Troubleshooting tab in Settings).
+Set the log level with the environment variable `RUST_LOG=debug` (the engine log is shown on the Troubleshooting tab in Settings). On Windows this applies only with the service setting off; in service mode the variable is ignored.
 
 ## Key mapping
 

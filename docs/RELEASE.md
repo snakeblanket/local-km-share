@@ -184,8 +184,10 @@ The window shown when the DMG is opened (background, icon positions) comes from 
 
 The Windows job of the **Release** workflow produces:
 
-- `LocalKVM-<version>-windows-x64-setup.exe`: the installer. It is a per-user install into `%LOCALAPPDATA%\Programs\Local KVM`, with a Start menu shortcut and an uninstaller, and needs no administrator rights.
+- `LocalKVM-<version>-windows-x64-setup.exe`: the installer. It is a machine-wide install into `Program Files\Local KVM`, with the LocalKVM service, a firewall rule, a Start menu shortcut and an uninstaller, and needs administrator rights.
 - `LocalKVM-<version>-windows-x64.exe`: the same app as a single portable exe.
+
+**Updating from the app** asks for elevation (UAC). From 0.7.0 the prompt has to be approved at the Windows PC itself: that one update runs 0.7.0's code, which quits the app (and so the remote control) before the prompt appears. Later versions keep running until setup is allowed, so the prompt can be answered from the other computer. Say so in the notes of the first release after 0.7.0.
 
 The CI workflow builds both on every push to `main` too (download them from the run's **windows** artifact) without publishing anything. The packaging itself is `scripts/windows-package.ps1` (Inno Setup script: `installer/windows/LocalKVM.iss`).
 

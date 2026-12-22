@@ -1,3 +1,4 @@
+use crate::win::user::as_user;
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 
@@ -17,7 +18,7 @@ impl Identity {
     /// Loads `identity.key` from `dir`, creating it (mode 0600 on unix) on first run.
     pub fn load_or_create(dir: &Path) -> Result<Identity> {
         let path = dir.join("identity.key");
-        match std::fs::read_to_string(&path) {
+        match as_user(|| std::fs::read_to_string(&path)).and_then(|r| r) {
             Ok(text) => return Self::parse(&text).with_context(|| format!("parsing {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
@@ -29,7 +30,9 @@ impl Identity {
             private_key: kp.private.try_into().map_err(|_| anyhow::anyhow!("bad private key length"))?,
             public_key: kp.public.try_into().map_err(|_| anyhow::anyhow!("bad public key length"))?,
         };
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        as_user(|| std::fs::create_dir_all(dir))
+            .and_then(|r| r)
+            .with_context(|| format!("creating {}", dir.display()))?;
         crate::config::write_atomic(&path, id.serialize().as_bytes(), true)
             .with_context(|| format!("writing {}", path.display()))?;
         Ok(id)

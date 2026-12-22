@@ -1,15 +1,22 @@
 //! JSON-line IPC between the GUI and the supervised engine.
 //!
 //! Events go engine -> GUI on stdout, commands go GUI -> engine on stdin, one JSON object
-//! per line. Logs stay on stderr.
+//! per line. Logs stay on stderr. An engine that is not the GUI's child points the same
+//! streams elsewhere ([`set_output`], [`commands_from`]) and may send its log lines along
+//! ([`LogWriter`], [`log_line`]), through a queue ([`queued`]) so that a stalled reader
+//! blocks nothing.
 
 use crate::config::Prefs;
 use crate::input::Edge;
 use crate::protocol::Os;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::io::{BufRead, Read, Write};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -203,12 +210,136 @@ pub enum Command {
     CancelFiles,
 }
 
-/// Writes one event line to stdout.
-pub fn emit(ev: &Event) {
-    let Ok(line) = serde_json::to_string(ev) else { return };
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{line}");
+/// Where events (and [`LogWriter`] lines) go; `None` is stdout.
+static OUTPUT: Mutex<Option<Box<dyn Write + Send>>> = Mutex::new(None);
+
+fn output() -> MutexGuard<'static, Option<Box<dyn Write + Send>>> {
+    // A writer that panicked must not silence every later event.
+    OUTPUT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Writes `bytes` (whole lines) in one piece and flushes; errors are ignored.
+fn send(bytes: &[u8]) {
+    let mut set = output();
+    let mut stdout;
+    let out: &mut dyn Write = match set.as_mut() {
+        Some(w) => w,
+        None => {
+            stdout = std::io::stdout().lock();
+            &mut stdout
+        }
+    };
+    let _ = out.write_all(bytes);
     let _ = out.flush();
+}
+
+/// Sends events to `w` instead of stdout.
+#[cfg_attr(not(windows), allow(dead_code))] // the SYSTEM engine's named pipe
+pub fn set_output(w: Box<dyn Write + Send>) {
+    *output() = Some(w);
+}
+
+/// Writes one event line to the output (stdout unless [`set_output`] changed it).
+pub fn emit(ev: &Event) {
+    let Ok(mut line) = serde_json::to_string(ev) else { return };
+    line.push('\n');
+    send(line.as_bytes());
+}
+
+/// Log lines on the same output as the events (`env_logger::Target::Pipe`). Only whole lines
+/// are passed on, so a log line never splits an event line; an unfinished one is held back.
+#[cfg_attr(not(windows), allow(dead_code))] // the SYSTEM engine's logger
+#[derive(Default)]
+pub struct LogWriter {
+    partial: Vec<u8>,
+}
+
+impl Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.partial.extend_from_slice(buf);
+        if let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') {
+            send(&self.partial[..=end]);
+            self.partial.drain(..=end);
+        }
+        Ok(buf.len())
+    }
+
+    /// Whole lines are already flushed by `write`.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One log record as one line of the output. Text from elsewhere (a peer's name, an error)
+/// ends up in records, so line breaks are escaped: with them a record could pass for an event.
+#[cfg_attr(not(windows), allow(dead_code))] // the SYSTEM engine's logger
+pub fn log_line(time: impl fmt::Display, level: log::Level, target: &str, message: &fmt::Arguments) -> String {
+    let message = message.to_string().replace('\r', "\\r").replace('\n', "\\n");
+    format!("[{time} {level} {target}] {message}\n")
+}
+
+/// How many writes wait for a reader that is behind; more are dropped.
+#[cfg_attr(not(windows), allow(dead_code))]
+const QUEUE: usize = 4096;
+
+/// A writer that never blocks: a thread of its own writes to the real one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Queued {
+    tx: SyncSender<Vec<u8>>,
+    pending: Arc<AtomicUsize>,
+}
+
+/// Tells when what a `Queued` took has been written.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Drain {
+    pending: Arc<AtomicUsize>,
+}
+
+/// Puts a queue before `w`, for an output whose reader may stall: `emit` and the logger hold
+/// a lock while writing, so a blocked write would stop every thread that logs. The writing
+/// thread neither logs nor emits (that lock is not reentrant).
+#[cfg_attr(not(windows), allow(dead_code))] // the SYSTEM engine's named pipe
+pub fn queued(mut w: impl Write + Send + 'static) -> std::io::Result<(Queued, Drain)> {
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
+    let pending = Arc::new(AtomicUsize::new(0));
+    let written = pending.clone();
+    thread::Builder::new().name("ipc-output".into()).spawn(move || {
+        for bytes in rx {
+            // A failed write means the reader is gone, which ends the engine elsewhere.
+            let _ = w.write_all(&bytes).and_then(|()| w.flush());
+            written.fetch_sub(1, Ordering::SeqCst);
+        }
+    })?;
+    Ok((Queued { tx, pending: pending.clone() }, Drain { pending }))
+}
+
+impl Write for Queued {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if self.tx.try_send(buf.to_vec()).is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drain {
+    /// Waits until everything queued is written; false if that takes longer than `timeout`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.pending.load(Ordering::SeqCst) > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
 }
 
 /// Longest accepted command line; longer lines are discarded.
@@ -260,9 +391,16 @@ fn read_commands(mut r: impl BufRead, tx: &Sender<Command>) -> usize {
 
 /// Spawns the stdin reader. EOF (GUI stopped or died) runs the shutdown path and exits.
 pub fn commands() -> Receiver<Command> {
+    // Not `stdin().lock()`: the lock cannot move to the reader thread.
+    commands_from(std::io::BufReader::new(std::io::stdin()))
+}
+
+/// Spawns a command reader over `r`. EOF (GUI stopped or died) runs the shutdown path and
+/// exits.
+pub fn commands_from(r: impl BufRead + Send + 'static) -> Receiver<Command> {
     let (tx, rx) = mpsc::channel();
     let _ = thread::Builder::new().name("ipc-commands".into()).spawn(move || {
-        read_commands(std::io::stdin().lock(), &tx);
+        read_commands(r, &tx);
         crate::status::shutdown(0);
     });
     rx
@@ -272,6 +410,8 @@ pub fn commands() -> Receiver<Command> {
 mod tests {
     use super::*;
     use crate::config::{Prefs, Settings};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
 
     #[test]
     fn new_messages_roundtrip() {
@@ -383,6 +523,102 @@ mod tests {
         read_commands(input.as_bytes(), &tx);
         drop(tx);
         assert_eq!(rx.iter().collect::<Vec<_>>(), vec![Command::Unpair]);
+    }
+
+    #[derive(Clone, Default)]
+    struct Shared(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs `f` with the output going to a buffer and returns what was written. The output is
+    /// process-wide, so these tests take turns; it goes back to stdout afterwards.
+    fn captured(f: impl FnOnce()) -> String {
+        static TURN: Mutex<()> = Mutex::new(());
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let buf = Shared::default();
+        set_output(Box::new(buf.clone()));
+        f();
+        *output() = None;
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn emit_goes_to_the_set_output() {
+        assert_eq!(captured(|| emit(&Event::Unpaired)), "{\"type\":\"Unpaired\"}\n");
+    }
+
+    #[test]
+    fn log_writer_keeps_lines_whole() {
+        let out = captured(|| {
+            let mut log = LogWriter::default();
+            log.write_all(b"a").unwrap();
+            emit(&Event::Unpaired);
+            log.write_all(b"b\n").unwrap();
+        });
+        assert_eq!(out, "{\"type\":\"Unpaired\"}\nab\n");
+    }
+
+    #[test]
+    fn a_log_record_cannot_forge_an_event_line() {
+        let forged = "peer name \n{\"type\":\"Unpaired\"}\r\n[\"Unpaired\"]\r{\"type\":\"Unpaired\"}";
+        let line = log_line("2026-12-22T00:00:00Z", log::Level::Warn, "conn", &format_args!("{forged}"));
+        assert_eq!(line.find('\n'), Some(line.len() - 1), "{line:?}");
+        assert!(!line.contains('\r'), "{line:?}");
+        assert!(serde_json::from_str::<Event>(line.trim_end()).is_err());
+        assert!(line.starts_with("[2026-12-22T00:00:00Z WARN conn] peer name \\n{"), "{line:?}");
+    }
+
+    /// Takes nothing until the gate is opened, as a GUI that stopped reading.
+    struct Gated(Arc<Mutex<()>>, Shared);
+
+    impl Write for Gated {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _open = self.0.lock().unwrap();
+            self.1.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stalled_reader_does_not_block_the_writers() {
+        let (gate, got) = (Arc::new(Mutex::new(())), Shared::default());
+        let closed = gate.lock().unwrap();
+        let (mut queued, drain) = queued(Gated(gate.clone(), got.clone())).unwrap();
+        // More than the queue holds: the rest is dropped, and nothing waits.
+        for i in 0..QUEUE * 2 {
+            queued.write_all(format!("{i}\n").as_bytes()).unwrap();
+            queued.flush().unwrap();
+        }
+        assert!(!drain.wait(Duration::from_millis(50)));
+        drop(closed);
+        assert!(drain.wait(Duration::from_secs(5)));
+        let text = String::from_utf8(got.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<usize> = text.lines().map(|l| l.parse().unwrap()).collect();
+        assert!(lines.len() >= QUEUE && lines.len() <= QUEUE + 1, "{}", lines.len());
+        assert!(lines.iter().copied().eq(0..lines.len()), "in order");
+    }
+
+    #[test]
+    fn a_gone_reader_leaves_nothing_to_drain() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let (mut queued, drain) = queued(writer).unwrap();
+        for _ in 0..3 {
+            queued.write_all(b"x\n").unwrap();
+        }
+        assert!(drain.wait(Duration::from_secs(5)));
     }
 
     fn run(bytes: &[u8]) -> (usize, Vec<Command>) {
