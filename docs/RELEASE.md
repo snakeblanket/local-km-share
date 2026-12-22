@@ -184,7 +184,7 @@ The window shown when the DMG is opened (background, icon positions) comes from 
 
 The Windows job of the **Release** workflow produces:
 
-- `LocalKVM-<version>-windows-x64-setup.exe`: the installer. It is a per-user install into `%LOCALAPPDATA%\Programs\Local KVM`, with a Start menu shortcut and an uninstaller, and needs no administrator rights.
+- `LocalKVM-<version>-windows-x64-setup.exe`: the installer. It is a machine-wide install into `Program Files\Local KVM`, with the LocalKVM service, a firewall rule, a Start menu shortcut and an uninstaller, and needs administrator rights.
 - `LocalKVM-<version>-windows-x64.exe`: the same app as a single portable exe.
 
 The CI workflow builds both on every push to `main` too (download them from the run's **windows** artifact) without publishing anything. The packaging itself is `scripts/windows-package.ps1` (Inno Setup script: `installer/windows/LocalKVM.iss`).

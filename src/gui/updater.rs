@@ -152,7 +152,7 @@ pub fn install(file: &Path, pkg: &Package, key: &str) -> Result<(), String> {
 /// installed app.
 #[cfg(windows)]
 const UNINSTALL_KEY: &str =
-    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{0C3F2396-5F37-4925-9989-D94855F13026}_is1";
+    r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\{0C3F2396-5F37-4925-9989-D94855F13026}_is1";
 
 /// The folder in `reg query ... /v InstallLocation` output
 /// ("    InstallLocation    REG_SZ    C:\Users\me\AppData\Local\Programs\Local KVM\").

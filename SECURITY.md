@@ -15,6 +15,23 @@ Include the version, what you did, and what happened. A way to reproduce it help
 
 Only the latest release gets fixes.
 
+## Windows service mode
+
+The installer registers a service that runs the engine as SYSTEM, so that admin windows, UAC
+prompts and the lock screen can be controlled. It is on by default and can be turned off in
+Settings > General. These risks remain and are accepted:
+
+- **Network data is parsed by a SYSTEM process.** A flaw in the handshake or pairing code,
+  which an unpaired computer can reach, could give away the whole PC.
+- **Malware in your session can target the named pipes.** The app and the engine check the
+  program on the other end, which raises the bar but does not stop code injected into your own
+  processes.
+- **Settings are yours to write.** A program running with your rights can edit
+  `%APPDATA%\local-kvm`, add its own computer as the paired one, and then control admin windows
+  and UAC prompts over the network. Pipe checks and impersonation do not prevent this.
+
+An unsigned SYSTEM service may also be flagged by antivirus software.
+
 ## Verifying a download
 
 Release files carry a build provenance attestation. To check that a file was built by this
