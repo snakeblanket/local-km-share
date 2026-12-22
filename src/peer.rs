@@ -28,17 +28,14 @@
 //! Our own injected events never reach `on_event` (Windows flags them as injected, the
 //! macOS backend marks them), so only real local input can take control back.
 
-use crate::clipboard::ClipSync;
-use crate::clipbundle::Bundle;
 use crate::config::Settings;
 use crate::conn::{Closer, EngineLink, SessionInfo};
-use crate::filexfer::ClipHooks;
-use crate::filexfer::FileSync;
 use crate::input::{is_failsafe, update_mods, Button, Desktop, Edge, HookHandler, RawEvent, Rect};
 use crate::ipc::{Event, State};
 use crate::keymap::{remap_mac_to_win, remap_win_to_mac, win_ime_key_to_mac};
 use crate::platform::{self, Injector};
 use crate::protocol::{seq_newer, MotionPacket, Msg, Os};
+use crate::share::{Share, ShareCmd, ShareOut};
 use crate::udpcrypt;
 use log::{info, warn};
 use std::collections::HashSet;
@@ -159,15 +156,21 @@ pub struct Peer {
     epoch: Instant,
     /// The other machine cannot receive our UDP: send motion over TCP.
     motion_over_tcp: Arc<AtomicBool>,
-    clip: ClipSync,
-    files: FileSync,
+    /// Clipboard sharing is on; decides what a `FilesOffer` gets (`offer_refusal`).
+    clipboard_on: AtomicBool,
+    /// Clipboard and file transfers. What it sends back reaches us in `share_out`.
+    share: Arc<dyn Share>,
     jobs: Sender<Job>,
 }
 
 impl Peer {
     /// Creates the engine and its job thread. The caller runs `platform::run_hook` with it
     /// and hands it to `conn::run` as the `EngineLink`.
-    pub fn new(settings: Arc<Mutex<Settings>>, events: Sender<Event>) -> std::io::Result<Arc<Peer>> {
+    pub fn new(
+        settings: Arc<Mutex<Settings>>,
+        events: Sender<Event>,
+        share: Arc<dyn Share>,
+    ) -> std::io::Result<Arc<Peer>> {
         let desk = Desktop::new(platform::screens());
         let (edge, clipboard) = {
             let s = settings.lock().unwrap();
@@ -175,20 +178,10 @@ impl Peer {
         };
         info!("displays {:?}", desk.screens);
         let (jobs, job_rx) = mpsc::channel();
-        let files = FileSync::new(events.clone());
-        let clip = ClipSync::with_files(clipboard, files.clone());
-        {
-            // The file worker and the clipboard worker reach each other through these.
-            let (got, retry) = (clip.clone(), clip.clone());
-            files.set_clip_hooks(ClipHooks {
-                received: Arc::new(move |paths| got.apply_files(paths)),
-                send_failed: Arc::new(move || retry.forget_files()),
-            });
-        }
         let peer = Arc::new(Peer {
             inj: Injector::new(),
-            clip,
-            files,
+            clipboard_on: AtomicBool::new(clipboard),
+            share,
             settings,
             events,
             edge: AtomicU8::new(edge_code(edge)),
@@ -220,6 +213,17 @@ impl Peer {
             }
         })?;
         Ok(peer)
+    }
+
+    /// What the sharing sends back: for the other machine (dropped when there is no link), or
+    /// for the GUI.
+    pub fn share_out(&self, out: ShareOut) {
+        match out {
+            ShareOut::ToPeer(m) => send_tcp(&self.hook.lock().unwrap(), m),
+            ShareOut::Event(e) => {
+                let _ = self.events.send(e);
+            }
+        }
     }
 
     fn edge(&self) -> Edge {
@@ -269,7 +273,8 @@ impl EngineLink for PeerLink {
     }
 
     fn set_clipboard(&self, on: bool) {
-        self.0.clip.set_enabled(on)
+        self.0.clipboard_on.store(on, Ordering::SeqCst);
+        self.0.share.send(ShareCmd::Enabled(on));
     }
 
     fn send_files(&self, paths: Vec<String>, folder: bool) {
@@ -277,7 +282,7 @@ impl EngineLink for PeerLink {
     }
 
     fn cancel_files(&self) {
-        self.0.files.cancel()
+        self.0.share.send(ShareCmd::CancelFiles)
     }
 
     fn set_hotkey_recording(&self, on: bool) {
@@ -296,9 +301,10 @@ impl Peer {
         self.mark_udp_seen();
         self.motion_over_tcp.store(false, Ordering::SeqCst);
         *self.udp_rx.lock().unwrap() = Some(UdpRx { ip: s.udp_dest.ip(), session: s.session, key: s.keys.recv });
-        self.clip.reset();
-        self.files.abort("not_connected");
-        self.files.set_side(s.wins_ties);
+        self.share.send(ShareCmd::Reset);
+        self.share.send(ShareCmd::Abort("not_connected".into()));
+        self.share.send(ShareCmd::Side(s.wins_ties));
+        self.share.send(ShareCmd::Link(true));
         // Displays may have been plugged in or rearranged since the last connection.
         self.refresh_displays();
         if let Ok(a) = s.udp.local_addr() {
@@ -334,12 +340,7 @@ impl Peer {
             Msg::ReleaseAll => self.released(),
             Msg::Key { vk, down } => self.inject_key(vk, down),
             Msg::MouseButton { button, down } => self.inject_button(button, down),
-            Msg::Clipboard { text } => self.clip.apply(text),
-            Msg::ClipboardRich { items } => {
-                if let Some(b) = Bundle::from_items(&items) {
-                    self.clip.apply_rich(b);
-                }
-            }
+            Msg::Clipboard { .. } | Msg::ClipboardRich { .. } => self.share.send(ShareCmd::Peer(m)),
             Msg::BlobStart { .. }
             | Msg::BlobChunk { .. }
             | Msg::BlobAck { .. }
@@ -367,7 +368,7 @@ impl Peer {
         }
     }
 
-    /// A `Blob*` message: to the clipboard's image worker or to the file worker.
+    /// A `Blob*` or `Files*` message: refused here or handed to the sharing.
     fn on_blob(&self, m: Msg) {
         let sharing = self.sharing.load(Ordering::SeqCst);
         // Paused: refuse, so the other side does not wait for an answer.
@@ -377,7 +378,7 @@ impl Peer {
                 return;
             }
             Msg::FilesOffer { batch, clip, .. } => {
-                if let Some(why) = offer_refusal(sharing, self.clip.is_enabled(), clip) {
+                if let Some(why) = offer_refusal(sharing, self.clipboard_on.load(Ordering::SeqCst), clip) {
                     let reply = Msg::FilesReply { batch, accept: false, reason: Some(why.into()) };
                     send_tcp(&self.hook.lock().unwrap(), reply);
                     return;
@@ -385,18 +386,12 @@ impl Peer {
             }
             _ => {}
         }
-        let link = self.hook.lock().unwrap().link.as_ref().map(|l| l.tcp.clone());
-        let Some(link) = link else { return };
-        match route(&m) {
-            Route::File => self.files.blob_msg(m, link),
-            Route::Image => self.clip.blob_msg(m, link),
-        }
+        self.share.send(ShareCmd::Peer(m));
     }
 
     fn send_files(&self, paths: Vec<String>, folder: bool) {
-        let link = self.hook.lock().unwrap().link.as_ref().map(|l| l.tcp.clone());
-        let paths = paths.into_iter().map(std::path::PathBuf::from).collect();
-        self.files.send_files(paths, folder, link, !self.sharing.load(Ordering::SeqCst));
+        let paused = !self.sharing.load(Ordering::SeqCst);
+        self.share.send(ShareCmd::SendFiles { paths, folder, paused });
     }
 
     fn set_sharing(&self, on: bool) {
@@ -405,8 +400,7 @@ impl Peer {
             return;
         }
         // Paused: nothing may keep moving in either direction.
-        self.clip.abort_transfers();
-        self.files.abort("paused");
+        self.share.send(ShareCmd::Abort("paused".into()));
         let h = self.hook.lock().unwrap();
         match self.mode.load(Ordering::SeqCst) {
             FORWARDING => self.force_local(&h),
@@ -475,8 +469,8 @@ impl Peer {
     /// Connection gone: back to local control so neither cursor can stay trapped.
     pub fn disconnect(&self) {
         *self.udp_rx.lock().unwrap() = None;
-        self.clip.abort_transfers();
-        self.files.abort("not_connected");
+        self.share.send(ShareCmd::Abort("not_connected".into()));
+        self.share.send(ShareCmd::Link(false));
         let prev = {
             let mut h = self.hook.lock().unwrap();
             h.link = None;
@@ -531,8 +525,8 @@ impl Peer {
     /// LOCAL to FORWARDING at `ratio` along the edge: the other machine takes over our input.
     fn start_forwarding(&self, h: &HookState, ratio: f32) {
         send_tcp(h, Msg::EnterScreen { ratio });
-        if let Some(l) = &h.link {
-            self.clip.push(&l.tcp); // read off the hook thread, sent after EnterScreen
+        if h.link.is_some() {
+            self.share.send(ShareCmd::Push); // read off the hook thread, sent after EnterScreen
         }
         self.mode.store(FORWARDING, Ordering::SeqCst);
         platform::lock_cursor();
@@ -725,8 +719,8 @@ impl Peer {
         {
             let h = self.hook.lock().unwrap();
             send_tcp(&h, Msg::LeaveScreen { ratio });
-            if let Some(l) = &h.link {
-                self.clip.push(&l.tcp);
+            if h.link.is_some() {
+                self.share.send(ShareCmd::Push);
             }
         }
         self.status(self.idle_state());
@@ -930,38 +924,10 @@ fn pushes_out(edge: Edge, dx: i32, dy: i32) -> bool {
     }
 }
 
-/// Which worker a `Blob*` message belongs to.
-#[derive(Debug, PartialEq)]
-enum Route {
-    Image,
-    File,
-}
-
 /// Why a `FilesOffer` is turned down right away: sharing is paused, or it is a copied file
 /// list (`clip`) and clipboard sharing is off.
 fn offer_refusal(sharing: bool, clipboard: bool, clip: bool) -> Option<&'static str> {
     (!sharing || (clip && !clipboard)).then_some("paused")
-}
-
-/// File transfers are told from clipboard images by their id (`protocol::FILE_ID_BIT`) and,
-/// for the first message, by the kind they announce.
-fn route(m: &Msg) -> Route {
-    use crate::protocol::{is_file_id, BlobKind};
-    match m {
-        Msg::BlobStart { kind: BlobKind::File { .. }, .. } => Route::File,
-        Msg::FilesOffer { .. } | Msg::FilesReply { .. } | Msg::FilesDone { .. } | Msg::FilesCancel { .. } => {
-            Route::File
-        }
-        Msg::BlobStart { .. } => Route::Image,
-        Msg::BlobChunk { id, .. } | Msg::BlobAck { id, .. } | Msg::BlobEnd { id } | Msg::BlobCancel { id } => {
-            if is_file_id(*id) {
-                Route::File
-            } else {
-                Route::Image
-            }
-        }
-        _ => Route::Image,
-    }
 }
 
 fn send_tcp(h: &HookState, msg: Msg) {
@@ -1073,34 +1039,6 @@ impl MotionSender {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn blob_messages_are_routed_by_kind_and_id() {
-        use crate::protocol::{BlobKind, FILE_ID_BIT};
-        let file = BlobKind::File { batch: 0, path: "a".into() };
-        assert_eq!(route(&Msg::BlobStart { id: FILE_ID_BIT | 1, kind: file, len: 1 }), Route::File);
-        assert_eq!(route(&Msg::BlobStart { id: 1, kind: BlobKind::ClipboardImage, len: 1 }), Route::Image);
-        for m in [
-            Msg::FilesOffer { batch: 1, root: None, count: 1, total: 1, empty_dirs: vec![], clip: false },
-            Msg::FilesReply { batch: 1, accept: true, reason: None },
-            Msg::FilesDone { batch: 1, sent: 1, failed: 0 },
-            Msg::FilesCancel { batch: 1, reason: None },
-        ] {
-            assert_eq!(route(&m), Route::File, "{m:?}");
-        }
-        for id in [FILE_ID_BIT | 7, FILE_ID_BIT] {
-            assert_eq!(route(&Msg::BlobChunk { id, data: vec![] }), Route::File);
-            assert_eq!(route(&Msg::BlobAck { id, received: 0 }), Route::File);
-            assert_eq!(route(&Msg::BlobEnd { id }), Route::File);
-            assert_eq!(route(&Msg::BlobCancel { id }), Route::File);
-        }
-        for id in [1, 7, 0x7fff_ffff] {
-            assert_eq!(route(&Msg::BlobChunk { id, data: vec![] }), Route::Image);
-            assert_eq!(route(&Msg::BlobAck { id, received: 0 }), Route::Image);
-            assert_eq!(route(&Msg::BlobEnd { id }), Route::Image);
-            assert_eq!(route(&Msg::BlobCancel { id }), Route::Image);
-        }
-    }
 
     #[test]
     fn a_file_offer_is_refused_while_the_part_it_belongs_to_is_off() {

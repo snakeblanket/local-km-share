@@ -20,6 +20,7 @@ mod peer;
 mod platform;
 mod protocol;
 mod secure;
+mod share;
 mod status;
 mod udpcrypt;
 mod update_sig;
@@ -79,7 +80,16 @@ fn main() -> Result<()> {
     })?;
 
     let settings = Arc::new(Mutex::new(settings));
-    let peer = peer::Peer::new(settings.clone(), events.clone()).context("starting the engine")?;
+    let (share_tx, share_rx) = mpsc::channel();
+    let clipboard_on = settings.lock().unwrap().clipboard;
+    let share = Arc::new(share::LocalShare::new(clipboard_on, share_tx));
+    let peer = peer::Peer::new(settings.clone(), events.clone(), share).context("starting the engine")?;
+    let p = peer.clone();
+    std::thread::Builder::new().name("share-out".into()).spawn(move || {
+        for out in share_rx {
+            p.share_out(out);
+        }
+    })?;
     let p = peer.clone();
     status::on_exit(move || p.disconnect());
 
