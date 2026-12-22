@@ -27,7 +27,6 @@ mod share;
 mod status;
 mod udpcrypt;
 mod update_sig;
-#[cfg(windows)]
 mod win;
 mod xfile;
 mod xscan;

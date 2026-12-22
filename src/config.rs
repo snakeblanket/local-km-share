@@ -1,6 +1,7 @@
 use crate::input::{Edge, Hotkey};
 use crate::keymap::ModMap;
 use crate::protocol::Os;
+use crate::win::user::as_user;
 use anyhow::{Context, Result};
 use clap::Parser;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -142,7 +143,7 @@ impl Prefs {
 impl Settings {
     /// Reads `path`; a missing file gives the defaults. Unknown keys (v5 `role`, `bind`, ...) are ignored.
     pub fn load(path: &Path) -> Result<Settings> {
-        let text = match std::fs::read_to_string(path) {
+        let text = match as_user(|| std::fs::read_to_string(path)).and_then(|r| r) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
@@ -154,7 +155,9 @@ impl Settings {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+            as_user(|| std::fs::create_dir_all(dir))
+                .and_then(|r| r)
+                .with_context(|| format!("creating {}", dir.display()))?;
         }
         let text = toml::to_string_pretty(self).context("serializing settings")?;
         write_atomic(path, text.as_bytes(), false).with_context(|| format!("writing {}", path.display()))
@@ -165,13 +168,18 @@ impl Settings {
 /// share one) in the same directory, fsyncs it, then renames it over `path`, so a crash
 /// leaves either the old or the new file, never a truncated one. With `private` the
 /// file is created 0600 on unix; otherwise an existing file's permissions carry over.
+/// The engine of the service does all of it as the user (`as_user`).
 pub(crate) fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
-    use std::io::Write;
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.{n}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
+    as_user(|| replace(path, &tmp, data, private)).and_then(|r| r)
+}
+
+fn replace(path: &Path, tmp: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
+    use std::io::Write;
     let result = (|| {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -179,7 +187,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::
         if private {
             std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         }
-        let mut f = opts.open(&tmp)?;
+        let mut f = opts.open(tmp)?;
         if private {
             #[cfg(unix)]
             f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
@@ -189,7 +197,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)?;
+        std::fs::rename(tmp, path)?;
         // Make the rename itself durable.
         #[cfg(unix)]
         if let Some(dir) = path.parent() {
@@ -200,7 +208,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::
         Ok(())
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp);
     }
     result
 }
