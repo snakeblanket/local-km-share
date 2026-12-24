@@ -34,6 +34,9 @@ extern "C" {
     ) -> CFRef;
     fn CGEventSetType(event: CFRef, kind: u32);
     fn CGEventGetIntegerValueField(event: CFRef, field: u32) -> i64;
+    fn CGEventTapEnable(tap: CFRef, enable: bool);
+    fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
+    fn CGWarpMouseCursorPosition(at: CGPoint) -> i32;
 }
 
 /// Marks what this tool posts, so its own tap lets it through.
@@ -45,6 +48,7 @@ const DRAGGED: u32 = 6;
 
 static DELAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RELEASING: AtomicBool = AtomicBool::new(false);
+static TAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PATHS: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::OnceLock::new();
 
 // ------------------------------------------------------------------ read
@@ -71,9 +75,16 @@ pub fn read() {
                 before = board.changeCount();
                 reported = false;
             } else if !reported && board.changeCount() != before {
-                let files = dragged_files(&board);
+                let started = Instant::now();
+                let mut files = dragged_files(&board);
+                while files.is_empty() && started.elapsed() < Duration::from_millis(500) {
+                    thread::sleep(Duration::from_millis(20));
+                    files = dragged_files(&board);
+                }
                 if files.is_empty() {
-                    println!("DRAG (파일 아님)");
+                    let types: Vec<String> =
+                        board.types().map(|t| t.iter().map(|s| s.to_string()).collect()).unwrap_or_default();
+                    println!("DRAG (파일 아님) types: {}", types.join(", "));
                 } else {
                     println!("FILES: {}", files.join(", "));
                 }
@@ -99,6 +110,13 @@ fn post_left(kind: CGEventType, at: CGPoint) {
     event.post(CGEventTapLocation::HID);
 }
 
+/// Lifts the injected button and gives the mouse back to the cursor.
+pub fn lift() {
+    let at = cursor();
+    post_left(CGEventType::LeftMouseUp, at);
+    unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+}
+
 /// The click that stands for the other computer's button release.
 fn request_release() {
     if RELEASING.swap(true, Ordering::SeqCst) {
@@ -106,6 +124,11 @@ fn request_release() {
     }
     let at = cursor();
     let started = Instant::now();
+    // Swallowing moves in the tap does not hold the cursor by itself.
+    unsafe {
+        CGAssociateMouseAndMouseCursorPosition(0);
+        CGWarpMouseCursorPosition(at);
+    }
     println!("RELEASE REQUESTED");
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(DELAY.load(Ordering::SeqCst)));
@@ -114,12 +137,19 @@ fn request_release() {
             Ok(()) => println!("FILES CREATED ({}ms)", started.elapsed().as_millis()),
             Err(e) => println!("cannot create the files: {e}"),
         }
+        unsafe { CGWarpMouseCursorPosition(at) };
         post_left(CGEventType::LeftMouseUp, at);
+        unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
         println!("UP");
     });
 }
 
 extern "C" fn tap(_proxy: CFRef, kind: u32, event: CFRef, _user: *mut c_void) -> CFRef {
+    // Disabled by timeout or by user input: turn it on again.
+    if kind == 0xFFFF_FFFE || kind == 0xFFFF_FFFF {
+        unsafe { CGEventTapEnable(TAP.load(Ordering::SeqCst) as CFRef, true) };
+        return event;
+    }
     // Field 42: kCGEventSourceUserData.
     if event.is_null() || unsafe { CGEventGetIntegerValueField(event, 42) } == MARK {
         return event;
@@ -140,13 +170,25 @@ extern "C" fn tap(_proxy: CFRef, kind: u32, event: CFRef, _user: *mut c_void) ->
     }
 }
 
+/// The tap has its own thread, so a busy drag cannot stall it.
 fn install_tap() {
+    let (ready, wait) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        add_tap();
+        ready.send(()).expect("ready");
+        CFRunLoop::run_current();
+    });
+    wait.recv().expect("event tap");
+}
+
+fn add_tap() {
     let mask = (1u64 << LEFT_DOWN) | (1 << LEFT_UP) | (1 << MOVED) | (1 << DRAGGED);
     let port = unsafe { CGEventTapCreate(1, 0, 0, mask, tap, std::ptr::null_mut()) };
     assert!(!port.is_null(), "cannot create the event tap");
+    TAP.store(port as usize, Ordering::SeqCst);
     let port = unsafe { core_foundation::mach_port::CFMachPort::wrap_under_create_rule(port as _) };
     let source = port.create_runloop_source(0).expect("run loop source");
-    CFRunLoop::get_main().add_source(&source, unsafe { kCFRunLoopCommonModes });
+    CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
     std::mem::forget((port, source));
 }
 
@@ -167,6 +209,9 @@ define_class!(
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
         fn ended(&self, _session: &NSDraggingSession, _at: NSPoint, operation: NSDragOperation) {
             println!("ENDED op={} (0=거절/취소, 1=복사)", operation.0);
+            // Esc ends the drag with the button still down, and the exit below beats
+            // any release still waiting.
+            lift();
             thread::spawn(|| {
                 thread::sleep(Duration::from_secs(2));
                 std::process::exit(0);
@@ -256,9 +301,9 @@ pub fn drag(delay: u64) {
     });
     // Whatever happens, the button does not stay down.
     thread::spawn(|| {
-        thread::sleep(Duration::from_secs(60));
-        post_left(CGEventType::LeftMouseUp, cursor());
-        println!("60초 경과: 버튼을 놓고 끝냅니다.");
+        thread::sleep(Duration::from_secs(180));
+        println!("180초 경과: 이번 실행은 무효입니다. 버튼을 놓고 끝냅니다.");
+        lift();
         thread::sleep(Duration::from_millis(500));
         std::process::exit(1);
     });

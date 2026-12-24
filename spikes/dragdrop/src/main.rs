@@ -24,6 +24,20 @@ fn create_files(file: &std::path::Path, folder: &std::path::Path) -> std::io::Re
     std::fs::write(folder.join("inside.txt"), "dragspike: inside the folder\n")
 }
 
+/// Ctrl+C, a closed terminal or a panic must not leave the injected button down.
+fn lift_on_exit() {
+    ctrlc::set_handler(|| {
+        os::lift();
+        std::process::exit(1);
+    })
+    .expect("signal handler");
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        os::lift();
+        before(info);
+    }));
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let delay = args
@@ -34,7 +48,10 @@ fn main() {
         .unwrap_or(0u64);
     match args.first().map(String::as_str) {
         Some("read") => os::read(),
-        Some("drag") => os::drag(delay),
+        Some("drag") => {
+            lift_on_exit();
+            os::drag(delay)
+        }
         _ => eprintln!("usage: dragspike read | dragspike drag [--delay <seconds>]"),
     }
 }

@@ -10,9 +10,10 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
 use windows::Win32::System::Ole::*;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{DragQueryFileW, SHCreateStdEnumFmtEtc, DROPFILES, HDROP};
+use windows::Win32::UI::Shell::{DragQueryFileW, IsUserAnAdmin, SHCreateStdEnumFmtEtc, DROPFILES, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Marks what this tool injects, so its own hook lets it through.
@@ -42,6 +43,20 @@ fn escape() {
             Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_ESCAPE, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: MARK } },
         }]);
     }
+}
+
+/// Lifts the injected button.
+pub fn lift() {
+    mouse(MOUSEEVENTF_LEFTUP, 0, 0);
+}
+
+/// Explorer cannot drag to or from an elevated window: the answer would be a false "no".
+fn elevated() -> bool {
+    let yes = unsafe { IsUserAnAdmin() }.as_bool();
+    if yes {
+        eprintln!("관리자 권한으로 실행하면 결과가 틀립니다. 일반 터미널에서 다시 실행하세요.");
+    }
+    yes
 }
 
 fn left_down() -> bool {
@@ -157,6 +172,9 @@ impl IDropTarget_Impl for Target_Impl {
 }
 
 pub fn read() {
+    if elevated() {
+        return;
+    }
     unsafe {
         let _ = SetProcessDPIAware();
         OleInitialize(None).expect("OLE");
@@ -180,7 +198,7 @@ pub fn read() {
                 // The source looks for a new target when the mouse moves.
                 mouse(MOUSEEVENTF_MOVE, -2, 0);
                 mouse(MOUSEEVENTF_MOVE, 2, 0);
-                while !GOT.load(Ordering::SeqCst) && shown.elapsed() < Duration::from_millis(150) {
+                while !GOT.load(Ordering::SeqCst) && shown.elapsed() < Duration::from_millis(1500) {
                     pump();
                     thread::sleep(Duration::from_millis(2));
                 }
@@ -192,7 +210,7 @@ pub fn read() {
                         thread::sleep(Duration::from_millis(2));
                     }
                 } else {
-                    println!("NO FILES (150ms)");
+                    println!("NO FILES (1500ms)");
                 }
                 let _ = RevokeDragDrop(hwnd);
                 let _ = DestroyWindow(hwnd);
@@ -345,7 +363,8 @@ unsafe extern "system" fn source_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         let data: IDataObject = Data.into();
         let source: IDropSource = Source.into();
         let mut effect = DROPEFFECT_NONE;
-        let _ = ShowWindow(hwnd, SW_HIDE);
+        // Off the screen rather than hidden: hiding would hand activation to another app.
+        let _ = SetWindowPos(hwnd, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         println!("DRAG STARTED");
         let result = DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect);
         println!("ENDED result={:#010x} effect={} (0=거절/취소, 1=복사)", result.0, effect.0);
@@ -356,6 +375,9 @@ unsafe extern "system" fn source_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 }
 
 pub fn drag(delay: u64) {
+    if elevated() {
+        return;
+    }
     DELAY.store(delay, Ordering::SeqCst);
     unsafe {
         let _ = SetProcessDPIAware();
@@ -369,15 +391,25 @@ pub fn drag(delay: u64) {
 
     // Whatever happens, the button does not stay down.
     thread::spawn(|| {
-        thread::sleep(Duration::from_secs(60));
-        mouse(MOUSEEVENTF_LEFTUP, 0, 0);
-        println!("60초 경과: 버튼을 놓고 끝냅니다.");
+        thread::sleep(Duration::from_secs(180));
+        println!("180초 경과: 이번 실행은 무효입니다. 버튼을 놓고 끝냅니다.");
+        lift();
         thread::sleep(Duration::from_millis(500));
         std::process::exit(1);
     });
     unsafe {
         let _window = window(w!("dragspike-source"), Some(source_proc), cursor(), 40, 90);
-        let _hook = SetWindowsHookExW(WH_MOUSE_LL, Some(hook), None, 0).expect("hook");
+        // The hook has its own thread, so a busy drag cannot stall it.
+        let (ready, wait) = std::sync::mpsc::channel();
+        let hooking = thread::spawn(move || {
+            let installed = SetWindowsHookExW(WH_MOUSE_LL, Some(hook), None, 0).expect("hook");
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            ready.send(GetCurrentThreadId()).expect("ready");
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+            let _ = UnhookWindowsHookEx(installed);
+        });
+        let hook_thread = wait.recv().expect("hook thread");
         pump();
         mouse(MOUSEEVENTF_LEFTDOWN, 0, 0);
         let mut msg = MSG::default();
@@ -385,10 +417,11 @@ pub fn drag(delay: u64) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if !RELEASING.load(Ordering::SeqCst) {
-            // Ended without a release click (Esc, or refused): lift the injected button.
-            mouse(MOUSEEVENTF_LEFTUP, 0, 0);
-        }
+        // Esc during the delay ends here before the release thread fires: always lift.
+        lift();
+        // Gone before the sleep below, or every mouse event would wait for it.
+        let _ = PostThreadMessageW(hook_thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        let _ = hooking.join();
     }
     // Leave the files and the target a moment.
     thread::sleep(Duration::from_secs(2));
