@@ -1,6 +1,6 @@
 ; Inno Setup script for the Windows installer: a machine-wide install (administrator rights)
-; into Program Files\Local KVM with the LocalKVM service, a firewall rule, a Start menu
-; shortcut and an uninstaller. It removes the per-user install of 0.7.0 and older.
+; into Program Files\Local KVM with the LocalKVM service, a firewall rule, the policy that lets
+; the service send Ctrl+Alt+Del, a Start menu shortcut and an uninstaller. It removes the per-user install of 0.7.0 and older.
 ; Build (from the repo root, after the exe is in dist\windows):
 ;   iscc /DAppVersion=0.2.0 installer\windows\LocalKVM.iss
 ; Output: dist\LocalKVM-<version>-windows-x64-setup.exe
@@ -83,6 +83,12 @@ const
   // The uninstall key of the per-user install (the AppId above).
   OldUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{0C3F2396-5F37-4925-9989-D94855F13026}_is1';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  // Bit 1 of this value lets services raise the Ctrl+Alt+Del screen (SendSAS).
+  PolicyKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System';
+  SasValue = 'SoftwareSASGeneration';
+  // Where setup notes that it set that bit, so that uninstalling clears only its own.
+  OwnKey = 'SOFTWARE\Local KVM';
+  AddedSasValue = 'AddedSoftwareSas';
 
 var
   // The service was running when setup stopped it; the install got to where it starts it again.
@@ -236,6 +242,34 @@ begin
     Report(Format('adding the firewall rule (netsh error %d)', [Code]));
 end;
 
+procedure AllowServiceSas;
+var
+  Value: Cardinal;
+begin
+  if not RegQueryDWordValue(HKEY_LOCAL_MACHINE, PolicyKey, SasValue, Value) then
+    Value := 0;
+  if (Value and 1) <> 0 then
+    exit;
+  if not RegWriteDWordValue(HKEY_LOCAL_MACHINE, OwnKey, AddedSasValue, 1)
+    or not RegWriteDWordValue(HKEY_LOCAL_MACHINE, PolicyKey, SasValue, Value or 1) then
+    Report('allowing the service to send Ctrl+Alt+Del');
+end;
+
+procedure RemoveServiceSas;
+var
+  Added, Value: Cardinal;
+begin
+  if RegQueryDWordValue(HKEY_LOCAL_MACHINE, OwnKey, AddedSasValue, Added) and (Added = 1)
+    and RegQueryDWordValue(HKEY_LOCAL_MACHINE, PolicyKey, SasValue, Value) and ((Value and 1) <> 0) then
+  begin
+    if Value = 1 then
+      RegDeleteValue(HKEY_LOCAL_MACHINE, PolicyKey, SasValue)
+    else
+      RegWriteDWordValue(HKEY_LOCAL_MACHINE, PolicyKey, SasValue, Value - 1);
+  end;
+  RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, OwnKey);
+end;
+
 procedure DeleteOld(const FileName: String);
 begin
   if FileExists(FileName) and not DeleteFile(FileName) then
@@ -309,6 +343,7 @@ begin
     RemoveOldInstall;
     RegisterService;
     AddFirewallRule;
+    AllowServiceSas;
     StartService;
     // Here and not in [Run], which comes before the service is there: the app would do without
     // it. As the user, not as the administrator setup runs as. Also after a setup run by hand
@@ -330,6 +365,7 @@ begin
     if not StopEverything then
       Log('local-kvm.exe is still running');
     Sc('delete ' + ServiceName);
+    RemoveServiceSas;
     RunHidden(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name="Local KVM"');
   end;
 end;
