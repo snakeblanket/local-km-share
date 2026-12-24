@@ -765,6 +765,7 @@ impl App {
                 TrayItem::Install(_) => self.install_update(),
                 TrayItem::SendFile(_) => self.pick_and_send_file(false),
                 TrayItem::SendFolder(_) => self.pick_and_send_file(true),
+                TrayItem::SecureAttention => self.send(vec![Command::SecureAttention]),
                 TrayItem::CancelTransfer => self.send(vec![Command::CancelFiles]),
                 TrayItem::ShowReceived => {
                     if let Some(p) = &self.model.last_received {
