@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>dragspike 놓기 시험</title>
+<style>
+  body { font: 16px system-ui, sans-serif; margin: 24px; }
+  #zone { border: 3px dashed #888; height: 50vh; display: flex; align-items: center; justify-content: center; }
+  #zone.over { border-color: #2a7; background: #2a72; }
+  pre { white-space: pre-wrap; font-size: 15px; }
+</style>
+</head>
+<body>
+<div id="zone">여기에 놓으세요</div>
+<pre id="out"></pre>
+<script>
+const zone = document.getElementById('zone');
+const out = document.getElementById('out');
+const log = (line) => { out.textContent += line + '\n'; };
+let entered = false;
+
+addEventListener('dragover', (e) => e.preventDefault());
+addEventListener('drop', (e) => e.preventDefault());
+zone.addEventListener('dragenter', (e) => {
+  zone.classList.add('over');
+  if (!entered) {
+    entered = true;
+    log('끌어 올림: types=' + [...e.dataTransfer.types].join(', '));
+  }
+});
+zone.addEventListener('drop', async (e) => {
+  zone.classList.remove('over');
+  const files = [...e.dataTransfer.files];
+  if (files.length === 0) log('실패: 받은 파일이 없습니다');
+  for (const f of files) {
+    try {
+      const text = await f.text();
+      if (f.name === 'late.txt') {
+        log((text.includes('created after') ? '성공' : '실패') + ': late.txt ' + f.size + '바이트');
+      } else {
+        log('항목: ' + f.name + ' ' + f.size + '바이트');
+      }
+    } catch (err) {
+      // A folder cannot be read as a file.
+      log('읽지 못함(폴더면 정상): ' + f.name);
+    }
+  }
+});
+</script>
+</body>
+</html>
