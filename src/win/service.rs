@@ -23,7 +23,7 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle};
 use windows_service::{define_windows_service, service_dispatcher};
 
-use ::windows::core::{PCWSTR, PWSTR};
+use ::windows::core::{s, w, PCWSTR, PWSTR};
 use ::windows::Win32::Foundation::{GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, WAIT_OBJECT_0};
 use ::windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -37,6 +37,7 @@ use ::windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
     TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+use ::windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use ::windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSEnumerateProcessesW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
     WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
@@ -44,8 +45,8 @@ use ::windows::Win32::System::RemoteDesktop::{
 use ::windows::Win32::System::Threading::{
     CreateEventW, CreateProcessAsUserW, GetCurrentProcessId, GetExitCodeProcess, OpenEventW, OpenProcess,
     OpenProcessToken, ResumeThread, SetEvent, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, INFINITE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
-    SYNCHRONIZATION_SYNCHRONIZE,
+    CREATE_SUSPENDED, EVENT_MODIFY_STATE, INFINITE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use ::windows::Win32::UI::Shell::{FOLDERID_RoamingAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
@@ -65,8 +66,8 @@ const KILL_WAIT_MS: u32 = 5000;
 /// Everyone logged on interactively: nobody may be logged on yet when the service starts.
 const CONTROL_USERS: &str = "IU";
 const LOCAL_SYSTEM: &str = "S-1-5-18";
-/// Only SYSTEM may set or wait for the stop event.
-const STOP_EVENT_SDDL: &str = "D:P(A;;GA;;;SY)";
+/// Only SYSTEM may set or wait for an engine's events.
+const EVENT_SDDL: &str = "D:P(A;;GA;;;SY)";
 /// How long the service manager is told stopping may take: the grace and the kill.
 const STOP_HINT: Duration = Duration::from_secs(10);
 
@@ -276,6 +277,8 @@ struct Engine {
     job: OwnedHandle,
     /// Set, it tells the engine to release what it holds and exit.
     stop: OwnedHandle,
+    /// The engine sets it to ask for the Ctrl+Alt+Del screen.
+    sas: OwnedHandle,
     /// The engine lives while this is open.
     control: Option<Duplex>,
     /// Set once the engine was told to stop: when to stop waiting for it.
@@ -332,16 +335,17 @@ impl Engine {
         let started =
             unsafe { AssignProcessToJobObject(raw(&job), raw(&process)) }.map_err(anyhow::Error::from).and_then(|()| {
                 // Named for the pid, and there before the engine runs and looks for it.
-                let stop = create_stop_event(info.dwProcessId)?;
+                let stop = create_event(&svcpolicy::stop_event(info.dwProcessId), true)?;
+                let sas = create_event(&svcpolicy::sas_event(info.dwProcessId), false)?;
                 match unsafe { ResumeThread(raw(&main_thread)) } {
                     u32::MAX => Err(std::io::Error::last_os_error().into()),
-                    _ => Ok(stop),
+                    _ => Ok((stop, sas)),
                 }
             });
         match started {
-            Ok(stop) => {
+            Ok((stop, sas)) => {
                 log::info!("engine started for session {session}");
-                Ok(Engine { session, process, job, stop, control: None, closing: None })
+                Ok(Engine { session, process, job, stop, sas, control: None, closing: None })
             }
             Err(e) => {
                 let _ = unsafe { TerminateProcess(raw(&process), 1) };
@@ -370,6 +374,13 @@ impl Engine {
         let client_gone = self.control.as_mut().is_some_and(|c| pipe::read_ready(&mut c.r, &mut ignored).is_err());
         if client_gone || svcpolicy::must_end(self.session, console, gone) {
             self.close();
+        }
+        // Auto-reset: seeing it set takes the request.
+        if self.closing.is_none() && unsafe { WaitForSingleObject(raw(&self.sas), 0) } == WAIT_OBJECT_0 {
+            match send_sas() {
+                Ok(()) => log::info!("asked Windows for the Ctrl+Alt+Del screen"),
+                Err(e) => log::warn!("no Ctrl+Alt+Del screen: {e:#}"),
+            }
         }
         Some(self)
     }
@@ -411,11 +422,11 @@ impl Engine {
     }
 }
 
-/// The stop event of engine process `pid`, which only SYSTEM can reach. Fails when the name
-/// is taken already: whoever made that one could hold its handle.
-fn create_stop_event(pid: u32) -> Result<OwnedHandle> {
-    let name = wide(&svcpolicy::stop_event(pid));
-    let sddl = wide(STOP_EVENT_SDDL);
+/// An event of an engine's, which only SYSTEM can reach. Fails when the name is taken
+/// already: whoever made that one could hold its handle.
+fn create_event(name: &str, manual_reset: bool) -> Result<OwnedHandle> {
+    let name = wide(name);
+    let sddl = wide(EVENT_SDDL);
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None)?;
@@ -424,13 +435,13 @@ fn create_stop_event(pid: u32) -> Result<OwnedHandle> {
             lpSecurityDescriptor: sd.0,
             bInheritHandle: false.into(),
         };
-        let created = CreateEventW(Some(&attributes), true, false, PCWSTR(name.as_ptr()));
+        let created = CreateEventW(Some(&attributes), manual_reset, false, PCWSTR(name.as_ptr()));
         // Before anything else can change it.
         let taken = GetLastError() == ERROR_ALREADY_EXISTS;
         LocalFree(Some(HLOCAL(sd.0)));
-        let event = own(created.context("creating the stop event")?);
+        let event = own(created.context("creating an engine event")?);
         if taken {
-            bail!("the stop event's name is taken");
+            bail!("an engine event's name is taken");
         }
         Ok(event)
     }
@@ -445,6 +456,27 @@ pub fn on_stop_signal(stop: impl FnOnce() + Send + 'static) -> Result<()> {
             stop();
         }
     })?;
+    Ok(())
+}
+
+/// Raises the Ctrl+Alt+Del screen of the console session, which Windows allows a service
+/// when the `SoftwareSASGeneration` policy says so (the installer sets it). `SendSAS` says
+/// nothing about whether it worked. Loaded at run time: MinGW has no import library for it.
+fn send_sas() -> Result<()> {
+    let library = unsafe { LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }?;
+    let send = unsafe { GetProcAddress(library, s!("SendSAS")) }.context("sas.dll has no SendSAS")?;
+    // `VOID WINAPI SendSAS(BOOL AsUser)`; we are not the user.
+    let send: unsafe extern "system" fn(i32) = unsafe { std::mem::transmute(send) };
+    unsafe { send(0) };
+    Ok(())
+}
+
+/// For the engine: asks the service that started it for the Ctrl+Alt+Del screen. Fails when
+/// no service did.
+pub fn request_secure_attention() -> Result<()> {
+    let name = wide(&svcpolicy::sas_event(unsafe { GetCurrentProcessId() }));
+    let event = unsafe { own(OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr()))?) };
+    unsafe { SetEvent(raw(&event)) }?;
     Ok(())
 }
 
