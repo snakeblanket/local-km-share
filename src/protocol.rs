@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-pub const VERSION: u8 = 10;
+pub const VERSION: u8 = 11;
 
 /// Largest TCP frame accepted; bounds the allocation a peer can cause.
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
@@ -264,6 +264,8 @@ pub enum Msg {
         batch: u32,
         reason: Option<String>,
     },
+    /// The sender's user asked for the receiver's Ctrl+Alt+Del screen (v11; Windows only).
+    SecureAttention,
 }
 
 /// True if `seq` is newer than `last` (wrapping comparison).
@@ -476,7 +478,7 @@ mod tests {
         assert!(clip_within_limits(1000, MAX_CLIP_FILES_BYTES));
         assert!(!clip_within_limits(1001, 0));
         assert!(!clip_within_limits(1, MAX_CLIP_FILES_BYTES + 1));
-        assert_eq!(VERSION, 10);
+        assert_eq!(VERSION, 11);
     }
 
     #[test]
@@ -502,6 +504,13 @@ mod tests {
     fn oversized_frame_rejected() {
         let mut cur = io::Cursor::new(((MAX_FRAME + 1) as u32).to_be_bytes().to_vec());
         assert!(read_msg(&mut cur).is_err());
+    }
+
+    #[test]
+    fn secure_attention_roundtrips() {
+        let mut buf = Vec::new();
+        encode_msg(&Msg::SecureAttention, &mut buf).unwrap();
+        assert_eq!(postcard::from_bytes::<Msg>(&buf).unwrap(), Msg::SecureAttention);
     }
 
     #[test]

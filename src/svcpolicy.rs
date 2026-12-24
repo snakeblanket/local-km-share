@@ -31,6 +31,11 @@ pub fn stop_event(pid: u32) -> String {
     format!(r"Global\LocalKVM.engine.{pid}.stop")
 }
 
+/// The event with which engine `pid` asks the service for the Ctrl+Alt+Del screen.
+pub fn sas_event(pid: u32) -> String {
+    format!(r"Global\LocalKVM.engine.{pid}.sas")
+}
+
 /// Whether the Windows path `path` lies inside `folder` (here: only administrators write
 /// under Program Files). Text only, so anything with `..` does not.
 pub fn in_folder(path: &str, folder: &str) -> bool {
@@ -131,6 +136,11 @@ pub fn reply_line(result: Result<(), &str>) -> String {
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn each_engine_has_its_own_secure_attention_event() {
+        assert_eq!(sas_event(7), r"Global\LocalKVM.engine.7.sas");
+    }
 
     #[test]
     fn one_engine_for_the_console_session_only() {

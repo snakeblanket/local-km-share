@@ -810,6 +810,16 @@ impl Model {
             && !self.file_out.as_ref().is_some_and(FileStatus::in_progress)
     }
 
+    /// Whether the other computer's Ctrl+Alt+Del screen can be asked for now: a reachable
+    /// Windows peer, with sharing on.
+    pub fn can_send_secure_attention(&self) -> bool {
+        self.engine_running
+            && self.sharing
+            && !self.repair
+            && self.peer.as_ref().is_some_and(|p| p.os == Os::Windows)
+            && matches!(self.state, Some(State::Connected | State::Forwarding | State::Controlled))
+    }
+
     pub fn push_log(&mut self, line: String) {
         if self.log.len() >= MAX_LOG_LINES {
             self.log.pop_front();

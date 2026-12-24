@@ -251,6 +251,7 @@ tr! {
     UpdateInstalling => ("설치하는 중…", "Installing…"),
     MenuSendFile => ("파일 보내기…", "Send files…"),
     MenuSendFolder => ("폴더 보내기…", "Send folder…"),
+    MenuSecureAttention => ("상대 컴퓨터에 Ctrl+Alt+Del 보내기", "Send Ctrl+Alt+Del to the other computer"),
     MenuCancelTransfer => ("전송 취소", "Cancel transfer"),
     MenuShowReceived => ("받은 파일 보기", "Show received file"),
     FileSending => ("보내는 중: {name}", "Sending: {name}"),

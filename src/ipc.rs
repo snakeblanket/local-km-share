@@ -208,6 +208,8 @@ pub enum Command {
     },
     /// Cancels the batches of files in progress, sending and receiving.
     CancelFiles,
+    /// Raises the Ctrl+Alt+Del screen on the other computer.
+    SecureAttention,
 }
 
 /// Where events (and [`LogWriter`] lines) go; `None` is stdout.

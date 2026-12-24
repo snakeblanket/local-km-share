@@ -30,6 +30,11 @@ Settings > General. These risks remain and are accepted:
   `%APPDATA%\local-kvm`, add its own computer as the paired one, and then control admin windows
   and UAC prompts over the network. Pipe checks and impersonation do not prevent this.
 
+So that the service can send Ctrl+Alt+Del, the installer sets bit 1 of the
+`SoftwareSASGeneration` policy, which lets every service on the PC raise that screen. A service
+already runs with high rights. The paired computer can raise the screen too, as it can already
+type and click. Uninstalling clears the bit if the installer set it.
+
 An unsigned SYSTEM service may also be flagged by antivirus software.
 
 ## Verifying a download

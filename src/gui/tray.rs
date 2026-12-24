@@ -30,6 +30,8 @@ pub enum TrayItem {
     SendFile(bool),
     /// "Send folder…"; the flag is whether it can be used now.
     SendFolder(bool),
+    /// "Send Ctrl+Alt+Del to the other computer": shown only while a Windows peer is reachable.
+    SecureAttention,
     /// "Cancel transfer": shown only while a batch of files is moving.
     CancelTransfer,
     /// A disabled line about a file being sent or received.
@@ -94,6 +96,9 @@ pub fn tray_view(m: &Model, lang: Lang, now: Instant) -> TrayView {
         items.push(TrayItem::SendFile(m.can_send_file()));
         items.push(TrayItem::SendFolder(m.can_send_file()));
     }
+    if m.can_send_secure_attention() {
+        items.push(TrayItem::SecureAttention);
+    }
     if m.can_cancel_files() {
         items.push(TrayItem::CancelTransfer);
     }
@@ -153,6 +158,7 @@ const ID_SHARING: &str = "sharing";
 const ID_CLIPBOARD: &str = "clipboard";
 const ID_SEND_FILE: &str = "send-file";
 const ID_SEND_FOLDER: &str = "send-folder";
+const ID_SECURE_ATTENTION: &str = "secure-attention";
 const ID_CANCEL_TRANSFER: &str = "cancel-transfer";
 const ID_TRANSFER: &str = "transfer";
 const ID_SHOW_RECEIVED: &str = "show-received";
@@ -176,6 +182,9 @@ fn build_menu(items: &[TrayItem], lang: Lang) -> Menu {
             TrayItem::SendFile(on) => Box::new(MenuItem::with_id(ID_SEND_FILE, T::MenuSendFile.s(lang), *on, None)),
             TrayItem::SendFolder(on) => {
                 Box::new(MenuItem::with_id(ID_SEND_FOLDER, T::MenuSendFolder.s(lang), *on, None))
+            }
+            TrayItem::SecureAttention => {
+                Box::new(MenuItem::with_id(ID_SECURE_ATTENTION, T::MenuSecureAttention.s(lang), true, None))
             }
             TrayItem::CancelTransfer => {
                 Box::new(MenuItem::with_id(ID_CANCEL_TRANSFER, T::MenuCancelTransfer.s(lang), true, None))
@@ -274,6 +283,12 @@ impl Tray {
                         continue;
                     }
                     TrayItem::SendFolder(true)
+                }
+                ID_SECURE_ATTENTION => {
+                    if !self.view.items.contains(&TrayItem::SecureAttention) {
+                        continue;
+                    }
+                    TrayItem::SecureAttention
                 }
                 ID_CANCEL_TRANSFER => {
                     if !self.view.items.contains(&TrayItem::CancelTransfer) {
@@ -527,5 +542,27 @@ mod tests {
         m.apply(Event::Status { state: State::Paused }, Instant::now());
         let v = items(&m);
         assert!(v.contains(&TrayItem::SendFile(false)) && v.contains(&TrayItem::SendFolder(false)));
+    }
+
+    #[test]
+    fn tray_offers_ctrl_alt_del_only_for_a_reachable_windows_peer() {
+        let shown = |m: &Model| tray_view(m, Ko, Instant::now()).items.contains(&TrayItem::SecureAttention);
+        let at = |m: &mut Model, state| m.apply(Event::Status { state }, Instant::now());
+        let mut m = running(office());
+        assert!(!shown(&m), "not connected");
+        for state in [State::Connected, State::Forwarding, State::Controlled] {
+            at(&mut m, state);
+            assert!(shown(&m), "{state:?}");
+        }
+        at(&mut m, State::Paused);
+        assert!(!shown(&m), "paused");
+        at(&mut m, State::Connected);
+        m.sharing = false;
+        assert!(!shown(&m), "sharing off, before the engine reports it");
+        let mut mac = office();
+        mac.as_mut().unwrap().os = Os::MacOS;
+        let mut m = running(mac);
+        at(&mut m, State::Connected);
+        assert!(!shown(&m), "a Mac has no such screen");
     }
 }
