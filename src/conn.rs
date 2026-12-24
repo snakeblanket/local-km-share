@@ -100,6 +100,8 @@ pub trait EngineLink: Send + Sync {
     fn send_files(&self, _paths: Vec<String>, _folder: bool) {}
     /// `CancelFiles`: cancel the batches of files in progress.
     fn cancel_files(&self) {}
+    /// `SecureAttention`: raise the Ctrl+Alt+Del screen on the peer.
+    fn secure_attention(&self) {}
     /// `RecordingHotkey`: the settings window is capturing a new switch hotkey.
     fn set_hotkey_recording(&self, _on: bool) {}
 }
@@ -492,6 +494,7 @@ impl Core {
             Command::RecordingHotkey { on } => self.engine.set_hotkey_recording(on),
             Command::SendFiles { paths, folder } => self.engine.send_files(paths, folder),
             Command::CancelFiles => self.engine.cancel_files(),
+            Command::SecureAttention => self.engine.secure_attention(),
             Command::CancelPair => {
                 // The dialer's code channel closes: it reports "cancelled" and hangs up.
                 *self.codes.lock().unwrap() = None;
@@ -1190,6 +1193,7 @@ mod tests {
         hotkey_recording: Mutex<Vec<bool>>,
         files: Mutex<Vec<(Vec<String>, bool)>>,
         file_cancels: AtomicUsize,
+        secure_attentions: AtomicUsize,
     }
 
     impl EngineLink for Fake {
@@ -1214,6 +1218,9 @@ mod tests {
         }
         fn cancel_files(&self) {
             self.file_cancels.fetch_add(1, Ordering::SeqCst);
+        }
+        fn secure_attention(&self) {
+            self.secure_attentions.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1429,6 +1436,14 @@ mod tests {
             [(vec!["/x/a.pdf".to_string(), "/x/b.pdf".to_string()], false), (vec!["/x/dir".to_string()], true)]
         );
         assert_eq!(a.engine.file_cancels.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn secure_attention_command_reaches_the_engine() {
+        let a = start(ident(), None);
+        a.cmd(Command::SecureAttention);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(a.engine.secure_attentions.load(Ordering::SeqCst), 1);
     }
 
     #[test]

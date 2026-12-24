@@ -141,6 +141,14 @@ impl HookState {
     }
 }
 
+/// Whether `vk` going `down` makes Ctrl+Alt+Del, with the keys `held` already: once per press
+/// of Delete.
+fn is_secure_attention(held: &HashSet<u16>, vk: u16, down: bool) -> bool {
+    const DELETE: u16 = 0x2E;
+    let any = |keys: [u16; 3]| keys.iter().any(|k| held.contains(k));
+    down && vk == DELETE && !held.contains(&DELETE) && any([0x11, 0xA2, 0xA3]) && any([0x12, 0xA4, 0xA5])
+}
+
 /// The messages that release everything in `sent`, which is left empty.
 fn release_sent(sent: &mut Sent) -> Vec<Msg> {
     let keys = sent.keys.drain().map(|vk| Msg::Key { vk, down: false });
@@ -377,6 +385,10 @@ impl EngineLink for PeerLink {
         self.0.share.send(ShareCmd::CancelFiles)
     }
 
+    fn secure_attention(&self) {
+        self.0.send_secure_attention()
+    }
+
     fn set_hotkey_recording(&self, on: bool) {
         let until = if on { self.0.epoch.elapsed().as_millis() as u64 + HOTKEY_RECORDING_SECS * 1000 } else { 0 };
         self.0.hotkey_paused_until.store(until, Ordering::SeqCst);
@@ -430,6 +442,7 @@ impl Peer {
             Msg::EnterScreen { ratio } => self.enter(ratio),
             Msg::LeaveScreen { ratio } => self.return_local(ratio),
             Msg::ReleaseAll => self.released(),
+            Msg::SecureAttention => self.raise_secure_attention(),
             Msg::Key { vk, down } => self.inject_key(vk, down),
             Msg::MouseButton { button, down } => self.inject_button(button, down),
             Msg::Clipboard { .. } | Msg::ClipboardRich { .. } => self.share.send(ShareCmd::Peer(m)),
@@ -484,6 +497,26 @@ impl Peer {
     fn send_files(&self, paths: Vec<String>, folder: bool) {
         let paused = !self.sharing.load(Ordering::SeqCst);
         self.share.send(ShareCmd::SendFiles { paths, folder, paused });
+    }
+
+    fn send_secure_attention(&self) {
+        if self.sharing.load(Ordering::SeqCst) {
+            send_tcp(&self.hook.lock().unwrap(), Msg::SecureAttention);
+        }
+    }
+
+    /// The other machine asked for this one's Ctrl+Alt+Del screen, by the menu or the keys.
+    fn raise_secure_attention(&self) {
+        let wanted = self.sharing.load(Ordering::SeqCst);
+        // Only Windows has the screen, and only the service may raise it.
+        #[cfg(windows)]
+        if wanted {
+            if let Err(e) = crate::win::service::request_secure_attention() {
+                warn!("Ctrl+Alt+Del needs the LocalKVM service (the installed app with its setting on): {e:#}");
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = wanted;
     }
 
     fn set_sharing(&self, on: bool) {
@@ -875,8 +908,15 @@ impl Peer {
             return;
         }
         let mut held = self.held.lock().unwrap();
+        // Windows ignores an injected Ctrl+Alt+Del: seen in what is about to be injected.
+        let key = self.translate_key(vk);
+        let held_now = held.keys.iter().map(|&k| self.translate_key(k)).collect();
+        let secure = is_secure_attention(&held_now, key, down);
         held.key(vk, down);
-        self.inj.key(self.translate_key(vk), down);
+        self.inj.key(key, down);
+        if secure {
+            self.raise_secure_attention();
+        }
     }
 
     fn inject_button(&self, button: Button, down: bool) {
@@ -1159,6 +1199,22 @@ impl MotionSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_alt_del_is_noticed_once_with_either_side_modifiers() {
+        for ctrl in [0x11, 0xA2, 0xA3] {
+            for alt in [0x12, 0xA4, 0xA5] {
+                let held = HashSet::from([ctrl, alt]);
+                assert!(is_secure_attention(&held, 0x2E, true), "{ctrl:#x} {alt:#x}");
+            }
+        }
+        let both = HashSet::from([0xA2, 0xA4]);
+        assert!(!is_secure_attention(&HashSet::from([0xA4]), 0x2E, true), "no Ctrl");
+        assert!(!is_secure_attention(&HashSet::from([0xA2]), 0x2E, true), "no Alt");
+        assert!(!is_secure_attention(&both, 0x2E, false), "release");
+        assert!(!is_secure_attention(&both, 0x08, true), "Backspace");
+        assert!(!is_secure_attention(&HashSet::from([0xA2, 0xA4, 0x2E]), 0x2E, true), "auto-repeat");
+    }
 
     #[test]
     fn desktop_change_releases_what_was_forwarded() {
