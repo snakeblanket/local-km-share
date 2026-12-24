@@ -38,6 +38,21 @@ fn lift_on_exit() {
     }));
 }
 
+static EARLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The paths of this drag; created already in a `--early` run.
+fn prepared_paths() -> (PathBuf, PathBuf) {
+    let (file, folder) = planned_paths();
+    if EARLY.load(std::sync::atomic::Ordering::SeqCst) {
+        create_files(&file, &folder).expect("create");
+    } else if std::env::args().any(|a| a == "--placeholder") {
+        // Empty stand-ins while hovering; the contents arrive before the drop.
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(&file, "").expect("file");
+    }
+    (file, folder)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let delay = args
@@ -50,6 +65,8 @@ fn main() {
         Some("read") => os::read(),
         Some("drag") => {
             lift_on_exit();
+            // Control run: the files are there from the start.
+            EARLY.store(args.iter().any(|a| a == "--early"), std::sync::atomic::Ordering::SeqCst);
             os::drag(delay)
         }
         _ => eprintln!("usage: dragspike read | dragspike drag [--delay <seconds>]"),

@@ -137,6 +137,14 @@ fn request_release() {
             Ok(()) => println!("FILES CREATED ({}ms)", started.elapsed().as_millis()),
             Err(e) => println!("cannot create the files: {e}"),
         }
+        if std::env::args().any(|a| a == "--jiggle") {
+            // Let the target look at the files again now that they exist.
+            unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+            for dx in [4.0, 0.0] {
+                post_left(CGEventType::LeftMouseDragged, CGPoint::new(at.x + dx, at.y));
+                thread::sleep(Duration::from_millis(300));
+            }
+        }
         unsafe { CGWarpMouseCursorPosition(at) };
         post_left(CGEventType::LeftMouseUp, at);
         unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
@@ -207,8 +215,8 @@ define_class!(
         }
 
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
-        fn ended(&self, _session: &NSDraggingSession, _at: NSPoint, operation: NSDragOperation) {
-            println!("ENDED op={} (0=거절/취소, 1=복사)", operation.0);
+        fn ended(&self, _session: &NSDraggingSession, at: NSPoint, operation: NSDragOperation) {
+            println!("ENDED op={} (0=거절/취소, 1=복사) at=({:.0}, {:.0} 아래에서)", operation.0, at.x, at.y);
             // Esc ends the drag with the button still down, and the exit below beats
             // any release still waiting.
             lift();
@@ -261,8 +269,8 @@ pub fn drag(delay: u64) {
         return;
     }
     DELAY.store(delay, Ordering::SeqCst);
-    let paths = crate::planned_paths();
-    println!("끌 항목(아직 없음): {} , {}", paths.0.display(), paths.1.display());
+    let paths = crate::prepared_paths();
+    println!("끌 항목: {} , {}", paths.0.display(), paths.1.display());
     PATHS.set(paths).expect("once");
 
     let mtm = MainThreadMarker::new().expect("main thread");
@@ -295,6 +303,14 @@ pub fn drag(delay: u64) {
     panel.orderFrontRegardless();
 
     install_tap();
+    // For a run driven by a screen control tool, which may not click on the drag image.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(secs) = args.iter().position(|a| a == "--auto").and_then(|i| args.get(i + 1)?.parse::<u64>().ok()) {
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(secs));
+            request_release();
+        });
+    }
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(300));
         post_left(CGEventType::LeftMouseDown, at);

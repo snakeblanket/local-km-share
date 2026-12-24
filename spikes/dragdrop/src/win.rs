@@ -383,8 +383,8 @@ pub fn drag(delay: u64) {
         let _ = SetProcessDPIAware();
         OleInitialize(None).expect("OLE");
     }
-    let paths = crate::planned_paths();
-    println!("끌 항목(아직 없음): {} , {}", paths.0.display(), paths.1.display());
+    let paths = crate::prepared_paths();
+    println!("끌 항목: {} , {}", paths.0.display(), paths.1.display());
     PATHS.set(paths).expect("once");
     println!("3초 안에 커서를 빈 곳에 두세요. 그다음에는 마우스를 움직여 대상 위에서 한 번 클릭하면 놓습니다. Esc는 취소.");
     thread::sleep(Duration::from_secs(3));
