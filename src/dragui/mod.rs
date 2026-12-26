@@ -22,8 +22,8 @@ mod turns;
 pub struct Listing {
     pub first: PathBuf,
     pub count: usize,
-    /// All of them; `None` if any cannot be had. Waits for them, so not on a thread that must
-    /// not block. What is not asked for, or no longer waited for, may stop being read.
+    /// All of them, copied; `None` if any cannot be had, as when the drag ends too early. Waits
+    /// for them, so not on a thread that must not block. What is not asked for, or no longer waited for, may stop being read.
     pub paths: Box<dyn FnOnce() -> Option<Vec<PathBuf>> + Send>,
 }
 

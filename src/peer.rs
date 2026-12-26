@@ -32,8 +32,8 @@
 //! left button. While it waits for them the cursor is held, also in `LOCAL`.
 //!
 //! With the left button held here, a crossing first asks the sharing what is dragged (`source`).
-//! If it is files, Esc ends the drag here and they go over. Files that cannot go stay, and the
-//! user is told. Without files, or word of any in time, only the control goes over.
+//! If it is files, Esc ends the drag here once their list is read, and they go over. Files that
+//! cannot go stay, and the user is told. Without files, or word of any in time, only the control goes over.
 //!
 //! Our own injected events never reach `on_event` (Windows flags them as injected, the
 //! macOS backend marks them), so only real local input can take control back.
@@ -42,10 +42,10 @@ mod drag;
 mod source;
 
 use self::drag::{Cursor, DragEngine, Injection, Job, Local, VK_ESCAPE};
-use self::source::{Over, Source, Word};
+use self::source::{Over, Source, Step};
 use crate::config::Settings;
 use crate::conn::{Closer, EngineLink, SessionInfo};
-use crate::dragstate::{Action, Crossing, Input};
+use crate::dragstate::{Action, Input};
 use crate::input::{
     is_failsafe, update_mods, Button, Desktop, Edge, HookHandler, RawEvent, Rect, MOD_ALT, MOD_CTRL, MOD_SHIFT,
 };
@@ -362,6 +362,7 @@ impl Peer {
         thread::Builder::new().name("peer-jobs".into()).spawn(move || {
             p.drag.work(job_rx, |injection| match injection {
                 Injection::ReleaseInjected => p.release_injected(),
+                Injection::GiveUp(probe) => p.give_up(probe),
                 Injection::Drag(action) => p.inject_drag(action),
                 Injection::Place(x, y) => {
                     platform::thaw_cursor();
@@ -382,6 +383,9 @@ impl Peer {
                 let _ = self.events.send(e);
             }
             ShareOut::Drag(DragOut::Dragging(probe, name)) => self.dragging(probe, name),
+            ShareOut::Drag(DragOut::Listed(probe)) => {
+                self.end_drag(probe);
+            }
             ShareOut::Drag(DragOut::Probed(probe, found)) => self.probed(probe, found),
             ShareOut::Drag(d) => self.drag.share_out(d),
         }
@@ -721,41 +725,68 @@ impl Peer {
 
     /// The cursor or the hotkey crosses at `ratio`: whether control goes over now, or only once
     /// it is known what is dragged here.
-    fn cross(&self, h: &mut HookState, ratio: f32) -> bool {
-        match h.source.cross(ratio, Instant::now()) {
-            Crossing::Cross => {
+    fn cross(&self, h: &mut HookState, ratio: f32, hotkey: bool) -> bool {
+        let step = h.source.cross(ratio, hotkey, Instant::now());
+        match step {
+            Step::Cross => {
                 let over = h.source.unanswered(ratio);
                 self.start_forwarding(h, over);
-                true
             }
-            Crossing::Probe => {
-                self.share.send(ShareCmd::DragProbe(h.source.number()));
-                false
+            Step::Probe => self.share.send(ShareCmd::DragProbe(h.source.number())),
+            // This is the hook thread: the Esc is not for it.
+            Step::EndDrag => {
+                let _ = self.jobs.send(Job::GiveUp(h.source.number()));
             }
-            Crossing::Wait => false,
+            Step::Wait => {}
+        }
+        step == Step::Cross
+    }
+
+    fn may_cross(&self, h: &HookState) -> bool {
+        h.link.is_some()
+            && self.sharing.load(Ordering::SeqCst)
+            && self.mode.load(Ordering::SeqCst) == LOCAL
+            && !self.drag.busy()
+    }
+
+    /// Files are dragged here. Their drag goes on until their list is read.
+    fn dragging(&self, probe: u64, name: String) {
+        let late = self.hook.lock().unwrap().source.dragging(probe, name, Instant::now());
+        if let Some(refused) = late {
+            self.inject_escape();
+            let _ = self.events.send(refusal(refused));
         }
     }
 
-    /// Files are dragged here. Whether or not they can go over, their drag must end first, or the
-    /// button's release would drop them here. Not on the hook thread, nor under its lock.
-    fn dragging(&self, probe: u64, name: String) {
-        let word = self.hook.lock().unwrap().source.dragging(probe, name, Instant::now());
-        if word != Word::Ignore {
+    /// Ends the drag here, whether or not its files can go over: the button's release would drop
+    /// them here. Neither on the hook thread nor under its lock.
+    fn end_drag(&self, probe: u64) -> bool {
+        // Its own statement: the lock must be free again for the Esc.
+        let end = self.hook.lock().unwrap().source.end_drag(probe, Instant::now());
+        if end {
             self.inject_escape();
+            self.hook.lock().unwrap().source.ended(probe);
         }
-        if let Word::EndLate(refused) = word {
-            let _ = self.events.send(refusal(refused));
-        }
+        end
     }
 
     /// The answer to a probe: the crossing that waited for it goes on.
     fn probed(&self, probe: u64, found: Found) {
         let mut h = self.hook.lock().unwrap();
-        let may_cross = h.link.is_some()
-            && self.sharing.load(Ordering::SeqCst)
-            && self.mode.load(Ordering::SeqCst) == LOCAL
-            && !self.drag.busy();
+        let may_cross = self.may_cross(&h);
         if let Some(over) = h.source.answered(probe, found, may_cross, Instant::now()) {
+            self.start_forwarding(&mut h, over);
+        }
+    }
+
+    /// The list of the files does not come: control goes over without them.
+    fn give_up(&self, probe: u64) {
+        if !self.end_drag(probe) {
+            return; // it came after all
+        }
+        let mut h = self.hook.lock().unwrap();
+        let may_cross = self.may_cross(&h);
+        if let Some(over) = h.source.given_up(probe, may_cross) {
             self.start_forwarding(&mut h, over);
         }
     }
@@ -803,7 +834,7 @@ impl Peer {
                     Some((x, y)) => self.desk.lock().unwrap().ratio(self.edge(), x, y),
                     None => 0.5,
                 };
-                self.cross(h, ratio);
+                self.cross(h, ratio, true);
             }
         }
     }
@@ -814,13 +845,16 @@ impl Peer {
             RawEvent::Move { x, y, .. } => {
                 h.last_pos = Some((x, y));
                 let edge = self.edge();
-                let (at, ratio) = {
+                let (at, off, ratio) = {
                     let desk = self.desk.lock().unwrap();
-                    (desk.at(edge, x, y), desk.ratio(edge, x, y))
+                    (desk.at(edge, x, y), off_edge(&desk, edge, x, y), desk.ratio(edge, x, y))
                 };
+                if off {
+                    h.source.left_edge();
+                }
                 // Crossing moves the cursor, which a drop still needs where it is.
                 if at && self.edge_crossing() && !self.drag.busy() {
-                    return self.cross(h, ratio);
+                    return self.cross(h, ratio, false);
                 }
             }
             RawEvent::Key { vk, down: true } => {
@@ -1258,6 +1292,20 @@ fn os_code(os: Os) -> u8 {
     }
 }
 
+/// How far the cursor may stray from the edge while a crossing waits there.
+const EDGE_SLACK: i32 = 10;
+
+/// The cursor has left `edge`, by more than a hand shakes.
+fn off_edge(desk: &Desktop, edge: Edge, x: i32, y: i32) -> bool {
+    let (x, y) = match edge {
+        Edge::Left => (x - EDGE_SLACK, y),
+        Edge::Right => (x + EDGE_SLACK, y),
+        Edge::Top => (x, y - EDGE_SLACK),
+        Edge::Bottom => (x, y + EDGE_SLACK),
+    };
+    !desk.at(edge, x, y)
+}
+
 /// True if a movement of (dx, dy) pushes outward through `edge`.
 fn pushes_out(edge: Edge, dx: i32, dy: i32) -> bool {
     match edge {
@@ -1502,6 +1550,16 @@ mod tests {
         assert_eq!(start_commands(None, false), [ShareCmd::Push]);
         let send = ShareCmd::DragSend { paths: paths.clone(), paused: true };
         assert_eq!(start_commands(Some(paths), true), [send, ShareCmd::Push]);
+    }
+
+    #[test]
+    fn a_shaking_hand_does_not_leave_the_edge() {
+        let desk = Desktop::new(vec![Rect { x: 0, y: 0, w: 1920, h: 1080 }]);
+        assert!(!off_edge(&desk, Edge::Right, 1919, 5) && !off_edge(&desk, Edge::Right, 1919 - EDGE_SLACK, 5));
+        assert!(off_edge(&desk, Edge::Right, 1918 - EDGE_SLACK, 5));
+        assert!(!off_edge(&desk, Edge::Left, EDGE_SLACK, 5) && off_edge(&desk, Edge::Left, EDGE_SLACK + 1, 5));
+        assert!(!off_edge(&desk, Edge::Top, 5, EDGE_SLACK) && off_edge(&desk, Edge::Top, 5, EDGE_SLACK + 1));
+        assert!(off_edge(&desk, Edge::Bottom, 5, 1078 - EDGE_SLACK));
     }
 
     #[test]

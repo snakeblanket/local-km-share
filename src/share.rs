@@ -108,25 +108,25 @@ pub enum Found {
     Refused(Refused),
 }
 
-/// How long listing the dragged files and looking at them may take: enough for a full batch, and
-/// less than the engine waits.
-const LOOK_WAIT: Duration = Duration::from_secs(10);
-const _: () = assert!(LOOK_WAIT.as_millis() < FILES_WAIT.as_millis());
+/// How long listing the dragged files may take (enough for a full batch), and then looking at
+/// them. The engine waits longer for either.
+const LIST_WAIT: Duration = Duration::from_secs(5);
+const LOOK_WAIT: Duration = Duration::from_secs(2);
+const _: () = assert!(LIST_WAIT.as_millis() < FILES_WAIT.as_millis() && LOOK_WAIT.as_millis() < FILES_WAIT.as_millis());
 
-/// `find`'s answer about the files named after `name`, or a refusal after `wait`: a network drive
-/// may hang.
-fn look(name: String, wait: Duration, find: impl FnOnce() -> Result<Dragged, &'static str> + Send + 'static) -> Found {
+/// What `work` returns, unless it takes longer than `wait`: an application or a network drive may
+/// hang.
+fn within<T: Send + 'static>(
+    wait: Duration,
+    work: impl FnOnce() -> Result<T, &'static str> + Send + 'static,
+) -> Result<T, &'static str> {
     let (tx, rx) = mpsc::channel();
     let spawned = thread::Builder::new().name("drag-look".into()).spawn(move || {
-        let _ = tx.send(find());
+        let _ = tx.send(work());
     });
-    let found = match spawned {
+    match spawned {
         Ok(_) => rx.recv_timeout(wait).unwrap_or(Err("timeout")),
         Err(_) => Err("unreadable"),
-    };
-    match found {
-        Ok(files) => Found::Files(files),
-        Err(reason) => refused(name, reason),
     }
 }
 
@@ -138,9 +138,11 @@ fn refused(name: String, reason: &str) -> Found {
 /// What the sharing says about a drag.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum DragOut {
-    /// To the `DragProbe` of this number: files are dragged, the first of this name. They are
-    /// still being looked at; `Probed` follows.
+    /// To the `DragProbe` of this number: files are dragged, the first of this name. Their
+    /// list is still being read, so their drag must go on; `Listed` and `Probed` follow.
     Dragging(u64, String),
+    /// The list is read, or given up: the drag must end now, before control goes over.
+    Listed(u64),
     /// The answer to the `DragProbe` of this number.
     Probed(u64, Found),
     /// The drag window is under the cursor.
@@ -300,21 +302,30 @@ impl LocalShare {
                 return say(DragOut::Probed(number, Found::Nothing));
             };
             let name = first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            // At once: whether or not they can go, the drag here must end before control goes over.
             // From here on the answer is never `Nothing`.
             say(DragOut::Dragging(number, name.clone()));
+            let refuse = {
+                let (name, say) = (name.clone(), say.clone());
+                move |reason| {
+                    say(DragOut::Listed(number));
+                    say(DragOut::Probed(number, refused(name, reason)));
+                }
+            };
             if count > MAX_BATCH_FILES {
-                return say(DragOut::Probed(number, refused(name, "too_many")));
+                return refuse("too_many");
             }
-            let (first, answer) = (name.clone(), say.clone());
-            // Here and not in the engine, which may run as SYSTEM: that does not see the user's
-            // network drives.
-            let find = move || Dragged::find(paths().ok_or("unreadable")?);
             let spawned = thread::Builder::new().name("drag-probe".into()).spawn(move || {
-                answer(DragOut::Probed(number, look(first, LOOK_WAIT, find)));
+                let listed = within(LIST_WAIT, move || paths().ok_or("unreadable"));
+                // Not before the list is copied: the application may take it back when its drag
+                // ends. Nor after the look, which needs no drag.
+                say(DragOut::Listed(number));
+                // Here and not in the engine, which may run as SYSTEM: that does not see the
+                // user's network drives.
+                let found = listed.and_then(|paths| within(LOOK_WAIT, move || Dragged::find(paths)));
+                say(DragOut::Probed(number, found.map_or_else(|reason| refused(name, reason), Found::Files)));
             });
             if spawned.is_err() {
-                say(DragOut::Probed(number, refused(name, "unreadable")));
+                refuse("unreadable");
             }
         }));
     }
@@ -696,6 +707,7 @@ mod tests {
             items: vec![item(&file, false), item(&dir, true)],
         };
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Dragging(1, "a.txt".into())));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Listed(1)));
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(1, Found::Files(found))));
         assert_eq!(*ui.calls.lock().unwrap(), ["arm", "probe"]);
         let (s, rx) = share("share-drag-probe-nothing", true);
@@ -711,6 +723,7 @@ mod tests {
             let (s, rx) = share_with("share-drag-refused", true, ui);
             s.send(ShareCmd::DragProbe(3));
             assert_eq!(next(&rx), ShareOut::Drag(DragOut::Dragging(3, "gone.txt".into())));
+            assert_eq!(next(&rx), ShareOut::Drag(DragOut::Listed(3)));
             let refused = Refused { name: "gone.txt".into(), reason: reason.into() };
             assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(3, Found::Refused(refused))));
         }
@@ -728,6 +741,9 @@ mod tests {
         s.send(ShareCmd::DragProbe(1));
         let word = rx.recv_timeout(Duration::from_millis(400)).expect("before the list is there");
         assert_eq!(word, ShareOut::Drag(DragOut::Dragging(1, "a.txt".into())));
+        // Its drag may end only now: the list would be gone with it.
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "still reading");
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Listed(1)));
         match next(&rx) {
             ShareOut::Drag(DragOut::Probed(1, Found::Files(f))) => {
                 assert_eq!((f.paths.len(), f.items.len()), (300, 300))
@@ -738,6 +754,7 @@ mod tests {
         let (s, rx) = share_with("share-drag-short", true, Arc::new(slow(0, true)));
         s.send(ShareCmd::DragProbe(2));
         assert!(matches!(next(&rx), ShareOut::Drag(DragOut::Dragging(2, _))));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Listed(2)));
         let refused = Refused { name: "a.txt".into(), reason: "unreadable".into() };
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(2, Found::Refused(refused))));
     }
@@ -749,18 +766,21 @@ mod tests {
         let (s, rx) = share_with("share-drag-many", true, Arc::new(ui));
         s.send(ShareCmd::DragProbe(1));
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Dragging(1, "a".into())));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Listed(1)));
         let refused = Refused { name: "a".into(), reason: "too_many".into() };
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(1, Found::Refused(refused))));
     }
 
     #[test]
     fn looking_at_the_files_does_not_take_forever() {
+        let wait = Duration::from_millis(20);
         let hung = || {
             thread::sleep(Duration::from_secs(2));
-            Err("unreadable")
+            Ok(())
         };
-        let refused = Refused { name: "a".into(), reason: "timeout".into() };
-        assert_eq!(look("a".into(), Duration::from_millis(20), hung), Found::Refused(refused));
+        assert_eq!(within(wait, hung), Err("timeout"));
+        assert_eq!(within(Duration::from_secs(5), || Ok(1)), Ok(1));
+        assert_eq!(within(Duration::from_secs(5), || Err::<(), _>("unreadable")), Err("unreadable"));
     }
 
     #[test]

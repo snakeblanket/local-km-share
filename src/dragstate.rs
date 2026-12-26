@@ -170,8 +170,9 @@ impl DragState {
 
 /// How long a crossing waits for word of what is dragged.
 pub const PROBE_WAIT: Duration = Duration::from_millis(400);
-/// How long it waits for the files once there is word of them: listing 5,000 takes macOS seconds.
-pub const FILES_WAIT: Duration = Duration::from_secs(12);
+/// How long it waits for the list of files once there is word of them, as listing 5,000 takes
+/// macOS seconds; and again for what they are.
+pub const FILES_WAIT: Duration = Duration::from_secs(7);
 
 /// Sending side: what an edge (or hotkey) crossing does.
 #[derive(Clone, Copy, Debug, PartialEq)]

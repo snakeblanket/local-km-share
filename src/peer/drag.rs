@@ -31,6 +31,8 @@ const FLUSH_WAIT: Duration = Duration::from_secs(1);
 /// low-level hook can stall it past the OS timeout).
 pub enum Job {
     ReleaseInjected,
+    /// Give up on the files probe number this asked about (`Peer::give_up`).
+    GiveUp(u64),
     /// Not before `after`.
     Drag {
         action: Action,
@@ -47,6 +49,7 @@ pub enum Job {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Injection {
     ReleaseInjected,
+    GiveUp(u64),
     /// `Press`, `Lift`, `Escape` or `Thaw`.
     Drag(Action),
     /// Moves the cursor there.
@@ -398,6 +401,7 @@ impl DragEngine {
             };
             match job {
                 Ok(Job::ReleaseInjected) => inject(Injection::ReleaseInjected),
+                Ok(Job::GiveUp(probe)) => inject(Injection::GiveUp(probe)),
                 Ok(Job::Drag { action, after }) => {
                     if let Some(after) = after {
                         thread::sleep(after.saturating_duration_since(Instant::now()));
@@ -478,7 +482,7 @@ impl DragEngine {
 
 fn drag_input(out: DragOut) -> Option<Input> {
     Some(match out {
-        DragOut::Dragging(..) | DragOut::Probed(..) => return None, // of the sending side
+        DragOut::Dragging(..) | DragOut::Listed(_) | DragOut::Probed(..) => return None, // of the sending side
         DragOut::Ready => Input::SourceReady,
         DragOut::Began => Input::Began,
         DragOut::Ended { dropped } => Input::Ended { dropped },
@@ -558,6 +562,7 @@ mod tests {
                 engine.work(jobs, |i| {
                     let name = match i {
                         Injection::ReleaseInjected => "release".into(),
+                        Injection::GiveUp(probe) => format!("give up {probe}"),
                         Injection::Drag(a) => format!("{a:?}"),
                         Injection::Place(x, y) => format!("Place {x},{y}"),
                         Injection::Freeze(x, y) => format!("Freeze {x},{y}"),

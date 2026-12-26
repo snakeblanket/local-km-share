@@ -46,8 +46,8 @@ pub struct MacUi {
     board: DispatchRetained<DispatchQueue>,
     /// The drag pasteboard's change count when the button went down.
     armed: Arc<Mutex<Option<isize>>>,
-    /// How often the button went down. The next press must not wait for a list still being read.
-    presses: Arc<AtomicU64>,
+    /// Bumped by every `arm` and `probe`: neither must wait for a list still being read.
+    asked: Arc<AtomicU64>,
 }
 
 impl MacUi {
@@ -56,14 +56,14 @@ impl MacUi {
             turns: Arc::default(),
             board: DispatchQueue::new("local-kvm.drag-board", None),
             armed: Arc::default(),
-            presses: Arc::default(),
+            asked: Arc::default(),
         }
     }
 }
 
 impl DragUi for MacUi {
     fn arm(&self) {
-        self.presses.fetch_add(1, Ordering::SeqCst);
+        self.asked.fetch_add(1, Ordering::SeqCst);
         let armed = self.armed.clone();
         self.board.exec_async(move || {
             autoreleasepool(|_| {
@@ -74,11 +74,11 @@ impl DragUi for MacUi {
     }
 
     fn probe(&self, reply: Reply) {
-        let (armed, presses) = (self.armed.clone(), self.presses.clone());
-        let press = presses.load(Ordering::SeqCst);
+        let (armed, asked) = (self.armed.clone(), self.asked.clone());
+        let mine = asked.fetch_add(1, Ordering::SeqCst) + 1;
         let find = move |answer: &dyn Fn(Option<Listing>)| {
             let armed = *armed.lock().unwrap();
-            let goes_on = || presses.load(Ordering::SeqCst) == press;
+            let goes_on = || asked.load(Ordering::SeqCst) == mine;
             autoreleasepool(|_| dragged_since(&drag_board(), armed, answer, goes_on))
         };
         answer_within(&self.board, PROBE_WAIT, find, reply);
@@ -454,6 +454,17 @@ mod tests {
             };
             dragged_since(board, Some(before), answer, goes_on);
             assert_eq!(asked.get(), 3);
+        });
+    }
+
+    #[test]
+    fn a_list_outlives_the_board_it_was_read_from() {
+        with_board(|board| {
+            let before = board.changeCount();
+            write(board, &["file:///tmp/a", "file:///tmp/b"]);
+            let list = listing(board, Some(before), || true).unwrap();
+            board.clearContents(); // as the application dragged from may do at Esc
+            assert_eq!((list.paths)(), Some(vec!["/tmp/a".into(), "/tmp/b".into()]));
         });
     }
 

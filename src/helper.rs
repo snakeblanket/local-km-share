@@ -681,6 +681,7 @@ mod tests {
         let name = items[0].name.clone();
         let found = Dragged { paths: vec![dragged.to_str().unwrap().into()], items };
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Dragging(7, name)));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Listed(7)));
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(7, Found::Files(found))));
         // Nothing to stage.
         s.send(ShareCmd::DragShow { items: vec![] });
