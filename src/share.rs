@@ -5,7 +5,8 @@
 use crate::clipboard::ClipSync;
 use crate::clipbundle::Bundle;
 use crate::dragstage::{self, Stage};
-use crate::dragui::{DragUi, UiEvent};
+use crate::dragstate::FILES_WAIT;
+use crate::dragui::{DragUi, Listing, UiEvent};
 use crate::filexfer::{ClipHooks, FileSync};
 use crate::ipc::Event;
 use crate::protocol::{is_file_id, BlobKind, DragItem, Msg, MAX_BATCH_FILES, MAX_FRAME};
@@ -107,9 +108,10 @@ pub enum Found {
     Refused(Refused),
 }
 
-/// How long looking at the dragged files may take. With the wait for the UI's answer this stays
-/// below the engine's (`dragstate::crossing`).
-const LOOK_WAIT: Duration = Duration::from_millis(250);
+/// How long listing the dragged files and looking at them may take: enough for a full batch, and
+/// less than the engine waits.
+const LOOK_WAIT: Duration = Duration::from_secs(10);
+const _: () = assert!(LOOK_WAIT.as_millis() < FILES_WAIT.as_millis());
 
 /// `find`'s answer about the files named after `name`, or a refusal after `wait`: a network drive
 /// may hang.
@@ -124,11 +126,13 @@ fn look(name: String, wait: Duration, find: impl FnOnce() -> Result<Dragged, &'s
     };
     match found {
         Ok(files) => Found::Files(files),
-        Err(reason) => {
-            warn!("dragged files are left behind: {reason}");
-            Found::Refused(Refused { name, reason: reason.into() })
-        }
+        Err(reason) => refused(name, reason),
     }
+}
+
+fn refused(name: String, reason: &str) -> Found {
+    warn!("dragged files are left behind: {reason}");
+    Found::Refused(Refused { name, reason: reason.into() })
 }
 
 /// What the sharing says about a drag.
@@ -290,22 +294,27 @@ impl LocalShare {
         let say = move |what| {
             let _ = out.send(ShareOut::Drag(what));
         };
-        // The reply comes on the UI's thread, and looking at the files may take long.
+        // The reply comes on the UI's thread; listing the files and looking at them may take long.
         self.ui.probe(Box::new(move |found| {
-            let Some(paths) = found else { return say(DragOut::Probed(number, Found::Nothing)) };
-            let name = paths.first().and_then(|p| p.file_name());
-            let name = name.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let Some(Listing { first, count, paths }) = found else {
+                return say(DragOut::Probed(number, Found::Nothing));
+            };
+            let name = first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             // At once: whether or not they can go, the drag here must end before control goes over.
+            // From here on the answer is never `Nothing`.
             say(DragOut::Dragging(number, name.clone()));
+            if count > MAX_BATCH_FILES {
+                return say(DragOut::Probed(number, refused(name, "too_many")));
+            }
             let (first, answer) = (name.clone(), say.clone());
             // Here and not in the engine, which may run as SYSTEM: that does not see the user's
             // network drives.
+            let find = move || Dragged::find(paths().ok_or("unreadable")?);
             let spawned = thread::Builder::new().name("drag-probe".into()).spawn(move || {
-                answer(DragOut::Probed(number, look(first, LOOK_WAIT, move || Dragged::find(paths))));
+                answer(DragOut::Probed(number, look(first, LOOK_WAIT, find)));
             });
-            if let Err(e) = spawned {
-                warn!("dragged files are left behind: {e}");
-                say(DragOut::Probed(number, Found::Refused(Refused { name, reason: "unreadable".into() })));
+            if spawned.is_err() {
+                say(DragOut::Probed(number, refused(name, "unreadable")));
             }
         }));
     }
@@ -705,6 +714,43 @@ mod tests {
             let refused = Refused { name: "gone.txt".into(), reason: reason.into() };
             assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(3, Found::Refused(refused))));
         }
+    }
+
+    #[test]
+    fn a_long_list_is_waited_for_once_files_are_reported() {
+        let file = test_dir("share-drag-slow").join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let slow = |takes: u64, fails| {
+            let dragged = Some(vec![file.clone(); 300]);
+            FakeUi { dragged, listing_takes: Duration::from_millis(takes), listing_fails: fails, ..FakeUi::default() }
+        };
+        let (s, rx) = share_with("share-drag-slow", true, Arc::new(slow(700, false)));
+        s.send(ShareCmd::DragProbe(1));
+        let word = rx.recv_timeout(Duration::from_millis(400)).expect("before the list is there");
+        assert_eq!(word, ShareOut::Drag(DragOut::Dragging(1, "a.txt".into())));
+        match next(&rx) {
+            ShareOut::Drag(DragOut::Probed(1, Found::Files(f))) => {
+                assert_eq!((f.paths.len(), f.items.len()), (300, 300))
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let (s, rx) = share_with("share-drag-short", true, Arc::new(slow(0, true)));
+        s.send(ShareCmd::DragProbe(2));
+        assert!(matches!(next(&rx), ShareOut::Drag(DragOut::Dragging(2, _))));
+        let refused = Refused { name: "a.txt".into(), reason: "unreadable".into() };
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(2, Found::Refused(refused))));
+    }
+
+    #[test]
+    fn too_many_files_are_refused_without_waiting_for_their_list() {
+        let dragged = Some(vec!["/a".into(); MAX_BATCH_FILES + 1]);
+        let ui = FakeUi { dragged, listing_takes: Duration::from_secs(60), ..FakeUi::default() };
+        let (s, rx) = share_with("share-drag-many", true, Arc::new(ui));
+        s.send(ShareCmd::DragProbe(1));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Dragging(1, "a".into())));
+        let refused = Refused { name: "a".into(), reason: "too_many".into() };
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(1, Found::Refused(refused))));
     }
 
     #[test]

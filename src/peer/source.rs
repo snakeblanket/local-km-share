@@ -1,7 +1,7 @@
 //! The sending side of drag-and-drop: whether a crossing waits for word of what is dragged
 //! here, and which answer it goes by.
 
-use crate::dragstate::{crossing, Crossing};
+use crate::dragstate::{crossing, Crossing, FILES_WAIT, PROBE_WAIT};
 use crate::share::{Dragged, Found, Refused};
 use std::time::Instant;
 
@@ -9,7 +9,8 @@ struct Probe {
     number: u64,
     /// Where the crossing goes on once answered.
     ratio: f32,
-    since: Instant,
+    /// How long the crossing waits.
+    until: Instant,
     /// The first of the files dragged, once known to be files; their drag here was ended.
     files: Option<String>,
 }
@@ -66,10 +67,10 @@ impl Source {
 
     /// The cursor or the hotkey crosses at `ratio`. On `Crossing::Probe` ask for `number()`.
     pub fn cross(&mut self, ratio: f32, now: Instant) -> Crossing {
-        let what = crossing(self.held, self.probe.as_ref().map(|p| p.since), now);
+        let what = crossing(self.held, self.probe.as_ref().map(|p| p.until), now);
         if what == Crossing::Probe {
             self.probes += 1;
-            self.probe = Some(Probe { number: self.probes, ratio, since: now, files: None });
+            self.probe = Some(Probe { number: self.probes, ratio, until: now + PROBE_WAIT, files: None });
         }
         what
     }
@@ -85,8 +86,7 @@ impl Source {
             return Word::EndLate(too_slow(name));
         }
         let Some(probe) = self.probe.as_mut().filter(|p| p.number == number) else { return Word::Ignore };
-        // Ending the drag and looking at the files take a moment.
-        probe.since = now;
+        probe.until = now + FILES_WAIT;
         probe.files = Some(name);
         Word::End
     }
@@ -96,7 +96,7 @@ impl Source {
     pub fn answered(&mut self, number: u64, found: Found, may_cross: bool, now: Instant) -> Option<Over> {
         let probe = self.probe.as_ref().filter(|p| p.number == number)?;
         // Too late: the next crossing goes without the files.
-        if !may_cross || crossing(self.held, Some(probe.since), now) != Crossing::Wait {
+        if !may_cross || crossing(self.held, Some(probe.until), now) != Crossing::Wait {
             return None;
         }
         let (files, refused) = match found {
@@ -225,12 +225,21 @@ mod tests {
         s.cross(0.5, now);
         let word = now + ms(390);
         assert_eq!(s.dragging(1, "a".into(), word), Word::End);
-        assert_eq!(s.cross(0.5, word + ms(399)), Crossing::Wait, "it waits on from there");
-        assert_eq!(s.cross(0.5, word + ms(400)), Crossing::Cross);
+        assert_eq!(s.cross(0.5, word + FILES_WAIT - ms(1)), Crossing::Wait, "it waits on from there");
+        assert_eq!(s.cross(0.5, word + FILES_WAIT), Crossing::Cross);
         assert_eq!(Some(s.unanswered(0.5)), over(0.5, None, Some(refused("timeout"))));
         s.crossed(false);
         assert_eq!(s.dragging(1, "a".into(), word), Word::Ignore, "ended already");
         assert_eq!(s.answered(1, Found::Files(files()), true, word), None);
+    }
+
+    #[test]
+    fn a_long_list_is_waited_for() {
+        let (mut s, now) = pressed();
+        s.cross(0.5, now);
+        assert_eq!(s.dragging(1, "a".into(), now + ms(20)), Word::End);
+        assert_eq!(s.cross(0.5, now + ms(5000)), Crossing::Wait);
+        assert_eq!(s.answered(1, Found::Files(files()), true, now + ms(5000)), over(0.5, Some(files()), None));
     }
 
     #[test]

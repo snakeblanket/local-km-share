@@ -6,7 +6,7 @@
 //! is busy.
 
 use super::turns::Turns;
-use super::{DragUi, Reply, UiEvent};
+use super::{DragUi, Listing, Reply, UiEvent};
 use crate::platform;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchRetained, DispatchTime, GlobalQueueIdentifier};
 use log::warn;
@@ -15,14 +15,15 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
-    NSDraggingSource, NSEvent, NSImage, NSPanel, NSPasteboard, NSPasteboardNameDrag, NSPasteboardTypeFileURL,
-    NSPasteboardWriting, NSScreen, NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
-    NSWindowStyleMask, NSWorkspace,
+    NSDraggingSource, NSEvent, NSImage, NSPanel, NSPasteboard, NSPasteboardItem, NSPasteboardNameDrag,
+    NSPasteboardTypeFileURL, NSPasteboardWriting, NSScreen, NSView, NSWindow, NSWindowAnimationBehavior,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,16 +46,24 @@ pub struct MacUi {
     board: DispatchRetained<DispatchQueue>,
     /// The drag pasteboard's change count when the button went down.
     armed: Arc<Mutex<Option<isize>>>,
+    /// How often the button went down. The next press must not wait for a list still being read.
+    presses: Arc<AtomicU64>,
 }
 
 impl MacUi {
     pub fn new() -> MacUi {
-        MacUi { turns: Arc::default(), board: DispatchQueue::new("local-kvm.drag-board", None), armed: Arc::default() }
+        MacUi {
+            turns: Arc::default(),
+            board: DispatchQueue::new("local-kvm.drag-board", None),
+            armed: Arc::default(),
+            presses: Arc::default(),
+        }
     }
 }
 
 impl DragUi for MacUi {
     fn arm(&self) {
+        self.presses.fetch_add(1, Ordering::SeqCst);
         let armed = self.armed.clone();
         self.board.exec_async(move || {
             autoreleasepool(|_| {
@@ -65,10 +74,12 @@ impl DragUi for MacUi {
     }
 
     fn probe(&self, reply: Reply) {
-        let armed = self.armed.clone();
-        let find = move || {
+        let (armed, presses) = (self.armed.clone(), self.presses.clone());
+        let press = presses.load(Ordering::SeqCst);
+        let find = move |answer: &dyn Fn(Option<Listing>)| {
             let armed = *armed.lock().unwrap();
-            autoreleasepool(|_| dragged_since(&drag_board(), armed))
+            let goes_on = || presses.load(Ordering::SeqCst) == press;
+            autoreleasepool(|_| dragged_since(&drag_board(), armed, answer, goes_on))
         };
         answer_within(&self.board, PROBE_WAIT, find, reply);
     }
@@ -107,30 +118,47 @@ fn drag_board() -> Retained<NSPasteboard> {
     NSPasteboard::pasteboardWithName(unsafe { NSPasteboardNameDrag })
 }
 
-/// The files on `board`, if it changed since its change count was `armed`: what is there
-/// otherwise is left from an earlier drag.
-fn dragged_since(board: &NSPasteboard, armed: Option<isize>) -> Option<Vec<PathBuf>> {
-    if board.changeCount() == armed? {
-        return None;
+/// Answers with the files on `board`, if it changed since its change count was `armed`: what is
+/// there otherwise is left from an earlier drag. Each path takes a while to get, so the answer
+/// goes by the first; the others are read afterwards, as long as someone waits for them and
+/// `goes_on` says so.
+fn dragged_since(
+    board: &NSPasteboard,
+    armed: Option<isize>,
+    answer: impl FnOnce(Option<Listing>),
+    goes_on: impl Fn() -> bool,
+) {
+    let items = armed.filter(|armed| board.changeCount() != *armed).and_then(|_| board.pasteboardItems());
+    let first = items.as_ref().and_then(|items| items.iter().find_map(|item| path_of(&item)));
+    let (Some(items), Some(first)) = (items, first) else { return answer(None) };
+    let count = items.count();
+    let (tx, rx) = mpsc::channel();
+    let paths = move || {
+        let paths: Vec<PathBuf> = rx.iter().collect();
+        (paths.len() == count).then_some(paths)
+    };
+    answer(Some(Listing { first, count, paths: Box::new(paths) }));
+    for item in items.iter() {
+        // One without a path, or gone with a newer drag: the list stays short, and is refused.
+        let Some(path) = path_of(&item).filter(|_| goes_on()) else { return };
+        if tx.send(path).is_err() {
+            return;
+        }
     }
-    let paths: Vec<PathBuf> = board
-        .pasteboardItems()?
-        .iter()
-        .filter_map(|item| item.stringForType(unsafe { NSPasteboardTypeFileURL }))
-        .filter_map(|url| NSURL::URLWithString(&url))
-        // Finder may name a file by its number (file:///.file/id=...).
-        .filter_map(|url| url.filePathURL()?.path())
-        .map(|path| PathBuf::from(path.to_string()))
-        .collect();
-    (!paths.is_empty()).then_some(paths)
 }
 
-/// Replies with what `find` returns on `queue`, or with `None` after `wait`: the application
+fn path_of(item: &NSPasteboardItem) -> Option<PathBuf> {
+    let url = NSURL::URLWithString(&*item.stringForType(unsafe { NSPasteboardTypeFileURL })?)?;
+    // Finder may name a file by its number (file:///.file/id=...).
+    Some(url.filePathURL()?.path()?.to_string().into())
+}
+
+/// Replies with what `find` answers on `queue`, or with `None` after `wait`: the application
 /// dragged from provides the pasteboard's contents, and may hang.
 fn answer_within(
     queue: &DispatchQueue,
     wait: Duration,
-    find: impl FnOnce() -> Option<Vec<PathBuf>> + Send + 'static,
+    find: impl FnOnce(&dyn Fn(Option<Listing>)) + Send + 'static,
     reply: Reply,
 ) {
     let reply = Arc::new(Mutex::new(Some(reply)));
@@ -141,7 +169,7 @@ fn answer_within(
             reply(found);
         }
     };
-    queue.exec_async(move || answer(&reply, find()));
+    queue.exec_async(move || find(&|found| answer(&reply, found)));
     let timer = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(DispatchQoS::UserInitiated));
     let _ = timer.after(from_now(wait), move || answer(&late, None));
 }
@@ -362,7 +390,6 @@ fn dragging_item(i: usize, path: &std::path::Path, dir: bool) -> Retained<NSDrag
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
 
     #[test]
     fn the_window_is_centred_on_the_cursor() {
@@ -373,24 +400,74 @@ mod tests {
         assert_eq!(middle(frame), NSPoint::new(100.0, 700.0));
     }
 
+    /// A private pasteboard, neither the user's clipboard nor a drag, for `test`.
+    fn with_board(test: impl FnOnce(&NSPasteboard)) {
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        test(&board);
+        let _: () = unsafe { msg_send![&board, releaseGlobally] };
+    }
+
+    fn write(board: &NSPasteboard, urls: &[&str]) {
+        let writer = |url: &&str| -> Retained<ProtocolObject<dyn NSPasteboardWriting>> {
+            ProtocolObject::from_retained(NSURL::URLWithString(&NSString::from_str(url)).unwrap())
+        };
+        board.clearContents();
+        assert!(board.writeObjects(&NSArray::from_retained_slice(&urls.iter().map(writer).collect::<Vec<_>>())));
+    }
+
+    fn listing(board: &NSPasteboard, armed: Option<isize>, goes_on: impl Fn() -> bool) -> Option<Listing> {
+        let answer = Cell::new(None);
+        dragged_since(board, armed, |found| answer.set(Some(found)), goes_on);
+        answer.take().expect("an answer")
+    }
+
     #[test]
     fn files_are_found_only_if_the_board_changed() {
-        // A private pasteboard: neither the user's clipboard nor a drag.
-        let board = NSPasteboard::pasteboardWithUniqueName();
-        let write = |url: &str| {
-            let url = NSURL::URLWithString(&NSString::from_str(url)).unwrap();
-            let writer: Retained<ProtocolObject<dyn NSPasteboardWriting>> = ProtocolObject::from_retained(url);
-            board.clearContents();
-            assert!(board.writeObjects(&NSArray::from_retained_slice(&[writer])));
-        };
-        let before = board.changeCount();
-        write("file:///tmp/a%20b.txt");
-        assert_eq!(dragged_since(&board, None), None, "the button never went down");
-        assert_eq!(dragged_since(&board, Some(before)), Some(vec!["/tmp/a b.txt".into()]));
-        assert_eq!(dragged_since(&board, Some(board.changeCount())), None, "left from before");
-        write("https://example.com/");
-        assert_eq!(dragged_since(&board, Some(before)), None, "not a file");
-        let _: () = unsafe { msg_send![&board, releaseGlobally] };
+        with_board(|board| {
+            let find = |armed| listing(board, armed, || true).map(|l| (l.first, l.count, (l.paths)()));
+            let before = board.changeCount();
+            write(board, &["file:///tmp/a%20b.txt", "file:///tmp/c"]);
+            assert_eq!(find(None), None, "the button never went down");
+            let (a, c) = (PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/c"));
+            assert_eq!(find(Some(before)), Some((a.clone(), 2, Some(vec![a, c]))));
+            assert_eq!(find(Some(board.changeCount())), None, "left from before");
+            write(board, &["https://example.com/"]);
+            assert_eq!(find(Some(before)), None, "not a file");
+        });
+    }
+
+    #[test]
+    fn the_answer_does_not_wait_for_all_paths() {
+        with_board(|board| {
+            let before = board.changeCount();
+            write(board, &["file:///tmp/a", "file:///tmp/b", "file:///tmp/c"]);
+            let (answered, asked) = (Cell::new(false), Cell::new(0));
+            let goes_on = || {
+                assert!(answered.get(), "read before the answer");
+                asked.set(asked.get() + 1);
+                true
+            };
+            let kept = Cell::new(None);
+            let answer = |found| {
+                answered.set(true);
+                kept.set(found);
+            };
+            dragged_since(board, Some(before), answer, goes_on);
+            assert_eq!(asked.get(), 3);
+        });
+    }
+
+    #[test]
+    fn a_list_cut_short_is_none() {
+        with_board(|board| {
+            let before = board.changeCount();
+            write(board, &["file:///tmp/a", "file:///tmp/b"]);
+            let left = Cell::new(1);
+            let next_press = || left.replace(left.get() - 1) > 0;
+            assert_eq!((listing(board, Some(before), next_press).unwrap().paths)(), None);
+            write(board, &["file:///tmp/a", "https://example.com/"]);
+            assert_eq!((listing(board, Some(before), || true).unwrap().paths)(), None, "one is no file");
+        });
     }
 
     #[test]
@@ -399,18 +476,17 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let reply = |tx: &mpsc::Sender<_>| -> Reply {
             let tx = tx.clone();
-            Box::new(move |found| tx.send(found).unwrap())
+            Box::new(move |found| tx.send(found.map(|l| l.count)).unwrap())
         };
-        let found = Some(vec![PathBuf::from("/a")]);
-        let find = found.clone();
-        answer_within(&queue, Duration::from_millis(100), move || find, reply(&tx));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(found.clone()));
+        let found = || Some(Listing { first: "/a".into(), count: 1, paths: Box::new(|| None) });
+        answer_within(&queue, Duration::from_millis(100), move |answer| answer(found()), reply(&tx));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Some(1)));
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
 
         let (go, wait) = mpsc::channel::<()>();
-        let stuck = move || {
+        let stuck = move |answer: &dyn Fn(Option<Listing>)| {
             let _ = wait.recv();
-            found
+            answer(found());
         };
         answer_within(&queue, Duration::from_millis(100), stuck, reply(&tx));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(None));

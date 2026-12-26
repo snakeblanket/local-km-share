@@ -6,7 +6,7 @@
 //! cancelled, is in `Turns`, which every step of a drag asks.
 
 use super::turns::Turns;
-use super::winparts::{hdrop, next, step, Answer, Next};
+use super::winparts::{hdrop, hdrop_paths, next, step, Answer, Next};
 use super::{DragUi, Reply, UiEvent};
 use crate::platform;
 use log::warn;
@@ -33,7 +33,7 @@ use ::windows::Win32::System::Com::{
     FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use ::windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use ::windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use ::windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, OleInitialize, RegisterDragDrop,
     ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
@@ -514,16 +514,30 @@ fn files_in(data: &IDataObject) -> Vec<PathBuf> {
         let Ok(mut medium) = data.GetData(&files_format()) else { return Vec::new() };
         let mut files = Vec::new();
         if medium.tymed == TYMED_HGLOBAL.0 as u32 {
-            let drop = HDROP(medium.u.hGlobal.0);
-            for i in 0..DragQueryFileW(drop, u32::MAX, None) {
-                let mut path = vec![0; DragQueryFileW(drop, i, None) as usize + 1];
-                let len = DragQueryFileW(drop, i, Some(&mut path)) as usize;
-                files.push(OsString::from_wide(&path[..len]).into());
+            let memory = medium.u.hGlobal;
+            let at = GlobalLock(memory) as *const u8;
+            if !at.is_null() {
+                let paths = hdrop_paths(std::slice::from_raw_parts(at, GlobalSize(memory)));
+                let _ = GlobalUnlock(memory);
+                files = match paths {
+                    Some(paths) => paths.iter().map(|path| OsString::from_wide(path).into()).collect(),
+                    None => query_files(HDROP(memory.0)),
+                };
             }
         }
         ReleaseStgMedium(&mut medium);
         files
     }
+}
+
+/// For a list that is not UTF-16.
+unsafe fn query_files(drop: HDROP) -> Vec<PathBuf> {
+    let path = |i| {
+        let mut path = vec![0; DragQueryFileW(drop, i, None) as usize + 1];
+        let len = DragQueryFileW(drop, i, Some(&mut path)) as usize;
+        OsString::from_wide(&path[..len]).into()
+    };
+    (0..DragQueryFileW(drop, u32::MAX, None)).map(path).collect()
 }
 
 fn files_format() -> FORMATETC {

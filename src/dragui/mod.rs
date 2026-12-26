@@ -17,7 +17,17 @@ mod winparts;
 
 mod turns;
 
-type Reply = Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>;
+/// Files being dragged. That they are, and how many, is known long before all their paths are:
+/// macOS hands these over one by one, 5,000 in several seconds.
+pub struct Listing {
+    pub first: PathBuf,
+    pub count: usize,
+    /// All of them; `None` if any cannot be had. Waits for them, so not on a thread that must
+    /// not block. What is not asked for, or no longer waited for, may stop being read.
+    pub paths: Box<dyn FnOnce() -> Option<Vec<PathBuf>> + Send>,
+}
+
+type Reply = Box<dyn FnOnce(Option<Listing>) + Send>;
 
 /// What happens to the window of `DragUi::show`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,8 +44,9 @@ pub enum UiEvent {
 pub trait DragUi: Send + Sync {
     /// The left button went down here.
     fn arm(&self);
-    /// What is being dragged: `reply` is called within 150 ms.
-    fn probe(&self, reply: Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>);
+    /// What is being dragged: `reply` is called within 150 ms, `None` for no files. It must not
+    /// wait for the `Listing`'s paths; those may come later.
+    fn probe(&self, reply: Box<dyn FnOnce(Option<Listing>) + Send>);
     /// A window at the cursor from which to drag `items` (path, is a folder). It replaces any
     /// window still up.
     fn show(&self, items: Vec<(PathBuf, bool)>, events: Sender<UiEvent>);
@@ -50,7 +61,7 @@ pub struct NoUi;
 #[cfg(test)]
 impl DragUi for NoUi {
     fn arm(&self) {}
-    fn probe(&self, reply: Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>) {
+    fn probe(&self, reply: Box<dyn FnOnce(Option<Listing>) + Send>) {
         reply(None);
     }
     fn show(&self, _items: Vec<(PathBuf, bool)>, _events: Sender<UiEvent>) {}
@@ -61,6 +72,7 @@ impl DragUi for NoUi {
 pub mod fake {
     use super::*;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     /// The items and event sender of one `show`.
     pub type Shown = (Vec<(PathBuf, bool)>, Sender<UiEvent>);
@@ -69,6 +81,10 @@ pub mod fake {
     #[derive(Default)]
     pub struct FakeUi {
         pub dragged: Option<Vec<PathBuf>>,
+        /// How long its paths take to come after the reply.
+        pub listing_takes: Duration,
+        /// They never come in full.
+        pub listing_fails: bool,
         pub calls: Mutex<Vec<&'static str>>,
         pub shown: Mutex<Vec<Shown>>,
         /// The thread of each `show`.
@@ -79,9 +95,17 @@ pub mod fake {
         fn arm(&self) {
             self.calls.lock().unwrap().push("arm");
         }
-        fn probe(&self, reply: Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>) {
+        fn probe(&self, reply: Box<dyn FnOnce(Option<Listing>) + Send>) {
             self.calls.lock().unwrap().push("probe");
-            reply(self.dragged.clone());
+            let (takes, fails) = (self.listing_takes, self.listing_fails);
+            reply(self.dragged.clone().map(|paths| Listing {
+                first: paths[0].clone(),
+                count: paths.len(),
+                paths: Box::new(move || {
+                    std::thread::sleep(takes);
+                    (!fails).then_some(paths)
+                }),
+            }));
         }
         fn show(&self, items: Vec<(PathBuf, bool)>, events: Sender<UiEvent>) {
             self.calls.lock().unwrap().push("show");

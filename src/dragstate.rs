@@ -168,8 +168,10 @@ impl DragState {
     }
 }
 
-/// How long a crossing waits for the answer to a probe.
-const PROBE_WAIT: Duration = Duration::from_millis(400);
+/// How long a crossing waits for word of what is dragged.
+pub const PROBE_WAIT: Duration = Duration::from_millis(400);
+/// How long it waits for the files once there is word of them: listing 5,000 takes macOS seconds.
+pub const FILES_WAIT: Duration = Duration::from_secs(12);
 
 /// Sending side: what an edge (or hotkey) crossing does.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -179,11 +181,12 @@ pub enum Crossing {
     Wait,
 }
 
-pub fn crossing(left_held: bool, probing: Option<Instant>, now: Instant) -> Crossing {
-    match probing {
+/// `until`: how long a probe already made is waited for.
+pub fn crossing(left_held: bool, until: Option<Instant>, now: Instant) -> Crossing {
+    match until {
         _ if !left_held => Crossing::Cross,
         None => Crossing::Probe,
-        Some(since) if now.saturating_duration_since(since) < PROBE_WAIT => Crossing::Wait,
+        Some(until) if now < until => Crossing::Wait,
         // No answer in time: cross without the files.
         Some(_) => Crossing::Cross,
     }
@@ -473,10 +476,11 @@ mod tests {
         let start = Instant::now();
         let after = |ms| start + Duration::from_millis(ms);
         assert_eq!(crossing(false, None, start), Crossing::Cross);
-        assert_eq!(crossing(false, Some(start), after(1)), Crossing::Cross);
+        let until = start + PROBE_WAIT;
+        assert_eq!(crossing(false, Some(until), after(1)), Crossing::Cross);
         assert_eq!(crossing(true, None, start), Crossing::Probe);
-        assert_eq!(crossing(true, Some(start), start), Crossing::Wait);
-        assert_eq!(crossing(true, Some(start), after(399)), Crossing::Wait);
-        assert_eq!(crossing(true, Some(start), after(400)), Crossing::Cross);
+        assert_eq!(crossing(true, Some(until), start), Crossing::Wait);
+        assert_eq!(crossing(true, Some(until), after(399)), Crossing::Wait);
+        assert_eq!(crossing(true, Some(until), after(400)), Crossing::Cross);
     }
 }
