@@ -302,6 +302,14 @@ Wiring:
 - [ ] **Step 1: Failing test** `the_drag_goes_out_before_the_clipboard`: extract `fn start_messages(ratio: f32, items: Option<Vec<DragItem>>) -> Vec<Msg>` and assert `[EnterScreen]` without items and `[EnterScreen, DragStart]` with them.
 - [ ] **Step 2:** fails. **Step 3:** implement. **Step 4:** full check passes; commit `feat: cross the edge with dragged files`.
 
+### Task 12: Pull files back from the controlled computer (runs before Task 11)
+
+Added after the final review. With one shared mouse, dragging a file on the controlled
+computer back to the controlling one must carry it over. The controlled side probes and ends
+its drag with Esc before handing control back; the controlling side starts the native drag
+under the still-held physical button, and that button's release is the drop. The switch hotkey
+and failsafe cancel such a drag instead of carrying it. Task 11 documents this too.
+
 ### Task 11: Both computers, documents
 
 **Files:** Modify `README.md`, `README.ko.md`; delete `spikes/`, `dist/dragspike.exe`.
