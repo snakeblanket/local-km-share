@@ -245,7 +245,7 @@ impl Share for RemoteShare {
                 s.not_connected(FileDir::Send, Open { name: file_name(&paths), folder, count: 0 })
             }
             ShareCmd::Peer(m) => s.refuse(&m),
-            ShareCmd::DragProbe => s.drag(DragOut::Probed(None)),
+            ShareCmd::DragProbe(number) => s.drag(DragOut::Probed(number, None)),
             ShareCmd::DragShow { .. } => s.drag(DragOut::Files { ok: false }),
             // The peer has the `DragStart`: its files will not come.
             ShareCmd::DragSend { .. } => {
@@ -398,7 +398,8 @@ mod tests {
     use crate::dragui::fake::FakeUi;
     use crate::dragui::NoUi;
     use crate::ipc::FileState;
-    use crate::protocol::BlobKind;
+    use crate::protocol::{BlobKind, DragItem};
+    use crate::share::Dragged;
     use std::io::PipeReader;
     use std::io::PipeWriter;
     use std::sync::mpsc::Receiver;
@@ -659,8 +660,8 @@ mod tests {
     #[test]
     fn without_a_helper_a_probe_finds_nothing() {
         let (s, rx) = remote();
-        s.send(ShareCmd::DragProbe);
-        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(None)));
+        s.send(ShareCmd::DragProbe(4));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(4, None)));
         s.send(ShareCmd::DragShow { items: vec![] });
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Files { ok: false }));
         s.send(ShareCmd::Link(Some(3)));
@@ -675,9 +676,10 @@ mod tests {
         let (s, rx) = remote();
         let (r, w) = attach(&s);
         helper_with("helper-drag", r, w, ui);
-        s.send(ShareCmd::DragProbe);
-        let found = Some(vec![(dragged.to_str().unwrap().to_string(), true)]);
-        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(found)));
+        s.send(ShareCmd::DragProbe(7));
+        let items = vec![DragItem { name: dragged.file_name().unwrap().to_str().unwrap().into(), dir: true }];
+        let found = Dragged { paths: vec![dragged.to_str().unwrap().into()], items };
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(7, Some(found))));
         // Nothing to stage.
         s.send(ShareCmd::DragShow { items: vec![] });
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Files { ok: false }));

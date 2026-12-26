@@ -154,7 +154,6 @@ pub fn scan_clip_with(paths: &[PathBuf], lim: Limits) -> Result<Scan, ScanError>
 
 /// The top-level files and folders of a drag, under the names `scan_clip` gives them. No file
 /// is opened and no folder is listed.
-#[allow(dead_code)] // used from the drag's sending side on
 pub fn drag_items(paths: &[PathBuf]) -> Result<Vec<DragItem>, ScanError> {
     let (top, _) = top_level(paths)?;
     if top.is_empty() {

@@ -8,7 +8,8 @@ use crate::dragstage::{self, Stage};
 use crate::dragui::{DragUi, UiEvent};
 use crate::filexfer::{ClipHooks, FileSync};
 use crate::ipc::Event;
-use crate::protocol::{is_file_id, BlobKind, DragItem, Msg, MAX_BATCH_FILES};
+use crate::protocol::{is_file_id, BlobKind, DragItem, Msg, MAX_BATCH_FILES, MAX_FRAME};
+use crate::xscan;
 use log::warn;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -42,8 +43,8 @@ pub enum ShareCmd {
     CancelFiles,
     /// The left button went down here (`DragUi::arm`).
     DragArm,
-    /// Is something being dragged here? Answered with `DragOut::Probed`.
-    DragProbe,
+    /// Is something being dragged here? Answered with a `DragOut::Probed` of this number.
+    DragProbe(u64),
     /// The files of the drag taken over to the other machine (see `FileSync::send_drag`).
     DragSend { paths: Vec<String>, paused: bool },
     /// The other machine drags these over: stage them and show the drag window.
@@ -54,11 +55,47 @@ pub enum ShareCmd {
     DragDiscard,
 }
 
+/// Files being dragged on this machine.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Dragged {
+    /// For `ShareCmd::DragSend`.
+    pub paths: Vec<String>,
+    /// For `Msg::DragStart`.
+    pub items: Vec<DragItem>,
+}
+
+impl Dragged {
+    /// `None` if they cannot be taken over. Looks at the files, which may take long.
+    fn find(paths: Vec<PathBuf>) -> Option<Dragged> {
+        if paths.len() > MAX_BATCH_FILES {
+            warn!("{} dragged items are too many to take over", paths.len());
+            return None;
+        }
+        let items = xscan::drag_items(&paths).inspect_err(|e| warn!("dragged files are left behind: {e:?}")).ok()?;
+        let paths = paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let found = Dragged { paths, items };
+        if found.size() > MAX_FRAME {
+            warn!("the names of the dragged files are too long to take over");
+            return None;
+        }
+        Some(found)
+    }
+
+    /// No message with the paths, the items or both is larger than this.
+    fn size(&self) -> usize {
+        // For the lengths (up to 5 bytes each) and the flag of one path and one item, and more.
+        const EXTRA: usize = 16;
+        let paths = self.paths.iter().map(|p| p.len() + EXTRA).sum::<usize>();
+        paths + self.items.iter().map(|i| i.name.len() + EXTRA).sum::<usize>()
+    }
+}
+
 /// What the sharing says about a drag.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum DragOut {
-    /// The dragged paths, and whether each is a folder; `None`: nothing is dragged.
-    Probed(Option<Vec<(String, bool)>>),
+    /// The answer to the `DragProbe` of this number; `None`: no files are dragged, or they
+    /// cannot be taken over.
+    Probed(u64, Option<Dragged>),
     /// The drag window is under the cursor.
     Ready,
     Began,
@@ -205,25 +242,20 @@ impl LocalShare {
         *window
     }
 
-    fn probe(&self) {
+    fn probe(&self, number: u64) {
         let out = self.out.clone();
         // The reply comes on the UI's thread, and looking at the files may take long.
         self.ui.probe(Box::new(move |found| {
             let answer = out.clone();
             let spawned = thread::Builder::new().name("drag-probe".into()).spawn(move || {
-                let found = found.map(|paths| {
-                    let entry = |p: PathBuf| {
-                        // Not through a link: `xscan::drag_items` leaves links out.
-                        let dir = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
-                        (p.to_string_lossy().into_owned(), dir)
-                    };
-                    paths.into_iter().map(entry).collect()
-                });
-                let _ = answer.send(ShareOut::Drag(DragOut::Probed(found)));
+                // Here and not in the engine, which may run as SYSTEM: that does not see the
+                // user's network drives.
+                let found = found.and_then(Dragged::find);
+                let _ = answer.send(ShareOut::Drag(DragOut::Probed(number, found)));
             });
             if let Err(e) = spawned {
                 warn!("dragged files are left behind: {e}");
-                let _ = out.send(ShareOut::Drag(DragOut::Probed(None)));
+                let _ = out.send(ShareOut::Drag(DragOut::Probed(number, None)));
             }
         }));
     }
@@ -331,7 +363,7 @@ impl Share for LocalShare {
             }
             ShareCmd::CancelFiles => self.files.cancel(),
             ShareCmd::DragArm => self.ui.arm(),
-            ShareCmd::DragProbe => self.probe(),
+            ShareCmd::DragProbe(number) => self.probe(number),
             ShareCmd::DragSend { paths, paused } => {
                 let Some(link) = self.link() else { return };
                 if paused {
@@ -597,14 +629,39 @@ mod tests {
         let ui = Arc::new(FakeUi { dragged: Some(vec![file.clone(), dir.clone()]), ..FakeUi::default() });
         let (s, rx) = share_with("share-drag-probe", true, ui.clone());
         s.send(ShareCmd::DragArm);
-        s.send(ShareCmd::DragProbe);
-        let text = |p: &std::path::Path| p.to_str().unwrap().to_string();
-        let found = vec![(text(&file), false), (text(&dir), true)];
-        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(Some(found))));
+        s.send(ShareCmd::DragProbe(1));
+        let text = |s: &std::ffi::OsStr| s.to_str().unwrap().to_string();
+        let item = |p: &std::path::Path, dir| DragItem { name: text(p.file_name().unwrap()), dir };
+        let found = Dragged {
+            paths: vec![text(file.as_os_str()), text(dir.as_os_str())],
+            items: vec![item(&file, false), item(&dir, true)],
+        };
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(1, Some(found))));
         assert_eq!(*ui.calls.lock().unwrap(), ["arm", "probe"]);
         let (s, rx) = share("share-drag-probe-nothing", true);
-        s.send(ShareCmd::DragProbe);
-        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(None)));
+        s.send(ShareCmd::DragProbe(2));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(2, None)));
+    }
+
+    #[test]
+    fn what_cannot_be_taken_over_is_not_found() {
+        let file = test_dir("share-dragged").join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        assert!(Dragged::find(vec![file.clone()]).is_some());
+        assert_eq!(Dragged::find(vec![file.with_file_name("nope")]), None);
+        assert_eq!(Dragged::find(vec![file; MAX_BATCH_FILES + 1]), None);
+    }
+
+    #[test]
+    fn the_size_of_dragged_files_covers_every_message_with_them() {
+        for (count, len) in [(1, 0), (1, 1), (300, 5), (3, 20_000), (MAX_BATCH_FILES, 130)] {
+            let item = DragItem { name: "n".repeat(len), dir: true };
+            let found = Dragged { paths: vec!["p".repeat(len); count], items: vec![item; count] };
+            let size = |n: Vec<u8>| assert!(n.len() <= found.size(), "{count} x {len}: {}", n.len());
+            size(postcard::to_allocvec(&DragOut::Probed(u64::MAX, Some(found.clone()))).unwrap());
+            size(postcard::to_allocvec(&ShareCmd::DragSend { paths: found.paths.clone(), paused: true }).unwrap());
+            size(postcard::to_allocvec(&Msg::DragStart { items: found.items.clone() }).unwrap());
+        }
     }
 
     #[test]

@@ -31,23 +31,29 @@
 //! Files dragged over from the other machine are dragged on here by `drag`, which then owns the
 //! left button. While it waits for them the cursor is held, also in `LOCAL`.
 //!
+//! With the left button held here, a crossing first asks the sharing what is dragged (`source`).
+//! If it is files, Esc ends the drag here and they go over; else, or without an answer in time,
+//! only the control does.
+//!
 //! Our own injected events never reach `on_event` (Windows flags them as injected, the
 //! macOS backend marks them), so only real local input can take control back.
 
 mod drag;
+mod source;
 
 use self::drag::{Cursor, DragEngine, Injection, Job, Local, VK_ESCAPE};
+use self::source::Source;
 use crate::config::Settings;
 use crate::conn::{Closer, EngineLink, SessionInfo};
-use crate::dragstate::{Action, Input};
+use crate::dragstate::{Action, Crossing, Input};
 use crate::input::{
     is_failsafe, update_mods, Button, Desktop, Edge, HookHandler, RawEvent, Rect, MOD_ALT, MOD_CTRL, MOD_SHIFT,
 };
 use crate::ipc::{Event, State};
 use crate::keymap::{remap_mac_to_win, remap_win_to_mac, win_ime_key_to_mac};
 use crate::platform::{self, Injector};
-use crate::protocol::{seq_newer, MotionPacket, Msg, Os};
-use crate::share::{Share, ShareCmd, ShareOut};
+use crate::protocol::{seq_newer, DragItem, MotionPacket, Msg, Os};
+use crate::share::{DragOut, Dragged, Share, ShareCmd, ShareOut};
 use crate::udpcrypt;
 use log::{info, warn};
 use std::collections::HashSet;
@@ -108,6 +114,8 @@ struct HookState {
     local_buttons: HashSet<Button>,
     /// Keys/buttons the other machine holds because we forwarded their DOWN.
     sent: Sent,
+    /// Files dragged on this machine.
+    source: Source,
 }
 
 #[derive(Default)]
@@ -142,11 +150,17 @@ impl HookState {
     /// `local_buttons` stay, as the UP of what went down locally must still get through.
     fn at_desktop_change(&mut self, mode: u8) -> Vec<Msg> {
         self.mods = 0;
-        if mode == FORWARDING {
-            release_sent(&mut self.sent)
-        } else {
-            Vec::new()
+        // The release of the button may be missed: the files must not be dropped by a later one.
+        let carrying = self.source.carrying();
+        self.source.end();
+        if mode != FORWARDING {
+            return Vec::new();
         }
+        let mut msgs = release_sent(&mut self.sent);
+        if carrying {
+            msgs.push(Msg::DragCancel);
+        }
+        msgs
     }
 }
 
@@ -169,6 +183,19 @@ fn release_sent(sent: &mut Sent) -> Vec<Msg> {
     let keys = sent.keys.drain().map(|vk| Msg::Key { vk, down: false });
     let buttons = sent.buttons.drain().map(|button| Msg::MouseButton { button, down: false });
     keys.chain(buttons).collect()
+}
+
+/// What the other machine is told when control goes over at `ratio`, with files or without.
+fn start_messages(ratio: f32, items: Option<Vec<DragItem>>) -> Vec<Msg> {
+    let drag = items.map(|items| Msg::DragStart { items });
+    [Msg::EnterScreen { ratio }].into_iter().chain(drag).collect()
+}
+
+/// What the sharing is told after `start_messages`. The clipboard comes last: its files would
+/// keep the dragged ones from being sent.
+fn start_commands(paths: Option<Vec<String>>, paused: bool) -> Vec<ShareCmd> {
+    let drag = paths.map(|paths| ShareCmd::DragSend { paths, paused });
+    drag.into_iter().chain([ShareCmd::Push]).collect()
 }
 
 /// Keys/buttons we injected on behalf of the other machine and have not released yet.
@@ -340,6 +367,7 @@ impl Peer {
             ShareOut::Event(e) => {
                 let _ = self.events.send(e);
             }
+            ShareOut::Drag(DragOut::Probed(probe, files)) => self.probed(probe, files),
             ShareOut::Drag(d) => self.drag.share_out(d),
         }
     }
@@ -550,7 +578,8 @@ impl Peer {
         self.drag.step(Input::Cancel);
         // Paused: nothing may keep moving in either direction.
         self.share.send(ShareCmd::Abort("paused".into()));
-        let h = self.hook.lock().unwrap();
+        let mut h = self.hook.lock().unwrap();
+        h.source.end();
         match self.mode.load(Ordering::SeqCst) {
             FORWARDING => self.force_local(&h),
             CONTROLLED => self.take_back(&h),
@@ -623,6 +652,7 @@ impl Peer {
         let prev = {
             let mut h = self.hook.lock().unwrap();
             h.link = None;
+            h.source.end();
             self.mode.swap(LOCAL, Ordering::SeqCst)
         };
         self.drag.disconnected();
@@ -674,12 +704,59 @@ impl Peer {
         true
     }
 
-    /// LOCAL to FORWARDING at `ratio` along the edge: the other machine takes over our input.
-    fn start_forwarding(&self, h: &mut HookState, ratio: f32) {
+    /// The cursor or the hotkey crosses at `ratio`: whether control goes over now, or only once
+    /// it is known what is dragged here.
+    fn cross(&self, h: &mut HookState, ratio: f32) -> bool {
+        match h.source.cross(ratio, Instant::now()) {
+            Crossing::Cross => {
+                self.start_forwarding(h, ratio, None);
+                true
+            }
+            Crossing::Probe => {
+                self.share.send(ShareCmd::DragProbe(h.source.number()));
+                false
+            }
+            Crossing::Wait => false,
+        }
+    }
+
+    /// The answer to a probe: the crossing that waited for it goes on. Not on the hook thread.
+    fn probed(&self, probe: u64, files: Option<Dragged>) {
+        let waiting = |h: &mut HookState| {
+            let may_cross = h.link.is_some()
+                && self.sharing.load(Ordering::SeqCst)
+                && self.mode.load(Ordering::SeqCst) == LOCAL
+                && !self.drag.busy();
+            h.source.answered(probe, Instant::now()).filter(|_| may_cross)
+        };
+        if waiting(&mut self.hook.lock().unwrap()).is_none() {
+            return;
+        }
+        if files.is_some() {
+            // Before control goes over, or the button's release could drop the files here. Not
+            // under the hook lock, so again: the button may be up by the time this is done.
+            self.inject_escape();
+        }
+        let mut h = self.hook.lock().unwrap();
+        if let Some(ratio) = waiting(&mut h) {
+            self.start_forwarding(&mut h, ratio, files);
+        }
+    }
+
+    /// LOCAL to FORWARDING at `ratio` along the edge: the other machine takes over our input,
+    /// and drags `files` on.
+    fn start_forwarding(&self, h: &mut HookState, ratio: f32, files: Option<Dragged>) {
         h.sent = Sent::default(); // the other machine released everything when we last left
-        send_tcp(h, Msg::EnterScreen { ratio });
+        h.source.crossed(files.is_some());
+        let (paths, items) = files.map(|f| (f.paths, f.items)).unzip();
+        for msg in start_messages(ratio, items) {
+            send_tcp(h, msg);
+        }
         if h.link.is_some() {
-            self.share.send(ShareCmd::Push); // read off the hook thread, sent after EnterScreen
+            // Read off the hook thread, and sent after these messages.
+            for cmd in start_commands(paths, !self.sharing.load(Ordering::SeqCst)) {
+                self.share.send(cmd);
+            }
         }
         self.mode.store(FORWARDING, Ordering::SeqCst);
         platform::lock_cursor();
@@ -706,7 +783,7 @@ impl Peer {
                     Some((x, y)) => self.desk.lock().unwrap().ratio(self.edge(), x, y),
                     None => 0.5,
                 };
-                self.start_forwarding(h, ratio);
+                self.cross(h, ratio);
             }
         }
     }
@@ -723,8 +800,7 @@ impl Peer {
                 };
                 // Crossing moves the cursor, which a drop still needs where it is.
                 if at && self.edge_crossing() && !self.drag.busy() {
-                    self.start_forwarding(h, ratio);
-                    return true;
+                    return self.cross(h, ratio);
                 }
             }
             RawEvent::Key { vk, down: true } => {
@@ -735,6 +811,10 @@ impl Peer {
             }
             RawEvent::Button { button, down: true } => {
                 h.local_buttons.insert(button);
+                if button == Button::Left {
+                    h.source.press();
+                    self.share.send(ShareCmd::DragArm);
+                }
             }
             RawEvent::Button { button, down: false } => {
                 h.local_buttons.remove(&button);
@@ -835,6 +915,10 @@ impl HookHandler for Peer {
                 self.force_local(&h);
                 return true; // swallow the Q
             }
+        }
+        // Whatever becomes of the event: a missed release would later take old files over.
+        if let RawEvent::Button { button: Button::Left, down: false } = *ev {
+            h.source.end();
         }
         if self.drag.local_muted(ev) {
             return true;
@@ -988,23 +1072,26 @@ impl Peer {
         match action {
             Action::Press => self.inj.button(Button::Left, true),
             Action::Lift => self.inj.button(Button::Left, false),
-            Action::Escape => {
-                // With Ctrl or Alt held Windows takes Esc for itself, and the drag would go on.
-                self.release_keys(&mut self.held.lock().unwrap());
-                if cfg!(windows) {
-                    // Also those held on this machine's keyboard (macOS goes by the event's flags).
-                    // `HookState::mods` keeps them: the hook does not see what is injected.
-                    let mods = self.hook.lock().unwrap().mods;
-                    for vk in modifier_keys(mods) {
-                        self.inj.key(vk, false);
-                    }
-                }
-                self.inj.key(VK_ESCAPE, true);
-                self.inj.key(VK_ESCAPE, false);
-            }
+            Action::Escape => self.inject_escape(),
             Action::Thaw => platform::thaw_cursor(),
             _ => {}
         }
+    }
+
+    /// Ends the OS drag on this machine. Neither on the hook thread nor under its lock.
+    fn inject_escape(&self) {
+        // With Ctrl or Alt held Windows takes Esc for itself, and the drag would go on.
+        self.release_keys(&mut self.held.lock().unwrap());
+        if cfg!(windows) {
+            // Also those held on this machine's keyboard (macOS goes by the event's flags), as for
+            // the switch hotkey. `HookState::mods` keeps them: the hook does not see what is injected.
+            let mods = self.hook.lock().unwrap().mods;
+            for vk in modifier_keys(mods) {
+                self.inj.key(vk, false);
+            }
+        }
+        self.inj.key(VK_ESCAPE, true);
+        self.inj.key(VK_ESCAPE, false);
     }
 
     /// Releases every key/button we pressed on behalf of the other machine.
@@ -1383,6 +1470,35 @@ mod tests {
         send_shared(&h, 1, Msg::BlobCancel { id: 1 });
         send_shared(&h, 2, Msg::BlobCancel { id: 2 });
         assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Msg::BlobCancel { id: 2 }]);
+    }
+
+    #[test]
+    fn the_drag_goes_out_before_the_clipboard() {
+        let items = vec![DragItem { name: "a.txt".into(), dir: false }];
+        assert_eq!(start_messages(0.5, None), [Msg::EnterScreen { ratio: 0.5 }]);
+        let with = start_messages(0.5, Some(items.clone()));
+        assert_eq!(with, [Msg::EnterScreen { ratio: 0.5 }, Msg::DragStart { items }]);
+    }
+
+    #[test]
+    fn the_sharing_sends_the_dragged_files_before_the_clipboard() {
+        let paths = vec!["/a.txt".to_string()];
+        assert_eq!(start_commands(None, false), [ShareCmd::Push]);
+        let send = ShareCmd::DragSend { paths: paths.clone(), paused: true };
+        assert_eq!(start_commands(Some(paths), true), [send, ShareCmd::Push]);
+    }
+
+    #[test]
+    fn a_desktop_change_ends_a_drag_that_went_over() {
+        for (mode, files, expected) in
+            [(FORWARDING, true, vec![Msg::DragCancel]), (FORWARDING, false, vec![]), (LOCAL, true, vec![])]
+        {
+            let mut h = HookState::default();
+            h.source.press();
+            h.source.crossed(files);
+            assert_eq!(h.at_desktop_change(mode), expected, "mode {mode}, files {files}");
+            assert_eq!(h.at_desktop_change(mode), [], "only once");
+        }
     }
 
     #[test]

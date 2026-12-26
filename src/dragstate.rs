@@ -169,19 +169,16 @@ impl DragState {
 }
 
 /// How long a crossing waits for the answer to a probe.
-#[allow(dead_code)] // used from the drag's sending side on
 const PROBE_WAIT: Duration = Duration::from_millis(400);
 
 /// Sending side: what an edge (or hotkey) crossing does.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)] // used from the drag's sending side on
 pub enum Crossing {
     Cross,
     Probe,
     Wait,
 }
 
-#[allow(dead_code)] // used from the drag's sending side on
 pub fn crossing(left_held: bool, probing: Option<Instant>, now: Instant) -> Crossing {
     match probing {
         _ if !left_held => Crossing::Cross,
