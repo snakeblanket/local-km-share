@@ -138,8 +138,8 @@ impl DragState {
         let mut actions = match self.phase {
             Phase::Preparing => vec![CancelSource, CancelFiles, Discard],
             Phase::Pressed => vec![Escape, Lift, CancelSource, CancelFiles, Discard],
-            Phase::Dragging => vec![Escape, Lift, CancelFiles, Discard],
-            Phase::Waiting => vec![Escape, Lift, CancelFiles, Discard],
+            // The window refuses the drop before the button goes up: the drag may miss the Esc.
+            Phase::Dragging | Phase::Waiting => vec![Escape, CancelSource, Lift, CancelFiles, Discard],
             Phase::Idle | Phase::Finishing => return Vec::new(),
         };
         if self.frozen() {
@@ -322,7 +322,7 @@ mod tests {
         assert_idle(&mut s);
 
         let mut s = after(DRAGGING);
-        assert_eq!(s.step(Leave), [Escape, Lift, CancelFiles, Discard]);
+        assert_eq!(s.step(Leave), [Escape, CancelSource, Lift, CancelFiles, Discard]);
         assert_idle(&mut s);
     }
 
@@ -354,14 +354,14 @@ mod tests {
     #[test]
     fn cancel_while_dragging() {
         let mut s = after(DRAGGING);
-        assert_eq!(s.step(Cancel), [Escape, Lift, CancelFiles, Discard]);
+        assert_eq!(s.step(Cancel), [Escape, CancelSource, Lift, CancelFiles, Discard]);
         assert_idle(&mut s);
     }
 
     #[test]
     fn lost_while_frozen_frees_the_cursor() {
         let mut s = after(WAITING);
-        assert_eq!(s.step(Cancel), [Thaw, Escape, Lift, CancelFiles, Discard]);
+        assert_eq!(s.step(Cancel), [Thaw, Escape, CancelSource, Lift, CancelFiles, Discard]);
         assert_idle(&mut s);
     }
 

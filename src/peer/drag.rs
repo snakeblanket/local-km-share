@@ -2,8 +2,8 @@
 //!
 //! Steps come from many threads (network, input hook, sharing, timer). One lock covers a step
 //! and the queuing of what it asks for, so the job thread injects in the order of the steps.
-//! What goes to the sharing is sent within the step, except that the drag window is removed
-//! only after the button is up.
+//! What goes to the sharing is sent within the step, except that the drag window is cancelled
+//! by the job thread: after the Esc of a running drag, or once the button is up before that.
 //!
 //! Locks are taken in the order hook, drag, cursor.
 
@@ -639,6 +639,11 @@ mod tests {
         r.drag(&[Cancel]);
         r.drag(&[]);
         assert_eq!(r.log(), ["show 1", "discard", "show 1"]);
+        // Nor when the drag was running: its Esc and release still come.
+        let mut r = Rig::new();
+        r.drag(&[SourceReady, Began, Cancel]);
+        r.drag(&[]);
+        assert_eq!(r.log(), ["show 1", "discard", "show 1", "Press", "Place 5,5", "Escape", "Lift"]);
     }
 
     #[test]
@@ -748,7 +753,10 @@ mod tests {
         assert_eq!(r.engine.local(&button(LEFT, true), &mut pressed), Local::Swallow);
         assert!(!r.frozen());
         assert!(r.engine.local_muted(&button(LEFT, false)), "it could overtake the Esc");
-        assert_eq!(r.log(), ["show 1", "discard", "Press", "Place 5,5", "Freeze 5,5", "Thaw", "Escape", "Lift"]);
+        assert_eq!(
+            r.log(),
+            ["show 1", "discard", "Press", "Place 5,5", "Freeze 5,5", "Thaw", "Escape", "hide", "Lift"]
+        );
         assert_eq!(r.engine.local(&moved, &mut pressed), Local::Pass);
 
         r.drag(FROZEN);
@@ -873,7 +881,7 @@ mod tests {
         let mut r = Rig::new();
         r.drag(&[SourceReady, Began]);
         r.engine.desktop_changed();
-        assert_eq!(r.log(), ["show 1", "discard", "Press", "Place 5,5", "Escape", "Lift"]);
+        assert_eq!(r.log(), ["show 1", "discard", "Press", "Place 5,5", "Escape", "hide", "Lift"]);
         r.engine.desktop_changed();
         assert_eq!(r.log(), ["Escape", "Lift"]);
         r.engine.desktop_changed();
