@@ -4,6 +4,8 @@
 //! * `init()`, `screens() -> Vec<Rect>` (all displays), `set_cursor_pos(x, y)`
 //! * `lock_cursor()` / `unlock_cursor()`: freeze the cursor while input is forwarded
 //! * `freeze_cursor(x, y)` / `thaw_cursor()`: hold the visible cursor, which is there, against the local mouse
+//! * `refreeze_cursor(x, y)`: before that held cursor is moved there, so that the local mouse is
+//!   measured from there; `thaw_cursor` follows
 //! * `run_hook(handler)`: install global hooks and block running the OS event loop (call it on
 //!   the main thread)
 //! * `Injector`: `new()`, `move_to(x, y, dx, dy)`, `button`, `key`, `keys` (in one go where the

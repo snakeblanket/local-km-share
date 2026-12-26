@@ -6,7 +6,7 @@
 //! is busy.
 
 use super::turns::Turns;
-use super::{DragUi, Listing, Reply, UiEvent};
+use super::{DragUi, Listing, Reply, Seen, UiEvent};
 use crate::platform;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchRetained, DispatchTime, GlobalQueueIdentifier};
 use log::warn;
@@ -76,7 +76,7 @@ impl DragUi for MacUi {
     fn probe(&self, reply: Reply) {
         let (armed, asked) = (self.armed.clone(), self.asked.clone());
         let mine = asked.fetch_add(1, Ordering::SeqCst) + 1;
-        let find = move |answer: &dyn Fn(Option<Listing>)| {
+        let find = move |answer: &dyn Fn(Seen)| {
             let armed = *armed.lock().unwrap();
             let goes_on = || asked.load(Ordering::SeqCst) == mine;
             autoreleasepool(|_| dragged_since(&drag_board(), armed, answer, goes_on))
@@ -122,22 +122,17 @@ fn drag_board() -> Retained<NSPasteboard> {
 /// there otherwise is left from an earlier drag. Each path takes a while to get, so the answer
 /// goes by the first; the others are read afterwards, as long as someone waits for them and
 /// `goes_on` says so.
-fn dragged_since(
-    board: &NSPasteboard,
-    armed: Option<isize>,
-    answer: impl FnOnce(Option<Listing>),
-    goes_on: impl Fn() -> bool,
-) {
+fn dragged_since(board: &NSPasteboard, armed: Option<isize>, answer: impl FnOnce(Seen), goes_on: impl Fn() -> bool) {
     let items = armed.filter(|armed| board.changeCount() != *armed).and_then(|_| board.pasteboardItems());
     let first = items.as_ref().and_then(|items| items.iter().find_map(|item| path_of(&item)));
-    let (Some(items), Some(first)) = (items, first) else { return answer(None) };
+    let (Some(items), Some(first)) = (items, first) else { return answer(Seen::Nothing) };
     let count = items.count();
     let (tx, rx) = mpsc::channel();
     let paths = move || {
         let paths: Vec<PathBuf> = rx.iter().collect();
         (paths.len() == count).then_some(paths)
     };
-    answer(Some(Listing { first, count, paths: Box::new(paths) }));
+    answer(Seen::Files(Listing { first, count, paths: Box::new(paths) }));
     for item in items.iter() {
         // One without a path, or gone with a newer drag: the list stays short, and is refused.
         let Some(path) = path_of(&item).filter(|_| goes_on()) else { return };
@@ -153,25 +148,25 @@ fn path_of(item: &NSPasteboardItem) -> Option<PathBuf> {
     Some(url.filePathURL()?.path()?.to_string().into())
 }
 
-/// Replies with what `find` answers on `queue`, or with `None` after `wait`: the application
+/// Replies with what `find` answers on `queue`, or with `Unknown` after `wait`: the application
 /// dragged from provides the pasteboard's contents, and may hang.
 fn answer_within(
     queue: &DispatchQueue,
     wait: Duration,
-    find: impl FnOnce(&dyn Fn(Option<Listing>)) + Send + 'static,
+    find: impl FnOnce(&dyn Fn(Seen)) + Send + 'static,
     reply: Reply,
 ) {
     let reply = Arc::new(Mutex::new(Some(reply)));
     let late = reply.clone();
-    let answer = |reply: &Mutex<Option<Reply>>, found| {
+    let answer = |reply: &Mutex<Option<Reply>>, seen| {
         let reply = reply.lock().unwrap().take();
         if let Some(reply) = reply {
-            reply(found);
+            reply(seen);
         }
     };
-    queue.exec_async(move || find(&|found| answer(&reply, found)));
+    queue.exec_async(move || find(&|seen| answer(&reply, seen)));
     let timer = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(DispatchQoS::UserInitiated));
-    let _ = timer.after(from_now(wait), move || answer(&late, None));
+    let _ = timer.after(from_now(wait), move || answer(&late, Seen::Unknown));
 }
 
 fn from_now(wait: Duration) -> DispatchTime {
@@ -417,8 +412,12 @@ mod tests {
 
     fn listing(board: &NSPasteboard, armed: Option<isize>, goes_on: impl Fn() -> bool) -> Option<Listing> {
         let answer = Cell::new(None);
-        dragged_since(board, armed, |found| answer.set(Some(found)), goes_on);
-        answer.take().expect("an answer")
+        dragged_since(board, armed, |seen| answer.set(Some(seen)), goes_on);
+        match answer.take().expect("an answer") {
+            Seen::Files(listing) => Some(listing),
+            Seen::Nothing => None,
+            Seen::Unknown => panic!("the board was read"),
+        }
     }
 
     #[test]
@@ -448,9 +447,9 @@ mod tests {
                 true
             };
             let kept = Cell::new(None);
-            let answer = |found| {
+            let answer = |seen| {
                 answered.set(true);
-                kept.set(found);
+                kept.set(Some(seen));
             };
             dragged_since(board, Some(before), answer, goes_on);
             assert_eq!(asked.get(), 3);
@@ -487,20 +486,27 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let reply = |tx: &mpsc::Sender<_>| -> Reply {
             let tx = tx.clone();
-            Box::new(move |found| tx.send(found.map(|l| l.count)).unwrap())
+            Box::new(move |seen| {
+                let said = match seen {
+                    Seen::Files(l) => Ok(l.count),
+                    Seen::Nothing => Err("nothing"),
+                    Seen::Unknown => Err("unknown"),
+                };
+                tx.send(said).unwrap()
+            })
         };
-        let found = || Some(Listing { first: "/a".into(), count: 1, paths: Box::new(|| None) });
+        let found = || Seen::Files(Listing { first: "/a".into(), count: 1, paths: Box::new(|| None) });
         answer_within(&queue, Duration::from_millis(100), move |answer| answer(found()), reply(&tx));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Some(1)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok(1)));
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
 
         let (go, wait) = mpsc::channel::<()>();
-        let stuck = move |answer: &dyn Fn(Option<Listing>)| {
+        let stuck = move |answer: &dyn Fn(Seen)| {
             let _ = wait.recv();
             answer(found());
         };
         answer_within(&queue, Duration::from_millis(100), stuck, reply(&tx));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(None));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Err("unknown")), "the pasteboard hangs");
         drop(go);
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
     }

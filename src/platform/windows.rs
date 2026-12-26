@@ -164,6 +164,11 @@ pub fn freeze_cursor(x: i32, y: i32) {
     TRACK.lock().unwrap().freeze((x, y));
 }
 
+/// To be called before the frozen cursor is moved to (x, y); it stays frozen.
+pub fn refreeze_cursor(x: i32, y: i32) {
+    TRACK.lock().unwrap().refreeze((x, y));
+}
+
 pub fn thaw_cursor() {
     TRACK.lock().unwrap().thaw();
 }

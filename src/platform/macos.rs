@@ -300,6 +300,12 @@ pub fn freeze_cursor(x: i32, y: i32) {
     }
 }
 
+/// To be called before the frozen cursor is moved to (x, y). It has to be free for that, and how
+/// far the mouse moves does not depend on where it is.
+pub fn refreeze_cursor(_x: i32, _y: i32) {
+    thaw_cursor();
+}
+
 /// Undoes `freeze_cursor`, and only that: a lock that came since stays.
 pub fn thaw_cursor() {
     let mut a = ANCHOR.lock().unwrap();

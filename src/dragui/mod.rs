@@ -27,7 +27,16 @@ pub struct Listing {
     pub paths: Box<dyn FnOnce() -> Option<Vec<PathBuf>> + Send>,
 }
 
-type Reply = Box<dyn FnOnce(Option<Listing>) + Send>;
+/// What a probe finds.
+pub enum Seen {
+    /// No drag, or not one of files.
+    Nothing,
+    Files(Listing),
+    /// It could not be told, or not in time: there may be files.
+    Unknown,
+}
+
+type Reply = Box<dyn FnOnce(Seen) + Send>;
 
 /// What happens to the window of `DragUi::show`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,9 +54,9 @@ pub trait DragUi: Send + Sync {
     /// The left button went down here, or Esc cancelled what was dragged with it: `probe` is to
     /// find only what is dragged from now on.
     fn arm(&self);
-    /// What is being dragged: `reply` is called within 150 ms, `None` for no files. It must not
+    /// What is being dragged: `reply` is called within 150 ms. It must not
     /// wait for the `Listing`'s paths; those may come later.
-    fn probe(&self, reply: Box<dyn FnOnce(Option<Listing>) + Send>);
+    fn probe(&self, reply: Box<dyn FnOnce(Seen) + Send>);
     /// A window at the cursor from which to drag `items` (path, is a folder). It replaces any
     /// window still up.
     fn show(&self, items: Vec<(PathBuf, bool)>, events: Sender<UiEvent>);
@@ -62,8 +71,8 @@ pub struct NoUi;
 #[cfg(test)]
 impl DragUi for NoUi {
     fn arm(&self) {}
-    fn probe(&self, reply: Box<dyn FnOnce(Option<Listing>) + Send>) {
-        reply(None);
+    fn probe(&self, reply: Box<dyn FnOnce(Seen) + Send>) {
+        reply(Seen::Nothing);
     }
     fn show(&self, _items: Vec<(PathBuf, bool)>, _events: Sender<UiEvent>) {}
     fn cancel(&self) {}
@@ -82,6 +91,8 @@ pub mod fake {
     #[derive(Default)]
     pub struct FakeUi {
         pub dragged: Option<Vec<PathBuf>>,
+        /// Without `dragged`: it cannot tell.
+        pub unsure: bool,
         /// How long its paths take to come after the reply.
         pub listing_takes: Duration,
         /// They never come in full.
@@ -96,10 +107,13 @@ pub mod fake {
         fn arm(&self) {
             self.calls.lock().unwrap().push("arm");
         }
-        fn probe(&self, reply: Box<dyn FnOnce(Option<Listing>) + Send>) {
+        fn probe(&self, reply: Box<dyn FnOnce(Seen) + Send>) {
             self.calls.lock().unwrap().push("probe");
             let (takes, fails) = (self.listing_takes, self.listing_fails);
-            reply(self.dragged.clone().map(|paths| Listing {
+            let Some(paths) = self.dragged.clone() else {
+                return reply(if self.unsure { Seen::Unknown } else { Seen::Nothing });
+            };
+            reply(Seen::Files(Listing {
                 first: paths[0].clone(),
                 count: paths.len(),
                 paths: Box::new(move || {

@@ -40,6 +40,13 @@ impl Track {
         }
     }
 
+    /// The frozen cursor (or one still free) is about to be put at `at`. Before, not after: a move
+    /// that comes from where it was is then the first, which is not measured.
+    pub fn refreeze(&mut self, at: (i32, i32)) {
+        self.thaw();
+        self.freeze(at);
+    }
+
     /// Undoes `freeze`, and only that.
     pub fn thaw(&mut self) {
         if self.frozen {
@@ -131,6 +138,31 @@ mod tests {
         t.unlock();
         t.freeze((10, 10));
         t.lock((960, 540));
+        t.thaw();
+        assert_eq!(t.moved(0, 0), Moved::Park(960, 540));
+    }
+
+    #[test]
+    fn a_frozen_cursor_placed_elsewhere_is_measured_from_there() {
+        // The move may be seen on either side of the injected one that takes the cursor there.
+        for (x, y) in [(503, 501), (903, 701)] {
+            let mut t = Track::new();
+            t.moved(500, 500);
+            t.freeze((500, 500));
+            t.moved(501, 500);
+            t.refreeze((900, 700));
+            assert_eq!(t.moved(x, y), Moved::Park(900, 700), "no jump");
+            assert_eq!(t.moved(903, 701), Moved::By(3, 1));
+            t.thaw();
+            assert_eq!(t.moved(901, 700), Moved::By(1, 0));
+        }
+    }
+
+    #[test]
+    fn placing_leaves_a_lock_alone() {
+        let mut t = Track::new();
+        t.lock((960, 540));
+        t.refreeze((1, 1));
         t.thaw();
         assert_eq!(t.moved(0, 0), Moved::Park(960, 540));
     }

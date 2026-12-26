@@ -1,7 +1,8 @@
 //! The parts of the Windows drag window that need no Windows, so that they are tested anywhere.
 
-use super::{Listing, Reply};
+use super::{Listing, Reply, Seen};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -69,38 +70,51 @@ pub fn step(x: i32, left: i32, right: i32) -> i32 {
     }
 }
 
+impl Seen {
+    /// The `paths` of a drag, which are all there already; none if it is not one of files.
+    pub fn files(paths: Vec<PathBuf>) -> Seen {
+        let Some(first) = paths.first().cloned() else { return Seen::Nothing };
+        Seen::Files(Listing { first, count: paths.len(), paths: Box::new(|| Some(paths)) })
+    }
+}
+
 /// The reply to a probe, given once by whoever comes first.
 #[derive(Clone)]
-pub struct Answer(Arc<Mutex<Option<Reply>>>);
+pub struct Answer {
+    reply: Arc<Mutex<Option<Reply>>>,
+    watching: Arc<AtomicBool>,
+}
 
 impl Answer {
-    /// Without an answer before, it is `None` after `wait`, whatever the drag window's thread is
-    /// doing: the application dragged from provides the files, and may hang.
+    /// Without an answer before, there is one after `wait` (see `watching`), whatever the drag
+    /// window's thread is doing: the application dragged from provides the files, and may hang.
     pub fn within(wait: Duration, reply: Reply) -> Answer {
-        let answer = Answer(Arc::new(Mutex::new(Some(reply))));
+        let answer = Answer { reply: Arc::new(Mutex::new(Some(reply))), watching: Arc::default() };
         let late = answer.clone();
         let timer = thread::Builder::new().name("drag-probe-end".into()).spawn(move || {
             thread::sleep(wait);
-            late.give(None);
+            late.give(if late.watching.load(Ordering::SeqCst) { Seen::Nothing } else { Seen::Unknown });
         });
         if timer.is_err() {
-            answer.give(None);
+            answer.give(Seen::Unknown);
         }
         answer
     }
 
+    /// Whether a drag would show itself from now on. Then no answer in time means there is none,
+    /// as when a window is moved or text selected; else that it cannot be told.
+    pub fn watching(&self, on: bool) {
+        self.watching.store(on, Ordering::SeqCst);
+    }
+
     /// Whether this was the answer.
-    pub fn give(&self, found: Option<Vec<PathBuf>>) -> bool {
-        // All paths are there already.
-        let found = found.and_then(|paths| {
-            Some(Listing { first: paths.first()?.clone(), count: paths.len(), paths: Box::new(|| Some(paths)) })
-        });
-        let reply = self.0.lock().unwrap().take();
-        reply.map(|reply| reply(found)).is_some()
+    pub fn give(&self, seen: Seen) -> bool {
+        let reply = self.reply.lock().unwrap().take();
+        reply.map(|reply| reply(seen)).is_some()
     }
 
     pub fn awaited(&self) -> bool {
-        self.0.lock().unwrap().is_some()
+        self.reply.lock().unwrap().is_some()
     }
 }
 
@@ -169,27 +183,51 @@ mod tests {
         }
     }
 
+    /// What the reply says: the files, none, or that it cannot be told.
+    fn asked(wait: u64) -> (Answer, mpsc::Receiver<Result<Vec<PathBuf>, &'static str>>) {
+        let (tx, rx) = mpsc::channel();
+        let reply = move |seen| {
+            let _ = tx.send(match seen {
+                Seen::Files(l) => Ok((l.paths)().unwrap()),
+                Seen::Nothing => Err("nothing"),
+                Seen::Unknown => Err("unknown"),
+            });
+        };
+        (Answer::within(Duration::from_millis(wait), Box::new(reply)), rx)
+    }
+
+    const SOON: Duration = Duration::from_secs(5);
+
     #[test]
     fn an_answer_is_given_once_and_in_time() {
-        let (tx, rx) = mpsc::channel();
-        let ask = |wait| {
-            let tx = tx.clone();
-            Answer::within(
-                Duration::from_millis(wait),
-                Box::new(move |found| tx.send(found.and_then(|l| (l.paths)())).unwrap()),
-            )
-        };
-        let found = Some(vec![PathBuf::from("/a")]);
-        let answer = ask(100);
+        let files = vec![PathBuf::from("/a")];
+        let (answer, rx) = asked(100);
         assert!(answer.awaited());
-        assert!(answer.give(found.clone()));
-        assert!(!answer.awaited() && !answer.give(None));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(found.clone()));
+        assert!(answer.give(Seen::files(files.clone())));
+        assert!(!answer.awaited() && !answer.give(Seen::Nothing));
+        assert_eq!(rx.recv_timeout(SOON), Ok(Ok(files.clone())));
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
 
-        let answer = ask(50);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(None));
-        assert!(!answer.give(found));
+        let (answer, rx) = asked(50);
+        assert!(rx.recv_timeout(SOON).is_ok());
+        assert!(!answer.give(Seen::files(files)));
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+
+        let (answer, rx) = asked(100);
+        answer.give(Seen::files(vec![]));
+        assert_eq!(rx.recv_timeout(SOON), Ok(Err("nothing")), "a drag of something else");
+    }
+
+    #[test]
+    fn silence_means_nothing_only_while_a_drag_would_show() {
+        let (_answer, rx) = asked(50);
+        assert_eq!(rx.recv_timeout(SOON), Ok(Err("unknown")), "the window never came up");
+        let (answer, rx) = asked(50);
+        answer.watching(true);
+        assert_eq!(rx.recv_timeout(SOON), Ok(Err("nothing")), "no drag entered it, as when a window is moved");
+        let (answer, rx) = asked(50);
+        answer.watching(true);
+        answer.watching(false);
+        assert_eq!(rx.recv_timeout(SOON), Ok(Err("unknown")), "one did, and its files are late");
     }
 }

@@ -177,6 +177,7 @@ impl HookState {
     /// `local_buttons` stay, as the UP of what went down locally must still get through.
     fn at_desktop_change(&mut self, mode: u8) -> Vec<Msg> {
         self.mods = 0;
+        (self.owed_left, self.returned) = (false, false);
         // The release of the button may be missed: the files must not be dropped by a later one.
         let carrying = self.source.carrying();
         self.source.end();
@@ -397,6 +398,10 @@ impl Peer {
                 Injection::Drag(action) => p.inject_drag(action),
                 Injection::Place(x, y) => {
                     platform::thaw_cursor();
+                    p.inj.move_to(x, y, 0, 0);
+                }
+                Injection::PlaceHeld(x, y) => {
+                    platform::refreeze_cursor(x, y);
                     p.inj.move_to(x, y, 0, 0);
                 }
                 Injection::Freeze(x, y) => platform::freeze_cursor(x, y),
@@ -810,7 +815,7 @@ impl Peer {
     /// The crossing that waited goes on.
     fn go_over(&self, mut h: MutexGuard<HookState>, over: Over) {
         if self.mode.load(Ordering::SeqCst) == CONTROLLED {
-            self.leave(h, over, false);
+            self.leave(h, over);
         } else {
             self.start_forwarding(&mut h, over);
         }
@@ -1148,14 +1153,12 @@ impl Peer {
             return true;
         }
         let Some(over) = self.ask_source(&mut h, ratio, false) else { return false };
-        let unsure = h.source.unsure();
-        self.leave(h, over, unsure);
+        self.leave(h, over);
         true
     }
 
-    /// Hands control back, and the files dragged here with it. `cancel`: there may be a drag that
-    /// was not ended.
-    fn leave(&self, mut h: MutexGuard<HookState>, over: Over, cancel: bool) {
+    /// Hands control back, and the files dragged here with it.
+    fn leave(&self, mut h: MutexGuard<HookState>, over: Over) {
         if self.mode.compare_exchange(CONTROLLED, LOCAL, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return;
         }
@@ -1164,7 +1167,7 @@ impl Peer {
         drop(h);
         // Before anything is released: letting go of the button first would drop the files.
         self.drag.step(Input::Leave);
-        self.release_injected(cancel);
+        self.release_injected(over.cancel);
         self.hand_over(&self.hook.lock().unwrap(), Msg::LeaveScreen { ratio: over.ratio }, over);
         self.status(self.idle_state());
         info!("control returned to the other machine");
@@ -1228,11 +1231,11 @@ impl Peer {
         if !self.controlled() || self.drag.peer_button(button, down) {
             return;
         }
+        let mut h = self.hook.lock().unwrap();
+        if !self.controlled() {
+            return; // taken back meanwhile: nothing would let go of it
+        }
         if button == Button::Left {
-            let mut h = self.hook.lock().unwrap();
-            if !self.controlled() {
-                return; // taken back meanwhile: nothing would let go of it
-            }
             if down {
                 h.source.press();
                 self.share.send(ShareCmd::DragArm);
@@ -1240,7 +1243,9 @@ impl Peer {
                 h.source.end();
             }
         }
+        // Taken before the hook lock goes: whoever ends the control from here on releases this too.
         let mut held = self.held.lock().unwrap();
+        drop(h); // not held while injecting
         held.button(button, down);
         self.inj.button(button, down);
     }
@@ -1666,7 +1671,7 @@ mod tests {
     #[test]
     fn a_desktop_change_releases_over_there_only_while_forwarding() {
         for mode in [LOCAL, FORWARDING, CONTROLLED] {
-            let mut h = HookState { mods: 7, ..Default::default() };
+            let mut h = HookState { mods: 7, owed_left: true, returned: true, ..Default::default() };
             h.sent.record(&Msg::Key { vk: 0x41, down: true });
             h.local_keys.insert(0x10);
             h.local_buttons.insert(Button::Left);
@@ -1674,6 +1679,7 @@ mod tests {
             let expected: &[Msg] = if mode == FORWARDING { &[Msg::Key { vk: 0x41, down: false }] } else { &[] };
             assert_eq!(msgs, expected, "mode {mode}");
             assert_eq!(h.mods, 0);
+            assert!(!h.owed_left && !h.returned, "the release may have been missed");
             // Their DOWN went through locally, so their UP still has to.
             assert!(h.local_keys.contains(&0x10) && h.local_buttons.contains(&Button::Left), "mode {mode}");
         }

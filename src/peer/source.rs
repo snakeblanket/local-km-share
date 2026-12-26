@@ -51,6 +51,9 @@ pub struct Over {
     pub files: Option<Dragged>,
     /// Files whose drag was ended here without their going over: the user is told.
     pub refused: Option<Refused>,
+    /// It could not be told what is dragged. Files would be dropped here if the button is let go,
+    /// as it is when control goes back: Esc must come first.
+    pub cancel: bool,
 }
 
 fn too_slow(name: String) -> Refused {
@@ -170,13 +173,14 @@ impl Source {
         if !may_cross || crossing(held, Some(probe.until), now) != Crossing::Wait {
             return None;
         }
+        let cancel = probe.drag == Drag::Unknown && found == Found::Unknown;
         let (files, refused) = match (&probe.drag, found) {
-            (Drag::Unknown, Found::Nothing) | (Drag::Cancelled, _) => (None, None),
+            (Drag::Unknown, Found::Nothing | Found::Unknown) | (Drag::Cancelled, _) => (None, None),
             (Drag::Ended(_), Found::Files(files)) => (Some(files), None),
             (Drag::Ended(_), Found::Refused(refused)) => (None, Some(refused)),
             _ => return None,
         };
-        Some(Over { ratio: probe.ratio, files, refused })
+        Some(Over { ratio: probe.ratio, files, refused, cancel })
     }
 
     /// After `Step::EndDrag`: how control goes over now.
@@ -187,16 +191,11 @@ impl Source {
 
     /// How control goes over at `ratio` without an answer.
     pub fn unanswered(&self, ratio: f32) -> Over {
-        let refused = match self.probe.as_ref().map(|p| &p.drag) {
-            Some(Drag::Ended(name)) => Some(too_slow(name.clone())),
-            _ => None,
+        let (refused, cancel) = match self.probe.as_ref().map(|p| &p.drag) {
+            Some(Drag::Ended(name)) => (Some(too_slow(name.clone())), false),
+            drag => (None, drag == Some(&Drag::Unknown)),
         };
-        Over { ratio, files: None, refused }
-    }
-
-    /// There was a probe, and no word at all of what is dragged.
-    pub fn unsure(&self) -> bool {
-        self.probe.as_ref().is_some_and(|p| p.drag == Drag::Unknown)
+        Over { ratio, files: None, refused, cancel }
     }
 
     /// Control went over, with files or without. A second crossing of the same press takes none:
@@ -238,7 +237,7 @@ mod tests {
     }
 
     fn over(ratio: f32, files: Option<Dragged>, refused: Option<Refused>) -> Option<Over> {
-        Some(Over { ratio, files, refused })
+        Some(Over { ratio, files, refused, cancel: false })
     }
 
     /// Pressed, probe 1 made at the edge at 0.5, and word that files are dragged.
@@ -335,7 +334,7 @@ mod tests {
         s.cross(0.5, false, now);
         assert_eq!(s.answered(1, Found::Nothing, true, now + PROBE_WAIT), None);
         assert_eq!(s.cross(0.75, false, now + PROBE_WAIT), Step::Cross);
-        assert_eq!(Some(s.unanswered(0.75)), over(0.75, None, None));
+        assert_eq!(s.unanswered(0.75), Over { ratio: 0.75, files: None, refused: None, cancel: true });
     }
 
     #[test]
@@ -479,17 +478,24 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_without_any_word_leaves_it_open_what_is_dragged() {
-        assert!(!Source::default().unsure());
-        let (mut s, now) = pressed();
-        assert!(!s.unsure(), "nothing asked");
-        s.cross(0.5, false, now);
-        assert!(s.unsure());
-        s.dragging(1, "a".into(), now);
-        assert!(!s.unsure());
+    fn a_drag_that_could_not_be_told_is_to_be_cancelled() {
+        // Told so, or not told anything.
         let (mut s, now) = pressed();
         s.cross(0.5, false, now);
+        let told = s.answered(1, Found::Unknown, true, now).unwrap();
+        assert_eq!(told, Over { ratio: 0.5, files: None, refused: None, cancel: true });
+        assert!(s.unanswered(0.5).cancel);
+
+        // Nothing dragged, cancelled by the user, or ended already: no Esc of ours.
+        assert!(!s.answered(1, Found::Nothing, true, now).unwrap().cancel);
         s.escape(now);
-        assert!(!s.unsure(), "cancelled");
+        assert!(!s.answered(1, Found::Unknown, true, now).unwrap().cancel);
+        assert!(!s.unanswered(0.5).cancel);
+        assert!(!Source::default().unanswered(0.5).cancel, "no button");
+        let (mut s, now) = dragging();
+        s.end_drag(1, now);
+        s.ended(1);
+        assert!(!s.unanswered(0.5).cancel);
+        assert!(!s.given_up(1, true).unwrap().cancel);
     }
 }

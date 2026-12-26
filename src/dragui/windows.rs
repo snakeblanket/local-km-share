@@ -7,7 +7,7 @@
 
 use super::turns::Turns;
 use super::winparts::{hdrop, hdrop_paths, next, step, taken, Answer, Next};
-use super::{DragUi, Reply, UiEvent};
+use super::{DragUi, Reply, Seen, UiEvent};
 use crate::platform;
 use log::warn;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -374,12 +374,12 @@ impl Ui {
         }
         // What is dragged from here came from the other computer.
         if self.dragging.get() || self.up().is_some() {
-            answer.give(None);
+            answer.give(Seen::Nothing);
             return;
         }
         if let Err(e) = self.open_probe(&answer) {
             warn!("cannot tell what is dragged: {e}");
-            answer.give(None);
+            answer.give(Seen::Unknown);
         }
     }
 
@@ -391,6 +391,7 @@ impl Ui {
         let target: IDropTarget = Target { hwnd, answer: answer.clone(), entered: Cell::new(false) }.into();
         unsafe { RegisterDragDrop(hwnd, &target) }.inspect_err(|_| self.close_probe())?;
         set_timer(hwnd, TIMER_PROBE, PROBE_WAIT);
+        answer.watching(true);
         nudge();
         Ok(())
     }
@@ -479,9 +480,10 @@ impl IDropTarget_Impl for Target_Impl {
         }
         // Reading the files waits for the other application, and the window may go meanwhile.
         let _keep: IDropTarget = self.to_interface();
-        let files = data.as_ref().map(files_in).filter(|files| !files.is_empty());
-        let found = files.is_some();
-        let in_time = self.answer.give(files);
+        self.answer.watching(false); // there is a drag: late, its files are not none
+        let files = data.as_ref().map(files_in).unwrap_or_default();
+        let found = !files.is_empty();
+        let in_time = self.answer.give(Seen::files(files));
         let stay = if found && in_time { PROBE_LINGER } else { Duration::ZERO };
         // Not removed from in here: OLE is still using it.
         set_timer(self.hwnd, TIMER_PROBE, stay);

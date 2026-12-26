@@ -59,6 +59,8 @@ pub enum Injection {
     Drag(Action),
     /// Moves the cursor there.
     Place(i32, i32),
+    /// The same while this machine's mouse moves on, which is measured from there until `Thaw`.
+    PlaceHeld(i32, i32),
     /// Pins the cursor, which is there.
     Freeze(i32, i32),
 }
@@ -529,13 +531,18 @@ impl DragEngine {
         };
         // Not injected under the lock, which the hook takes. So a motion may come in between,
         // and this would undo it: then again.
+        let own = self.drag.lock().unwrap().own;
         let mut to = target();
         loop {
-            inject(Injection::Place(to.0, to.1));
+            inject(if own { Injection::PlaceHeld(to.0, to.1) } else { Injection::Place(to.0, to.1) });
             // Held over both, so that no move is left out between them.
             let mut d = self.drag.lock().unwrap();
             match target() {
                 now if now == to => {
+                    // Not before: moves are still added up. This injects nothing.
+                    if own {
+                        inject(Injection::Drag(Action::Thaw));
+                    }
                     d.placing = false;
                     return;
                 }
@@ -669,6 +676,7 @@ mod tests {
                         Injection::GiveUp(probe) => format!("give up {probe}"),
                         Injection::Drag(a) => format!("{a:?}"),
                         Injection::Place(x, y) => format!("Place {x},{y}"),
+                        Injection::PlaceHeld(x, y) => format!("PlaceHeld {x},{y}"),
                         Injection::Freeze(x, y) => format!("Freeze {x},{y}"),
                     };
                     log.lock().unwrap().push(name);
@@ -1043,17 +1051,17 @@ mod tests {
     fn files_pulled_back_are_dropped_where_this_machines_mouse_lets_go() {
         let mut r = Rig::new();
         r.pull(false, &[SourceReady]);
-        assert_eq!(r.log(), ["show 1", "Place 7,7", "Freeze 7,7", "Press"]);
+        assert_eq!(r.log(), ["show 1", "PlaceHeld 7,7", "Thaw", "Freeze 7,7", "Press"]);
         assert_eq!(r.mouse(moved(9, 9, 2, 2)), Some(true), "the window needs the cursor");
         assert_eq!(r.at(), (9, 9));
         r.engine.step(Began);
         assert_eq!(r.mouse(moved(8, 7, 1, 0)), Some(true), "not where the drag is yet");
-        assert_eq!(r.log(), ["Place 10,9"]);
+        assert_eq!(r.log(), ["PlaceHeld 10,9", "Thaw"]);
         assert_eq!(r.mouse(moved(60, 61, 1, 1)), Some(false), "the system moves the drag");
         assert_eq!(r.at(), (60, 61));
         r.engine.step(FilesReady);
         r.engine.let_go();
-        assert_eq!(r.log(), ["Place 60,61", "Lift"]);
+        assert_eq!(r.log(), ["PlaceHeld 60,61", "Thaw", "Lift"]);
         assert_eq!(r.mouse(moved(61, 61, 1, 0)), None, "over");
     }
 
@@ -1067,7 +1075,7 @@ mod tests {
         assert_eq!(r.mouse(moved(70, 70, 10, 9)), Some(true));
         assert_eq!(r.mouse(RawEvent::Scroll { sx: 0, sy: 1 }), Some(true));
         r.engine.step(FilesReady);
-        assert_eq!(r.log(), ["Place 60,61", "Freeze 60,61", "Thaw", "Lift"]);
+        assert_eq!(r.log(), ["PlaceHeld 60,61", "Thaw", "Freeze 60,61", "Thaw", "Lift"]);
         assert_eq!(r.at(), (60, 61));
     }
 
@@ -1084,7 +1092,10 @@ mod tests {
             [SourceReady, Began, FilesReady].iter().for_each(|&i| r.engine.step(i));
             let spot = if early { "7,7" } else { "10,7" };
             let log = r.log();
-            assert_eq!(log[log.len() - 4..], [&format!("Place {spot}"), &format!("Freeze {spot}"), "Thaw", "Lift"]);
+            assert_eq!(
+                log[log.len() - 5..],
+                [&format!("PlaceHeld {spot}"), "Thaw", &format!("Freeze {spot}"), "Thaw", "Lift"]
+            );
         }
     }
 
@@ -1100,7 +1111,7 @@ mod tests {
             assert!(log.contains(&"discard".into()), "{log:?}");
             // Whatever pinned the cursor is undone after it.
             let last = |what: &str| log.iter().rposition(|l| l.starts_with(what));
-            assert!(last("Thaw").max(last("Place")) > last("Freeze"), "{log:?}");
+            assert!(last("Thaw") > last("Freeze"), "{log:?}");
             assert_eq!(last("Lift").is_some(), !inputs.is_empty(), "{log:?}");
             assert!(last("Lift") >= last("Escape") && last("Escape").is_some() == last("Lift").is_some(), "{log:?}");
             assert!(!r.engine.busy() && r.cursor.lock().unwrap().hold.is_none());
@@ -1114,7 +1125,7 @@ mod tests {
         r.log();
         r.mouse(moved(60, 61, 1, 1));
         r.engine.disconnected();
-        assert_eq!(r.log(), ["discard", "Place 60,61", "Escape", "hide", "Lift"]);
+        assert_eq!(r.log(), ["discard", "PlaceHeld 60,61", "Thaw", "Escape", "hide", "Lift"]);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::clipboard::ClipSync;
 use crate::clipbundle::Bundle;
 use crate::dragstage::{self, Stage};
 use crate::dragstate::FILES_WAIT;
-use crate::dragui::{DragUi, Listing, UiEvent};
+use crate::dragui::{DragUi, Listing, Seen, UiEvent};
 use crate::filexfer::{ClipHooks, FileSync};
 use crate::ipc::{BatchResult, Event, FileDir};
 use crate::protocol::{is_file_id, BlobKind, DragItem, Msg, MAX_BATCH_FILES, MAX_FRAME};
@@ -110,6 +110,8 @@ pub enum Found {
     Nothing,
     Files(Dragged),
     Refused(Refused),
+    /// It could not be told: there may be files.
+    Unknown,
 }
 
 /// How long listing the dragged files may take (enough for a full batch), and then looking at
@@ -301,12 +303,14 @@ impl LocalShare {
             let _ = out.send(ShareOut::Drag(what));
         };
         // The reply comes on the UI's thread; listing the files and looking at them may take long.
-        self.ui.probe(Box::new(move |found| {
-            let Some(Listing { first, count, paths }) = found else {
-                return say(DragOut::Probed(number, Found::Nothing));
+        self.ui.probe(Box::new(move |seen| {
+            let Listing { first, count, paths } = match seen {
+                Seen::Files(listing) => listing,
+                Seen::Nothing => return say(DragOut::Probed(number, Found::Nothing)),
+                Seen::Unknown => return say(DragOut::Probed(number, Found::Unknown)),
             };
             let name = first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            // From here on the answer is never `Nothing`.
+            // From here on the answer is neither `Nothing` nor `Unknown`.
             say(DragOut::Dragging(number, name.clone()));
             let refuse = {
                 let (name, say) = (name.clone(), say.clone());
@@ -784,6 +788,9 @@ mod tests {
         let (s, rx) = share("share-drag-probe-nothing", true);
         s.send(ShareCmd::DragProbe(2));
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(2, Found::Nothing)));
+        let (s, rx) = share_with("share-unsure", false, Arc::new(FakeUi { unsure: true, ..FakeUi::default() }));
+        s.send(ShareCmd::DragProbe(3));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(3, Found::Unknown)));
     }
 
     #[test]

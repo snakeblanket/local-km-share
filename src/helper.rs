@@ -245,7 +245,7 @@ impl Share for RemoteShare {
                 s.not_connected(FileDir::Send, Open { name: file_name(&paths), folder, count: 0 })
             }
             ShareCmd::Peer(m) => s.refuse(&m),
-            ShareCmd::DragProbe(number) => s.drag(DragOut::Probed(number, Found::Nothing)),
+            ShareCmd::DragProbe(number) => s.drag(DragOut::Probed(number, Found::Unknown)),
             ShareCmd::DragShow { .. } => s.drag(DragOut::Files { ok: false }),
             // The peer has the `DragStart`: its files will not come.
             ShareCmd::DragSend { .. } => {
@@ -658,10 +658,10 @@ mod tests {
     }
 
     #[test]
-    fn without_a_helper_a_probe_finds_nothing() {
+    fn without_a_helper_a_probe_cannot_tell() {
         let (s, rx) = remote();
         s.send(ShareCmd::DragProbe(4));
-        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(4, Found::Nothing)));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(4, Found::Unknown)));
         s.send(ShareCmd::DragShow { items: vec![] });
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Files { ok: false }));
         s.send(ShareCmd::Link(Some(3)));
