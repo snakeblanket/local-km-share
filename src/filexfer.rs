@@ -450,6 +450,9 @@ impl Worker {
             // The other side would paste or drop a copy with a hole in it and think it was whole.
             return fail(self, "unreadable");
         }
+        if drag && scan.unreadable_entries > 0 {
+            return fail(self, "unreadable"); // one missing file means no drop
+        }
         if scan.skipped_links > 0 {
             info!("file transfer: {} symbolic link(s) not sent", scan.skipped_links);
         }
@@ -2581,6 +2584,24 @@ mod tests {
         let first = msg(&d.link);
         std::fs::set_permissions(d.dir.join("f/locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(first, Msg::DragCancel, "no offer");
+        assert_eq!(drag_cancels(&d.link), 0);
+        rm(&[&d.dir]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drag_with_entries_that_cannot_be_examined_is_cancelled() {
+        use std::os::unix::fs::PermissionsExt;
+        // Names can be listed but not looked up: read without execute.
+        let d = dragging("fx-drag-noexec", OFFER_REPLY, |d| {
+            write_file(d, "f/a.txt", 1);
+            std::fs::set_permissions(d.join("f"), std::fs::Permissions::from_mode(0o600)).unwrap();
+            vec![d.join("f")]
+        });
+        let first = msg(&d.link);
+        std::fs::set_permissions(d.dir.join("f"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(first, Msg::DragCancel, "no offer");
+        assert_eq!(final_batch(&d.rx, 3).6, BatchResult::Failed { reason: "unreadable".into() });
         assert_eq!(drag_cancels(&d.link), 0);
         rm(&[&d.dir]);
     }

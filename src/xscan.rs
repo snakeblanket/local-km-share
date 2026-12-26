@@ -32,6 +32,8 @@ pub struct Scan {
     pub skipped_links: u32,
     /// Folders that could not be listed (what is in them is not sent).
     pub unreadable_dirs: u32,
+    /// Entries of a folder that could not be read or examined (they are not sent).
+    pub unreadable_entries: u32,
     /// Folders walked below the root, and the bytes of the empty-folder paths so far.
     dirs_seen: usize,
     dir_bytes: usize,
@@ -85,6 +87,7 @@ pub fn scan_with(paths: &[PathBuf], folder: bool, lim: Limits) -> Result<Scan, S
         total: 0,
         skipped_links: 0,
         unreadable_dirs: 0,
+        unreadable_entries: 0,
         dirs_seen: 0,
         dir_bytes: 0,
     };
@@ -127,6 +130,7 @@ pub fn scan_clip_with(paths: &[PathBuf], lim: Limits) -> Result<Scan, ScanError>
         total: 0,
         skipped_links: 0,
         unreadable_dirs: 0,
+        unreadable_entries: 0,
         dirs_seen: 0,
         dir_bytes: 0,
     };
@@ -226,9 +230,16 @@ fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Scan, lim: &Limits) -> Re
         return Ok(());
     };
     let mut any = false; // something below it is sent: it is not an empty folder
-    for e in entries.flatten() {
+    for e in entries {
+        let Ok(e) = e else {
+            out.unreadable_entries += 1;
+            continue;
+        };
         let name = e.file_name().to_string_lossy().into_owned();
-        let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
+            out.unreadable_entries += 1;
+            continue;
+        };
         let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
         if meta.file_type().is_symlink() {
             out.skipped_links += 1;
