@@ -5,7 +5,7 @@
 //! before anything is offered to the other machine.
 
 use crate::protocol::{
-    MAX_BATCH_BYTES, MAX_BATCH_DIRS, MAX_BATCH_DIRS_TOTAL, MAX_BATCH_FILES, MAX_FILE, MAX_OFFER_DIR_BYTES,
+    DragItem, MAX_BATCH_BYTES, MAX_BATCH_DIRS, MAX_BATCH_DIRS_TOTAL, MAX_BATCH_FILES, MAX_FILE, MAX_OFFER_DIR_BYTES,
     MAX_PATH_DEPTH,
 };
 use crate::xfile::is_junk;
@@ -130,23 +130,14 @@ pub fn scan_clip_with(paths: &[PathBuf], lim: Limits) -> Result<Scan, ScanError>
         dirs_seen: 0,
         dir_bytes: 0,
     };
-    let mut used: Vec<String> = Vec::new();
-    for p in paths {
-        let meta = std::fs::symlink_metadata(p).map_err(|_| ScanError::Unreadable)?;
-        if meta.file_type().is_symlink() {
-            out.skipped_links += 1;
-            continue;
-        }
-        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(ScanError::Unreadable)?;
-        let name = unique_name(&name, &used);
-        used.push(name.to_lowercase());
-        if meta.is_dir() {
+    let (top, skipped_links) = top_level(paths)?;
+    out.skipped_links = skipped_links;
+    for t in top {
+        if t.meta.is_dir() {
             out.dirs_seen += 1;
-            walk(p, &name, 1, &mut out, &lim)?;
-        } else if meta.is_file() {
-            add(&mut out, p.clone(), name, meta.len(), &lim)?;
+            walk(t.path, &t.name, 1, &mut out, &lim)?;
         } else {
-            return Err(ScanError::Unreadable);
+            add(&mut out, t.path.to_path_buf(), t.name, t.meta.len(), &lim)?;
         }
     }
     if out.items.is_empty() && out.empty_dirs.is_empty() {
@@ -155,6 +146,46 @@ pub fn scan_clip_with(paths: &[PathBuf], lim: Limits) -> Result<Scan, ScanError>
     out.items.sort_by(|a, b| a.rel.cmp(&b.rel));
     out.empty_dirs.sort();
     Ok(out)
+}
+
+/// The top-level files and folders of a drag, under the names `scan_clip` gives them. No file
+/// is opened and no folder is listed.
+#[allow(dead_code)] // used from the drag's sending side on
+pub fn drag_items(paths: &[PathBuf]) -> Result<Vec<DragItem>, ScanError> {
+    let (top, _) = top_level(paths)?;
+    if top.is_empty() {
+        return Err(ScanError::Unreadable);
+    }
+    Ok(top.into_iter().map(|t| DragItem { dir: t.meta.is_dir(), name: t.name }).collect())
+}
+
+/// One of the paths of a copied or dragged list.
+struct TopLevel<'a> {
+    path: &'a Path,
+    name: String,
+    meta: std::fs::Metadata,
+}
+
+/// The files and folders of `paths` under names that do not repeat, and the number of symbolic
+/// links left out.
+fn top_level(paths: &[PathBuf]) -> Result<(Vec<TopLevel<'_>>, u32), ScanError> {
+    let (mut out, mut links) = (Vec::new(), 0);
+    let mut used: Vec<String> = Vec::new();
+    for p in paths {
+        let meta = std::fs::symlink_metadata(p).map_err(|_| ScanError::Unreadable)?;
+        if meta.file_type().is_symlink() {
+            links += 1;
+            continue;
+        }
+        if !meta.is_dir() && !meta.is_file() {
+            return Err(ScanError::Unreadable);
+        }
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(ScanError::Unreadable)?;
+        let name = unique_name(&name, &used);
+        used.push(name.to_lowercase());
+        out.push(TopLevel { path: p, name, meta });
+    }
+    Ok((out, links))
 }
 
 /// `name`, or `stem (n).ext` for the first n that is not in `used` (lower case).
@@ -473,6 +504,40 @@ mod tests {
         assert_eq!(scan_with(&[d.join("f")], true, lim), Err(ScanError::TooMany), "a/b/c.txt is 3 deep");
         let lim = Limits { depth: 3, ..Limits::default() };
         assert!(scan_with(&[d.join("f")], true, lim).is_ok());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn drag_items_match_the_scan() {
+        let d = test_dir("drag-items");
+        let (a, b) = (put(&d, "x/a.txt", 1), put(&d, "y/a.txt", 2));
+        fs::create_dir_all(d.join("x/d")).unwrap(); // empty: it must still be one of the names
+        let paths = [a, b, d.join("x/d")];
+        let items = drag_items(&paths).unwrap();
+        let got: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.dir)).collect();
+        assert_eq!(got, [("a.txt", false), ("a (1).txt", false), ("d", true)]);
+        let s = scan_clip(&paths).unwrap();
+        let scanned: std::collections::BTreeSet<&str> = s
+            .items
+            .iter()
+            .map(|i| i.rel.as_str())
+            .chain(s.empty_dirs.iter().map(String::as_str))
+            .map(|r| r.split('/').next().unwrap())
+            .collect();
+        assert_eq!(scanned, items.iter().map(|i| i.name.as_str()).collect());
+        assert_eq!(drag_items(&[d.join("nope")]), Err(ScanError::Unreadable));
+        assert_eq!(drag_items(&[]), Err(ScanError::Unreadable));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drag_items_leave_out_a_top_level_link() {
+        let d = test_dir("drag-items-link");
+        let a = put(&d, "a.txt", 1);
+        std::os::unix::fs::symlink(&a, d.join("ln")).unwrap();
+        assert_eq!(drag_items(&[d.join("ln"), a]).unwrap(), [DragItem { name: "a.txt".into(), dir: false }]);
+        assert_eq!(drag_items(&[d.join("ln")]), Err(ScanError::Unreadable));
         let _ = fs::remove_dir_all(d);
     }
 }
