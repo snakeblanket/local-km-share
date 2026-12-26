@@ -8,7 +8,7 @@ use crate::dragstage::{self, Stage};
 use crate::dragui::{DragUi, UiEvent};
 use crate::filexfer::{ClipHooks, FileSync};
 use crate::ipc::Event;
-use crate::protocol::{is_file_id, BlobKind, DragItem, Msg};
+use crate::protocol::{is_file_id, BlobKind, DragItem, Msg, MAX_BATCH_FILES};
 use log::warn;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -207,38 +207,59 @@ impl LocalShare {
 
     fn probe(&self) {
         let out = self.out.clone();
+        // The reply comes on the UI's thread, and looking at the files may take long.
         self.ui.probe(Box::new(move |found| {
-            let found = found.map(|paths| {
-                let entry = |p: PathBuf| {
-                    // Not through a link: `xscan::drag_items` leaves links out.
-                    let dir = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
-                    (p.to_string_lossy().into_owned(), dir)
-                };
-                paths.into_iter().map(entry).collect()
+            let answer = out.clone();
+            let spawned = thread::Builder::new().name("drag-probe".into()).spawn(move || {
+                let found = found.map(|paths| {
+                    let entry = |p: PathBuf| {
+                        // Not through a link: `xscan::drag_items` leaves links out.
+                        let dir = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
+                        (p.to_string_lossy().into_owned(), dir)
+                    };
+                    paths.into_iter().map(entry).collect()
+                });
+                let _ = answer.send(ShareOut::Drag(DragOut::Probed(found)));
             });
-            let _ = out.send(ShareOut::Drag(DragOut::Probed(found)));
+            if let Err(e) = spawned {
+                warn!("dragged files are left behind: {e}");
+                let _ = out.send(ShareOut::Drag(DragOut::Probed(None)));
+            }
         }));
     }
 
-    fn drag_show(&self, items: &[DragItem]) {
+    /// The stage is made and the window shown on the file worker: `send` may not touch the disk,
+    /// and the stage must be expected before the drag's offer reaches that worker.
+    fn drag_show(&self, items: Vec<DragItem>) {
         let mine = self.next_window();
-        let stage = match Stage::create(&self.drag_dir, items) {
-            Ok(stage) => Some(stage),
-            Err(e) => {
-                warn!("dragged files cannot be staged: {e}");
-                None
-            }
+        let Some(events) = self.window_events(mine) else {
+            self.files.expect_drag(|| None);
+            self.files.drop_drag();
+            let _ = self.out.send(ShareOut::Drag(DragOut::Files { ok: false }));
+            return;
         };
-        let placeholders = stage.as_ref().map(Stage::items);
+        let (ui, window, out, base) = (self.ui.clone(), self.window.clone(), self.out.clone(), self.drag_dir.clone());
         // Also without a stage: a later `drop_drag` must not reach the drag before this one.
-        self.files.expect_drag(stage);
-        let shown = placeholders.and_then(|items| Some((items, self.window_events(mine)?)));
-        match shown {
-            Some((items, events)) => self.ui.show(items, events),
-            None => {
-                let _ = self.out.send(ShareOut::Drag(DragOut::Files { ok: false }));
+        self.files.expect_drag(move || {
+            let stage = if items.len() > MAX_BATCH_FILES {
+                warn!("{} dragged items are too many to stage", items.len());
+                None
+            } else {
+                Stage::create(&base, &items).inspect_err(|e| warn!("dragged files cannot be staged: {e}")).ok()
+            };
+            // Held so that a window ended meanwhile is not shown, and one shown now is still
+            // ended by a later `DragHide`.
+            let current = window.lock().unwrap();
+            if *current == mine {
+                match &stage {
+                    Some(stage) => ui.show(stage.items(), events),
+                    None => {
+                        let _ = out.send(ShareOut::Drag(DragOut::Files { ok: false }));
+                    }
+                }
             }
-        }
+            stage
+        });
     }
 
     /// What window number `mine` says goes to the engine, until the window is ended.
@@ -319,7 +340,7 @@ impl Share for LocalShare {
                     self.files.send_drag(paths.into_iter().map(PathBuf::from).collect(), link);
                 }
             }
-            ShareCmd::DragShow { items } => self.drag_show(&items),
+            ShareCmd::DragShow { items } => self.drag_show(items),
             ShareCmd::DragHide => {
                 self.next_window();
                 self.ui.cancel();
@@ -371,10 +392,10 @@ fn route(m: &Msg) -> Route {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dragui::fake::FakeUi;
+    use crate::dragui::fake::{FakeUi, Shown};
     use crate::dragui::UiEvent;
     use crate::ipc::{BatchResult, Event};
-    use crate::protocol::{BlobKind, Msg};
+    use crate::protocol::{BlobKind, Msg, MAX_BATCH_FILES};
     use crate::xfile::test_dir;
     use std::sync::mpsc::{self, Receiver};
     use std::time::Duration;
@@ -443,9 +464,69 @@ mod tests {
         ShareCmd::DragShow { items: vec![item("a.txt", false), item("d", true)] }
     }
 
-    /// The event sender of the `n`th window shown.
+    /// The items and event sender of the `n`th window shown, once it is.
+    fn shown(ui: &FakeUi, n: usize) -> Shown {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(shown) = ui.shown.lock().unwrap().get(n) {
+                return shown.clone();
+            }
+            assert!(std::time::Instant::now() < end, "window {n} was not shown");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn window(ui: &FakeUi, n: usize) -> Sender<UiEvent> {
-        ui.shown.lock().unwrap()[n].1.clone()
+        shown(ui, n).1
+    }
+
+    /// Keeps the file worker busy until the returned sender is used or dropped.
+    fn stall(s: &LocalShare) -> Sender<()> {
+        let (tx, rx) = mpsc::channel::<()>();
+        s.files.expect_drag(move || {
+            let _ = rx.recv();
+            None
+        });
+        tx
+    }
+
+    #[test]
+    fn staging_runs_on_the_file_worker() {
+        let ui = Arc::new(FakeUi::default());
+        let (s, _rx) = share_with("share-drag-worker", true, ui.clone());
+        let release = stall(&s);
+        s.send(drag_show());
+        assert!(!s.drag_dir.exists(), "send does no file work");
+        drop(release);
+        shown(&ui, 0);
+        assert_eq!(*ui.shown_on.lock().unwrap(), ["filexfer"]);
+    }
+
+    #[test]
+    fn a_window_superseded_while_staging_is_not_shown() {
+        for (i, items) in [vec![], vec![DragItem { name: "a".into(), dir: false }]].into_iter().enumerate() {
+            let ui = Arc::new(FakeUi::default());
+            let (s, rx) = share_with(&format!("share-drag-overtaken-{i}"), true, ui.clone());
+            let release = stall(&s);
+            s.send(ShareCmd::DragShow { items });
+            s.send(ShareCmd::DragHide);
+            drop(release);
+            s.send(drag_show());
+            shown(&ui, 0);
+            assert_eq!(*ui.calls.lock().unwrap(), ["cancel", "show"]);
+            assert!(quiet(&rx), "nor does the old one fail the new one");
+        }
+    }
+
+    #[test]
+    fn too_many_dragged_items_are_not_staged() {
+        let ui = Arc::new(FakeUi::default());
+        let (s, rx) = share_with("share-drag-too-many", true, ui.clone());
+        let item = |n| DragItem { name: format!("{n}"), dir: false };
+        s.send(ShareCmd::DragShow { items: (0..=MAX_BATCH_FILES).map(item).collect() });
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Files { ok: false }));
+        assert!(!s.drag_dir.exists());
+        assert!(ui.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -453,7 +534,7 @@ mod tests {
         let ui = Arc::new(FakeUi::default());
         let (s, rx) = share_with("share-drag-show", true, ui.clone());
         s.send(drag_show());
-        let items = ui.shown.lock().unwrap()[0].0.clone();
+        let items = shown(&ui, 0).0;
         let [(file, false), (folder, true)] = &items[..] else { panic!("{items:?}") };
         assert_eq!(std::fs::metadata(file).unwrap().len(), 0);
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);

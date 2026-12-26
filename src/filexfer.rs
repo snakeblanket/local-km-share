@@ -46,8 +46,8 @@ enum Cmd {
     },
     /// Where the clipboard worker wants to hear about clipboard file lists.
     Hooks(ClipHooks),
-    /// The next drag offer goes into this stage.
-    ExpectDrag(Option<Stage>),
+    /// The next drag offer goes into the stage this makes.
+    ExpectDrag(MakeStage),
     /// Cancel the drag being received and remove its stage.
     DropDrag,
     DragHook(DragHook),
@@ -78,6 +78,9 @@ pub struct ClipHooks {
 
 /// Told how the drag being received ended: `true` once its files are in the stage.
 pub type DragHook = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// Makes the stage of a drag (`None`: it cannot), on the worker thread.
+type MakeStage = Box<dyn FnOnce() -> Option<Stage> + Send>;
 
 /// Failures of a clipboard send that the next handover should try again.
 fn worth_retrying(reason: &str) -> bool {
@@ -164,11 +167,13 @@ impl FileSync {
         let _ = self.tx.send(Cmd::Hooks(hooks));
     }
 
-    /// A new drag began: the next drag offer is received into `stage` (`None`: none could be
-    /// made). An older drag still waiting or being received is cancelled without a word to the
-    /// drag hook, and a filled stage is no longer `drop_drag`'s to remove.
-    pub fn expect_drag(&self, stage: Option<Stage>) {
-        let _ = self.tx.send(Cmd::ExpectDrag(stage));
+    /// A new drag began: the next drag offer is received into the stage `make` returns (`None`:
+    /// none could be made). `make` runs on the worker, so it may touch the disk, and before any
+    /// offer passed in after this call. An older drag still waiting or being received is
+    /// cancelled without a word to the drag hook, and a filled stage is no longer `drop_drag`'s
+    /// to remove.
+    pub fn expect_drag(&self, make: impl FnOnce() -> Option<Stage> + Send + 'static) {
+        let _ = self.tx.send(Cmd::ExpectDrag(Box::new(make)));
     }
 
     /// Cancels the drag being received and removes its stage, also one already filled (the
@@ -425,10 +430,10 @@ impl Worker {
                 self.start_send(paths, folder, link, paused, clip, drag)
             }
             Cmd::Hooks(h) => self.hooks = Some(h),
-            Cmd::ExpectDrag(stage) => {
+            Cmd::ExpectDrag(make) => {
                 self.filled = None; // the drop it was for is over: left to the cleanup by age
                 self.cancel_drag_recv();
-                if let Some(old) = std::mem::replace(&mut self.expected, stage) {
+                if let Some(old) = std::mem::replace(&mut self.expected, make()) {
                     old.discard();
                 }
             }
@@ -2712,7 +2717,7 @@ mod tests {
             }
         });
         let (s, _, base) = stage("fx-drag-arrive-stage", &[drag_item("a.txt", false)]);
-        p.b.expect_drag(Some(s));
+        p.b.expect_drag(move || Some(s));
         p.a.send_drag(vec![write_file(&da, "a.txt", 3)], link);
         let sent = final_batch(&p.ra, 10);
         assert!(matches!(sent.6, BatchResult::Done { .. }));
@@ -2895,7 +2900,7 @@ mod tests {
         let p = connected(&da, &db);
         let (s, paths, base) = stage("fx-dr-pair-stage", &[drag_item("a.txt", false)]);
         let done = drag_hook(&p.b);
-        p.b.expect_drag(Some(s));
+        p.b.expect_drag(move || Some(s));
         p.a.send_drag(vec![write_file(&da, "a.txt", 3)], p.a_to_b.clone());
         assert!(reported(&done));
         assert_eq!(std::fs::read(&paths[0]).unwrap(), [0, 1, 2]);
@@ -2911,7 +2916,7 @@ mod tests {
         let r = receiver("fx-dr-empty");
         let (s, paths, base) = stage("fx-dr-empty-stage", &[drag_item("e", false), drag_item("d", true)]);
         let done = drag_hook(&r.fs);
-        r.fs.expect_drag(Some(s));
+        r.fs.expect_drag(move || Some(s));
         assert_eq!(r.offer_drag(1, 1, 0, &["d/sub"]), (true, None));
         r.file(1, 1, "e", b"");
         assert!(not_reported(&done), "not before FilesDone");
@@ -2928,7 +2933,7 @@ mod tests {
             let r = receiver("fx-dr-lost");
             let (s, _, base) = stage("fx-dr-lost-stage", &[drag_item("a", false)]);
             let done = drag_hook(&r.fs);
-            r.fs.expect_drag(Some(s));
+            r.fs.expect_drag(move || Some(s));
             assert!(r.offer_drag(1, 1, 3, &[]).0);
             r.done(1, sent, failed);
             assert!(!reported(&done));
@@ -2945,7 +2950,7 @@ mod tests {
         let r = receiver("fx-dr-nofill");
         let (s, _, base) = stage("fx-dr-nofill-stage", &[drag_item("a", false)]);
         let done = drag_hook(&r.fs);
-        r.fs.expect_drag(Some(s));
+        r.fs.expect_drag(move || Some(s));
         assert!(r.offer_drag(1, 1, 1, &[]).0);
         r.file(1, 1, "other", b"x");
         r.done(1, 1, 0);
@@ -2971,7 +2976,7 @@ mod tests {
             let r = receiver("fx-dr-refused");
             let (s, _, base) = stage("fx-dr-refused-stage", &[drag_item("a", false)]);
             let done = drag_hook(&r.fs);
-            r.fs.expect_drag(Some(s));
+            r.fs.expect_drag(move || Some(s));
             assert_eq!(r.offer_drag(1, count, 1, &[dirs]), (false, Some(reason.into())));
             assert!(!reported(&done));
             assert!(empty(&base));
@@ -2986,8 +2991,8 @@ mod tests {
         let (old, _, old_base) = stage("fx-dr-newer-old", &[drag_item("a", false)]);
         let (new, paths, new_base) = stage("fx-dr-newer-new", &[drag_item("b", false)]);
         let done = drag_hook(&r.fs);
-        r.fs.expect_drag(Some(old));
-        r.fs.expect_drag(Some(new));
+        r.fs.expect_drag(move || Some(old));
+        r.fs.expect_drag(move || Some(new));
         assert!(r.offer(1, Some("f"), 0, 0, &[]).0, "an ordinary batch does not use the stage");
         r.done(1, 0, 0);
         assert!(empty(&old_base));
@@ -3005,7 +3010,7 @@ mod tests {
         let r = receiver("fx-dr-drop");
         let (s, _, base) = stage("fx-dr-drop-stage", &[drag_item("a", false)]);
         let done = drag_hook(&r.fs);
-        r.fs.expect_drag(Some(s));
+        r.fs.expect_drag(move || Some(s));
         assert!(r.offer_drag(1, 1, 50, &[]).0);
         r.start(1, 1, "a", 50);
         r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 1, data: vec![1; 10] }, r.reply.clone());
@@ -3027,7 +3032,7 @@ mod tests {
 
         // A stage no offer has come for yet.
         let (s, _, waiting) = stage("fx-dr-drop-waiting", &[drag_item("a", false)]);
-        r.fs.expect_drag(Some(s));
+        r.fs.expect_drag(move || Some(s));
         r.fs.drop_drag();
         assert_eq!(r.offer_drag(2, 1, 1, &[]), (false, Some("invalid".into())));
         assert!(empty(&waiting));
@@ -3041,7 +3046,7 @@ mod tests {
             let r = receiver("fx-dr-filled");
             let (s, paths, base) = stage("fx-dr-filled-stage", &[drag_item("a", false)]);
             let done = drag_hook(&r.fs);
-            r.fs.expect_drag(Some(s));
+            r.fs.expect_drag(move || Some(s));
             assert!(r.offer_drag(1, 1, 1, &[]).0);
             r.file(1, 1, "a", b"x");
             r.done(1, 1, 0);
@@ -3050,7 +3055,7 @@ mod tests {
             match end {
                 "abort" => r.fs.abort("paused"),
                 "next" => {
-                    r.fs.expect_drag(Some(next));
+                    r.fs.expect_drag(move || Some(next));
                     r.fs.drop_drag();
                 }
                 _ => r.fs.drop_drag(),
@@ -3068,7 +3073,7 @@ mod tests {
             let r = receiver("fx-dr-abort");
             let (s, _, base) = stage("fx-dr-abort-stage", &[drag_item("a", false)]);
             let done = drag_hook(&r.fs);
-            r.fs.expect_drag(Some(s));
+            r.fs.expect_drag(move || Some(s));
             if offered {
                 assert!(r.offer_drag(1, 1, 50, &[]).0);
                 r.start(1, 1, "a", 50);
@@ -3087,13 +3092,13 @@ mod tests {
         let (s, paths, base) = stage("fx-dr-nocreate-stage", &[drag_item("a", false)]);
         let (waiting, _, waiting_base) = stage("fx-dr-nocreate-waiting", &[drag_item("b", false)]);
         let done = drag_hook(&r.fs);
-        r.fs.expect_drag(Some(s));
+        r.fs.expect_drag(move || Some(s));
         assert!(r.offer_drag(1, 1, 1, &[]).0);
         r.file(1, 1, "a", b"x");
         r.done(1, 1, 0);
         assert!(reported(&done));
-        r.fs.expect_drag(Some(waiting));
-        r.fs.expect_drag(None);
+        r.fs.expect_drag(move || Some(waiting));
+        r.fs.expect_drag(move || None);
         r.fs.drop_drag();
         assert_eq!(r.offer_drag(2, 1, 1, &[]), (false, Some("invalid".into())));
         assert_eq!(std::fs::read(&paths[0]).unwrap(), b"x");
@@ -3109,10 +3114,10 @@ mod tests {
             let (old, _, old_base) = stage("fx-dr-overtake-old", &[drag_item("a", false)]);
             let (new, paths, new_base) = stage("fx-dr-overtake-new", &[drag_item("b", false)]);
             let done = drag_hook(&r.fs);
-            r.fs.expect_drag(Some(old));
+            r.fs.expect_drag(move || Some(old));
             assert!(r.offer_drag(1, 1, 1, &[]).0);
             r.file(1, 1, "a", b"x");
-            r.fs.expect_drag(with_stage.then_some(new));
+            r.fs.expect_drag(move || with_stage.then_some(new));
             r.done(1, 1, 0); // too late: the old batch is gone
             let cancel = Msg::FilesCancel { batch: 1, reason: Some("cancelled".into()) };
             assert_eq!(msg(&r.replies), cancel);

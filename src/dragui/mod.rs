@@ -22,7 +22,8 @@ pub trait DragUi: Send + Sync {
     fn arm(&self);
     /// What is being dragged: `reply` is called within 150 ms.
     fn probe(&self, reply: Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>);
-    /// A window at the cursor from which to drag `items` (path, is a folder).
+    /// A window at the cursor from which to drag `items` (path, is a folder). It replaces any
+    /// window still up.
     fn show(&self, items: Vec<(PathBuf, bool)>, events: Sender<UiEvent>);
     /// Removes the window.
     fn cancel(&self);
@@ -54,6 +55,8 @@ pub mod fake {
         pub dragged: Option<Vec<PathBuf>>,
         pub calls: Mutex<Vec<&'static str>>,
         pub shown: Mutex<Vec<Shown>>,
+        /// The thread of each `show`.
+        pub shown_on: Mutex<Vec<String>>,
     }
 
     impl DragUi for FakeUi {
@@ -66,6 +69,7 @@ pub mod fake {
         }
         fn show(&self, items: Vec<(PathBuf, bool)>, events: Sender<UiEvent>) {
             self.calls.lock().unwrap().push("show");
+            self.shown_on.lock().unwrap().push(std::thread::current().name().unwrap_or_default().into());
             self.shown.lock().unwrap().push((items, events));
         }
         fn cancel(&self) {

@@ -113,6 +113,8 @@ struct State {
     enabled: Option<bool>,
     side: Option<bool>,
     link: Option<Option<u64>>,
+    /// The helper was given a drag to send and has not yet offered or cancelled it.
+    dragging: bool,
     /// Ids of the batches offered over the current link, either way, and not yet over.
     offered: BTreeSet<u32>,
     /// The batch under way, which has had no outcome yet.
@@ -137,6 +139,7 @@ impl RemoteShare {
             enabled: None,
             side: None,
             link: None,
+            dragging: false,
             offered: BTreeSet::new(),
             sending: None,
             receiving: None,
@@ -195,6 +198,7 @@ impl Share for RemoteShare {
             ShareCmd::Link(link) => {
                 if s.link.flatten() != *link {
                     s.offered.clear();
+                    s.dragging = false;
                 }
                 s.link = Some(*link);
             }
@@ -208,12 +212,14 @@ impl Share for RemoteShare {
             }
             _ => None,
         };
+        let drag = matches!(cmd, ShareCmd::DragSend { .. }) && s.link.flatten().is_some();
         let cmd = match &s.helper {
             Some(helper) => match helper.send(cmd) {
                 Ok(()) => {
                     if let Some(open) = sent {
                         s.sending.get_or_insert(open);
                     }
+                    s.dragging |= drag;
                     return;
                 }
                 Err(SendError(cmd)) => cmd,
@@ -290,6 +296,9 @@ impl State {
             WireOut::Drag(d) => ShareOut::Drag(d),
             WireOut::ToPeer(link, m) => {
                 if self.link.flatten() == Some(link) {
+                    if matches!(m, Msg::FilesOffer { drag: true, .. } | Msg::DragCancel) {
+                        self.dragging = false;
+                    }
                     self.track(&m);
                 }
                 ShareOut::ToPeer(link, m)
@@ -341,7 +350,12 @@ impl State {
         self.conn += 1;
         self.helper = None;
         let offered = std::mem::take(&mut self.offered);
+        let dragging = std::mem::take(&mut self.dragging);
         if let Some(link) = self.link.flatten() {
+            // The peer has the `DragStart` and no offer: nothing else would end its wait.
+            if dragging {
+                let _ = self.out.send(ShareOut::ToPeer(link, Msg::DragCancel));
+            }
             for batch in offered {
                 let cancel = Msg::FilesCancel { batch, reason: Some("not_connected".into()) };
                 let _ = self.out.send(ShareOut::ToPeer(link, cancel));
@@ -644,6 +658,47 @@ mod tests {
         // Nothing to stage.
         s.send(ShareCmd::DragShow { items: vec![] });
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Files { ok: false }));
+    }
+
+    fn drag_send() -> ShareCmd {
+        ShareCmd::DragSend { paths: vec!["/a".into()], paused: false }
+    }
+
+    #[test]
+    fn helper_death_before_the_drag_offer_cancels_the_drag() {
+        let (s, rx) = remote();
+        s.send(ShareCmd::Link(Some(4)));
+        let (r, w) = attach(&s);
+        s.send(drag_send());
+        drop((r, w));
+        assert_eq!(next(&rx), ShareOut::ToPeer(4, Msg::DragCancel));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn a_drag_answered_by_the_helper_is_not_cancelled_again() {
+        let drag_offer =
+            Msg::FilesOffer { batch: 1, root: None, count: 1, total: 1, empty_dirs: vec![], clip: false, drag: true };
+        for answer in [drag_offer, Msg::DragCancel] {
+            let (s, rx) = remote();
+            s.send(ShareCmd::Link(Some(4)));
+            let (r, mut w) = attach(&s);
+            s.send(drag_send());
+            write_frame(&mut w, &WireOut::ToPeer(4, answer.clone())).unwrap();
+            next(&rx);
+            drop((r, w));
+            while let Ok(out) = rx.recv_timeout(Duration::from_millis(300)) {
+                assert_ne!(out, ShareOut::ToPeer(4, Msg::DragCancel), "after {answer:?}");
+            }
+        }
+        // Nor does the next link hear of the drag of the one before.
+        let (s, rx) = remote();
+        s.send(ShareCmd::Link(Some(4)));
+        let (r, w) = attach(&s);
+        s.send(drag_send());
+        s.send(ShareCmd::Link(Some(5)));
+        drop((r, w));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
     }
 
     #[test]
