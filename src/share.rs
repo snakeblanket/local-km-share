@@ -4,10 +4,11 @@
 
 use crate::clipboard::ClipSync;
 use crate::clipbundle::Bundle;
-use crate::dragstage;
+use crate::dragstage::{self, Stage};
+use crate::dragui::{DragUi, UiEvent};
 use crate::filexfer::{ClipHooks, FileSync};
 use crate::ipc::Event;
-use crate::protocol::{is_file_id, BlobKind, Msg};
+use crate::protocol::{is_file_id, BlobKind, DragItem, Msg};
 use log::warn;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -39,6 +40,35 @@ pub enum ShareCmd {
     SendFiles { paths: Vec<String>, folder: bool, paused: bool },
     /// The user cancels the file batches in progress.
     CancelFiles,
+    /// The left button went down here (`DragUi::arm`).
+    DragArm,
+    /// Is something being dragged here? Answered with `DragOut::Probed`.
+    DragProbe,
+    /// The files of the drag taken over to the other machine (see `FileSync::send_drag`).
+    DragSend { paths: Vec<String>, paused: bool },
+    /// The other machine drags these over: stage them and show the drag window.
+    DragShow { items: Vec<DragItem> },
+    /// Remove the drag window.
+    DragHide,
+    /// The dragged files are not wanted: stop receiving them and remove them.
+    DragDiscard,
+}
+
+/// What the sharing says about a drag.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum DragOut {
+    /// The dragged paths, and whether each is a folder; `None`: nothing is dragged.
+    Probed(Option<Vec<(String, bool)>>),
+    /// The drag window is under the cursor.
+    Ready,
+    Began,
+    Ended {
+        dropped: bool,
+    },
+    /// The dragged files are in their placeholders, or will not be.
+    Files {
+        ok: bool,
+    },
 }
 
 /// Sharing -> engine. Across processes it travels as `helper::WireOut`.
@@ -48,6 +78,8 @@ pub enum ShareOut {
     ToPeer(u64, Msg),
     /// For the GUI.
     Event(Event),
+    /// For the engine.
+    Drag(DragOut),
 }
 
 pub trait Share: Send + Sync {
@@ -65,10 +97,15 @@ pub struct LocalShare {
     /// Bumped whenever the link changes, so that what is still queued for an old link is not
     /// sent over a new one.
     epoch: Arc<AtomicU64>,
+    ui: Arc<dyn DragUi>,
+    /// Where dragged files are staged.
+    drag_dir: PathBuf,
+    /// Bumped by whatever ends the drag window shown: what it says afterwards is dropped.
+    window: Arc<Mutex<u64>>,
 }
 
 impl LocalShare {
-    pub fn new(clipboard_on: bool, out: Sender<ShareOut>) -> LocalShare {
+    pub fn new(clipboard_on: bool, out: Sender<ShareOut>, ui: Arc<dyn DragUi>) -> LocalShare {
         // Here and not where the engine starts: this is always the user's own process, never
         // the SYSTEM engine of the Windows service. In the background, as it may take a while.
         let cleaned = thread::Builder::new().name("drag-clean".into()).spawn(|| {
@@ -77,7 +114,7 @@ impl LocalShare {
         if let Err(e) = cleaned {
             warn!("old dragged files are kept: {e}");
         }
-        LocalShare::build(clipboard_on, out, FileSync::new)
+        LocalShare::build(clipboard_on, out, FileSync::new, ui, dragstage::base_dir())
     }
 
     /// Like `new`, with the download and clipboard staging folders somewhere else (tests).
@@ -87,11 +124,19 @@ impl LocalShare {
         out: Sender<ShareOut>,
         dir: PathBuf,
         clip_dir: PathBuf,
+        ui: Arc<dyn DragUi>,
     ) -> LocalShare {
-        LocalShare::build(clipboard_on, out, |events| FileSync::new_with_clip_dir(events, dir, clip_dir))
+        let drag_dir = dir.join("drag-stage");
+        LocalShare::build(clipboard_on, out, |events| FileSync::new_with_clip_dir(events, dir, clip_dir), ui, drag_dir)
     }
 
-    fn build(clipboard_on: bool, out: Sender<ShareOut>, files: impl FnOnce(Sender<Event>) -> FileSync) -> LocalShare {
+    fn build(
+        clipboard_on: bool,
+        out: Sender<ShareOut>,
+        files: impl FnOnce(Sender<Event>) -> FileSync,
+        ui: Arc<dyn DragUi>,
+        drag_dir: PathBuf,
+    ) -> LocalShare {
         let (events, event_rx) = mpsc::channel();
         let event_out = out.clone();
         let spawned = thread::Builder::new().name("share-events".into()).spawn(move || {
@@ -112,7 +157,20 @@ impl LocalShare {
             received: Arc::new(move |paths| got.apply_files(paths)),
             send_failed: Arc::new(move || retry.forget_files()),
         });
-        LocalShare { clip, files, out, link: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)) }
+        let drag_out = out.clone();
+        files.set_drag_hook(Arc::new(move |ok| {
+            let _ = drag_out.send(ShareOut::Drag(DragOut::Files { ok }));
+        }));
+        LocalShare {
+            clip,
+            files,
+            out,
+            link: Mutex::new(None),
+            epoch: Arc::new(AtomicU64::new(0)),
+            ui,
+            drag_dir,
+            window: Arc::default(),
+        }
     }
 
     fn link(&self) -> Option<Sender<Msg>> {
@@ -137,6 +195,76 @@ impl LocalShare {
         match spawned {
             Ok(_) => *link = Some(tx),
             Err(e) => warn!("clipboard and file sharing disabled for this connection: {e}"),
+        }
+    }
+
+    /// Ends the drag window shown, for what it still says; returns the next one's number.
+    fn next_window(&self) -> u64 {
+        let mut window = self.window.lock().unwrap();
+        *window += 1;
+        *window
+    }
+
+    fn probe(&self) {
+        let out = self.out.clone();
+        self.ui.probe(Box::new(move |found| {
+            let found = found.map(|paths| {
+                let entry = |p: PathBuf| {
+                    // Not through a link: `xscan::drag_items` leaves links out.
+                    let dir = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
+                    (p.to_string_lossy().into_owned(), dir)
+                };
+                paths.into_iter().map(entry).collect()
+            });
+            let _ = out.send(ShareOut::Drag(DragOut::Probed(found)));
+        }));
+    }
+
+    fn drag_show(&self, items: &[DragItem]) {
+        let mine = self.next_window();
+        let stage = match Stage::create(&self.drag_dir, items) {
+            Ok(stage) => Some(stage),
+            Err(e) => {
+                warn!("dragged files cannot be staged: {e}");
+                None
+            }
+        };
+        let placeholders = stage.as_ref().map(Stage::items);
+        // Also without a stage: a later `drop_drag` must not reach the drag before this one.
+        self.files.expect_drag(stage);
+        let shown = placeholders.and_then(|items| Some((items, self.window_events(mine)?)));
+        match shown {
+            Some((items, events)) => self.ui.show(items, events),
+            None => {
+                let _ = self.out.send(ShareOut::Drag(DragOut::Files { ok: false }));
+            }
+        }
+    }
+
+    /// What window number `mine` says goes to the engine, until the window is ended.
+    fn window_events(&self, mine: u64) -> Option<Sender<UiEvent>> {
+        let (tx, rx) = mpsc::channel();
+        let (out, window) = (self.out.clone(), self.window.clone());
+        let forward = move || {
+            for event in rx {
+                // Held while sending: after `next_window` returns nothing older goes out.
+                let current = window.lock().unwrap();
+                let event = match event {
+                    UiEvent::Ready => DragOut::Ready,
+                    UiEvent::Began => DragOut::Began,
+                    UiEvent::Ended { dropped } => DragOut::Ended { dropped },
+                };
+                if *current != mine || out.send(ShareOut::Drag(event)).is_err() {
+                    return;
+                }
+            }
+        };
+        match thread::Builder::new().name("drag-events".into()).spawn(forward) {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                warn!("no drag window: {e}");
+                None
+            }
         }
     }
 
@@ -181,6 +309,25 @@ impl Share for LocalShare {
                 self.files.send_files(paths, folder, self.link(), paused);
             }
             ShareCmd::CancelFiles => self.files.cancel(),
+            ShareCmd::DragArm => self.ui.arm(),
+            ShareCmd::DragProbe => self.probe(),
+            ShareCmd::DragSend { paths, paused } => {
+                let Some(link) = self.link() else { return };
+                if paused {
+                    let _ = link.send(Msg::DragCancel);
+                } else {
+                    self.files.send_drag(paths.into_iter().map(PathBuf::from).collect(), link);
+                }
+            }
+            ShareCmd::DragShow { items } => self.drag_show(&items),
+            ShareCmd::DragHide => {
+                self.next_window();
+                self.ui.cancel();
+            }
+            ShareCmd::DragDiscard => {
+                self.next_window();
+                self.files.drop_drag();
+            }
         }
     }
 }
@@ -224,6 +371,8 @@ fn route(m: &Msg) -> Route {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dragui::fake::FakeUi;
+    use crate::dragui::UiEvent;
     use crate::ipc::{BatchResult, Event};
     use crate::protocol::{BlobKind, Msg};
     use crate::xfile::test_dir;
@@ -232,10 +381,14 @@ mod tests {
 
     /// A `LocalShare` whose download and clipboard staging folders are temporary ones.
     fn share(name: &str, clipboard_on: bool) -> (LocalShare, Receiver<ShareOut>) {
+        share_with(name, clipboard_on, Arc::new(FakeUi::default()))
+    }
+
+    fn share_with(name: &str, clipboard_on: bool, ui: Arc<FakeUi>) -> (LocalShare, Receiver<ShareOut>) {
         let (tx, rx) = mpsc::channel();
         let dir = test_dir(&format!("{name}-download"));
         let clip_dir = test_dir(&format!("{name}-clip"));
-        (LocalShare::new_with_dirs(clipboard_on, tx, dir, clip_dir), rx)
+        (LocalShare::new_with_dirs(clipboard_on, tx, dir, clip_dir, ui), rx)
     }
 
     #[test]
@@ -275,6 +428,117 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             ShareOut::ToPeer(2, Msg::BlobCancel { id: 2 })
         ));
+    }
+
+    fn next(rx: &Receiver<ShareOut>) -> ShareOut {
+        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    fn quiet(rx: &Receiver<ShareOut>) -> bool {
+        rx.recv_timeout(Duration::from_millis(300)).is_err()
+    }
+
+    fn drag_show() -> ShareCmd {
+        let item = |name: &str, dir| DragItem { name: name.into(), dir };
+        ShareCmd::DragShow { items: vec![item("a.txt", false), item("d", true)] }
+    }
+
+    /// The event sender of the `n`th window shown.
+    fn window(ui: &FakeUi, n: usize) -> Sender<UiEvent> {
+        ui.shown.lock().unwrap()[n].1.clone()
+    }
+
+    #[test]
+    fn drag_show_stages_placeholders_and_shows_them() {
+        let ui = Arc::new(FakeUi::default());
+        let (s, rx) = share_with("share-drag-show", true, ui.clone());
+        s.send(drag_show());
+        let items = ui.shown.lock().unwrap()[0].0.clone();
+        let [(file, false), (folder, true)] = &items[..] else { panic!("{items:?}") };
+        assert_eq!(std::fs::metadata(file).unwrap().len(), 0);
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+        for (event, out) in [
+            (UiEvent::Ready, DragOut::Ready),
+            (UiEvent::Began, DragOut::Began),
+            (UiEvent::Ended { dropped: true }, DragOut::Ended { dropped: true }),
+        ] {
+            window(&ui, 0).send(event).unwrap();
+            assert_eq!(next(&rx), ShareOut::Drag(out));
+        }
+        s.send(ShareCmd::DragHide);
+        assert_eq!(*ui.calls.lock().unwrap(), ["show", "cancel"]);
+    }
+
+    #[test]
+    fn a_drag_that_cannot_be_staged_fails() {
+        let ui = Arc::new(FakeUi::default());
+        let (s, rx) = share_with("share-drag-unstaged", true, ui.clone());
+        s.send(ShareCmd::DragShow { items: vec![] });
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Files { ok: false }));
+        assert!(ui.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_end_of_the_dragged_files_is_passed_on() {
+        let (s, rx) = share("share-drag-hook", true);
+        s.send(ShareCmd::Link(Some(1)));
+        s.send(drag_show());
+        // A drag offer that is refused: the files will not come.
+        let offer =
+            Msg::FilesOffer { batch: 1, root: None, count: 1, total: 1, empty_dirs: vec![], clip: true, drag: true };
+        s.send(ShareCmd::Peer(offer));
+        let got = [next(&rx), next(&rx)];
+        assert!(got.contains(&ShareOut::Drag(DragOut::Files { ok: false })), "{got:?}");
+    }
+
+    #[test]
+    fn events_of_a_superseded_window_are_dropped() {
+        for (i, after) in [drag_show(), ShareCmd::DragHide, ShareCmd::DragDiscard].into_iter().enumerate() {
+            let ui = Arc::new(FakeUi::default());
+            let (s, rx) = share_with(&format!("share-drag-superseded-{i}"), true, ui.clone());
+            s.send(drag_show());
+            let old = window(&ui, 0);
+            s.send(after.clone());
+            let _ = old.send(UiEvent::Ended { dropped: false });
+            assert!(quiet(&rx), "{after:?}");
+            if matches!(after, ShareCmd::DragShow { .. }) {
+                window(&ui, 1).send(UiEvent::Ready).unwrap();
+                assert_eq!(next(&rx), ShareOut::Drag(DragOut::Ready));
+            }
+        }
+    }
+
+    #[test]
+    fn probe_is_answered_through_share_out() {
+        let dir = test_dir("share-drag-probe-source");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let ui = Arc::new(FakeUi { dragged: Some(vec![file.clone(), dir.clone()]), ..FakeUi::default() });
+        let (s, rx) = share_with("share-drag-probe", true, ui.clone());
+        s.send(ShareCmd::DragArm);
+        s.send(ShareCmd::DragProbe);
+        let text = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        let found = vec![(text(&file), false), (text(&dir), true)];
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(Some(found))));
+        assert_eq!(*ui.calls.lock().unwrap(), ["arm", "probe"]);
+        let (s, rx) = share("share-drag-probe-nothing", true);
+        s.send(ShareCmd::DragProbe);
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(None)));
+    }
+
+    #[test]
+    fn a_drag_is_sent_unless_paused() {
+        let file = test_dir("share-drag-send-source").join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let paths = vec![file.to_str().unwrap().to_string()];
+        let (s, rx) = share("share-drag-send", true);
+        s.send(ShareCmd::Link(Some(1)));
+        s.send(ShareCmd::DragSend { paths: paths.clone(), paused: true });
+        assert_eq!(next(&rx), ShareOut::ToPeer(1, Msg::DragCancel));
+        assert!(quiet(&rx));
+        s.send(ShareCmd::DragSend { paths, paused: false });
+        let offered = std::iter::from_fn(|| Some(next(&rx))).find(|out| matches!(out, ShareOut::ToPeer(..))).unwrap();
+        assert!(matches!(offered, ShareOut::ToPeer(1, Msg::FilesOffer { drag: true, .. })), "{offered:?}");
     }
 
     #[test]

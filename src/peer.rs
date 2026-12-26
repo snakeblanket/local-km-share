@@ -323,6 +323,7 @@ impl Peer {
             ShareOut::Event(e) => {
                 let _ = self.events.send(e);
             }
+            ShareOut::Drag(_) => {}
         }
     }
 

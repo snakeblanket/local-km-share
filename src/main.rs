@@ -11,6 +11,7 @@ mod discovery;
 mod dragstage;
 #[allow(dead_code)] // used by the engine, from the drag wiring on
 mod dragstate;
+mod dragui;
 mod filexfer;
 mod gui;
 #[cfg_attr(not(windows), allow(dead_code))] // only the Windows service mode uses it
@@ -74,7 +75,7 @@ fn main() -> Result<()> {
 
 /// Clipboard and files in this process.
 fn local_share(clipboard_on: bool, out: Sender<ShareOut>) -> Arc<dyn Share> {
-    Arc::new(share::LocalShare::new(clipboard_on, out))
+    Arc::new(share::LocalShare::new(clipboard_on, out, Arc::new(dragui::NoUi)))
 }
 
 /// The engine, until it exits. `commands` is called once the settings and the key are in,

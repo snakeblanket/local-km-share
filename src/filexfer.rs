@@ -154,7 +154,6 @@ impl FileSync {
 
     /// Sends the dragged `paths` (files and folders) over `link`, after the `DragStart` with
     /// their `xscan::drag_items`. If not all of them arrive, `Msg::DragCancel` follows, once.
-    #[allow(dead_code)] // used from the drag's sending side on
     pub fn send_drag(&self, paths: Vec<PathBuf>, link: Sender<Msg>) {
         let cmd = Cmd::Send { paths, folder: false, link: Some(link), paused: false, clip: false, drag: true };
         let _ = self.tx.send(cmd);
@@ -168,20 +167,17 @@ impl FileSync {
     /// A new drag began: the next drag offer is received into `stage` (`None`: none could be
     /// made). An older drag still waiting or being received is cancelled without a word to the
     /// drag hook, and a filled stage is no longer `drop_drag`'s to remove.
-    #[allow(dead_code)] // used by sharing, from the drag commands on
     pub fn expect_drag(&self, stage: Option<Stage>) {
         let _ = self.tx.send(Cmd::ExpectDrag(stage));
     }
 
     /// Cancels the drag being received and removes its stage, also one already filled (the
     /// drop was not taken). The drag hook is not called.
-    #[allow(dead_code)] // used by sharing, from the drag commands on
     pub fn drop_drag(&self) {
         let _ = self.tx.send(Cmd::DropDrag);
     }
 
     /// `done` is called once for each expected stage that reaches an end by itself.
-    #[allow(dead_code)] // used by sharing, from the drag commands on
     pub fn set_drag_hook(&self, done: DragHook) {
         let _ = self.tx.send(Cmd::DragHook(done));
     }

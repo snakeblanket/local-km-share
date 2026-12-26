@@ -2,9 +2,10 @@
 //! that reaches it through `RemoteShare`. `ShareCmd` goes one way and `WireOut` the other,
 //! each as a `u32` little endian length and then postcard.
 
+use crate::dragui::NoUi;
 use crate::ipc::{BatchResult, Event, FileDir};
 use crate::protocol::{Msg, MAX_FRAME};
-use crate::share::{LocalShare, Share, ShareCmd, ShareOut};
+use crate::share::{DragOut, LocalShare, Share, ShareCmd, ShareOut};
 use log::warn;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ const MAX_HELPER_FRAME: usize = MAX_FRAME + 64;
 enum WireOut {
     ToPeer(u64, Msg),
     Event(String),
+    Drag(DragOut),
 }
 
 fn invalid(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -68,7 +70,7 @@ fn write_frames<T: Serialize>(frames: impl IntoIterator<Item = T>, mut w: impl W
 /// The helper process: does the sharing for the engine at the other end of `r` and `w`, until
 /// `r` ends.
 pub fn run_helper(r: impl Read + Send + 'static, w: impl Write + Send + 'static, clipboard_on: bool) -> io::Result<()> {
-    serve(r, w, |out| LocalShare::new(clipboard_on, out))
+    serve(r, w, |out| LocalShare::new(clipboard_on, out, Arc::new(NoUi)))
 }
 
 fn serve(
@@ -81,6 +83,7 @@ fn serve(
         let frames = rx.into_iter().filter_map(|out| match out {
             ShareOut::ToPeer(link, m) => Some(WireOut::ToPeer(link, m)),
             ShareOut::Event(e) => serde_json::to_string(&e).ok().map(WireOut::Event),
+            ShareOut::Drag(d) => Some(WireOut::Drag(d)),
         });
         write_frames(frames, w)
     })?;
@@ -222,6 +225,14 @@ impl Share for RemoteShare {
                 s.not_connected(FileDir::Send, Open { name: file_name(&paths), folder, count: 0 })
             }
             ShareCmd::Peer(m) => s.refuse(&m),
+            ShareCmd::DragProbe => s.drag(DragOut::Probed(None)),
+            ShareCmd::DragShow { .. } => s.drag(DragOut::Files { ok: false }),
+            // The peer has the `DragStart`: its files will not come.
+            ShareCmd::DragSend { .. } => {
+                if let Some(link) = s.link.flatten() {
+                    let _ = s.out.send(ShareOut::ToPeer(link, Msg::DragCancel));
+                }
+            }
             _ => {}
         }
     }
@@ -238,6 +249,10 @@ impl State {
         let result = BatchResult::Failed { reason: "not_connected".into() };
         let event = Event::Batch { dir, name, folder, count, ok: 0, failed: 0, result, clip: false, drag: false };
         let _ = self.out.send(ShareOut::Event(event));
+    }
+
+    fn drag(&self, what: DragOut) {
+        let _ = self.out.send(ShareOut::Drag(what));
     }
 
     /// Answers for the helper what would leave the peer waiting.
@@ -272,6 +287,7 @@ impl State {
 
     fn on_frame(&mut self, frame: WireOut) {
         let out = match frame {
+            WireOut::Drag(d) => ShareOut::Drag(d),
             WireOut::ToPeer(link, m) => {
                 if self.link.flatten() == Some(link) {
                     self.track(&m);
@@ -342,6 +358,8 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dragui::fake::FakeUi;
+    use crate::dragui::DragUi;
     use crate::ipc::FileState;
     use crate::protocol::BlobKind;
     use std::io::PipeReader;
@@ -574,9 +592,18 @@ mod tests {
 
     /// `serve` over pipes, with a `LocalShare` whose folders are temporary ones.
     fn helper(name: &str, r: PipeReader, w: PipeWriter) -> thread::JoinHandle<io::Result<()>> {
+        helper_with(name, r, w, Arc::new(NoUi))
+    }
+
+    fn helper_with(
+        name: &str,
+        r: PipeReader,
+        w: PipeWriter,
+        ui: Arc<dyn DragUi>,
+    ) -> thread::JoinHandle<io::Result<()>> {
         let dir = crate::xfile::test_dir(&format!("{name}-download"));
         let clip_dir = crate::xfile::test_dir(&format!("{name}-clip"));
-        thread::spawn(move || serve(r, w, |out| LocalShare::new_with_dirs(false, out, dir, clip_dir)))
+        thread::spawn(move || serve(r, w, |out| LocalShare::new_with_dirs(false, out, dir, clip_dir, ui)))
     }
 
     #[test]
@@ -590,6 +617,33 @@ mod tests {
         // What is for the other machine comes back with the number of the link.
         s.send(ShareCmd::Peer(Msg::BlobStart { id: 1, kind: BlobKind::ClipboardImage, len: 10 }));
         assert_eq!(next(&rx), ShareOut::ToPeer(5, Msg::BlobCancel { id: 1 }));
+    }
+
+    #[test]
+    fn without_a_helper_a_probe_finds_nothing() {
+        let (s, rx) = remote();
+        s.send(ShareCmd::DragProbe);
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(None)));
+        s.send(ShareCmd::DragShow { items: vec![] });
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Files { ok: false }));
+        s.send(ShareCmd::Link(Some(3)));
+        s.send(ShareCmd::DragSend { paths: vec!["/a".into()], paused: false });
+        assert_eq!(next(&rx), ShareOut::ToPeer(3, Msg::DragCancel));
+    }
+
+    #[test]
+    fn drag_replies_cross_the_helper_pipe() {
+        let dragged = crate::xfile::test_dir("helper-drag-source");
+        let ui = Arc::new(FakeUi { dragged: Some(vec![dragged.clone()]), ..FakeUi::default() });
+        let (s, rx) = remote();
+        let (r, w) = attach(&s);
+        helper_with("helper-drag", r, w, ui);
+        s.send(ShareCmd::DragProbe);
+        let found = Some(vec![(dragged.to_str().unwrap().to_string(), true)]);
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(found)));
+        // Nothing to stage.
+        s.send(ShareCmd::DragShow { items: vec![] });
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Files { ok: false }));
     }
 
     #[test]
