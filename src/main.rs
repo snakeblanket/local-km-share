@@ -9,7 +9,6 @@ mod config;
 mod conn;
 mod discovery;
 mod dragstage;
-#[allow(dead_code)] // used by the engine, from the drag wiring on
 mod dragstate;
 mod dragui;
 mod filexfer;

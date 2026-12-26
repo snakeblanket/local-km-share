@@ -28,11 +28,18 @@
 //! A Windows desktop switch (UAC prompt, lock screen) can swallow key and button releases, so
 //! everything held for the other side of a crossing is released (`on_desktop_changed`).
 //!
+//! Files dragged over from the other machine are dragged on here by `drag`, which then owns the
+//! left button. While it waits for them the cursor is held, also in `LOCAL`.
+//!
 //! Our own injected events never reach `on_event` (Windows flags them as injected, the
 //! macOS backend marks them), so only real local input can take control back.
 
+mod drag;
+
+use self::drag::{Cursor, DragEngine, Injection, Job, Local, VK_ESCAPE};
 use crate::config::Settings;
 use crate::conn::{Closer, EngineLink, SessionInfo};
+use crate::dragstate::{Action, Input};
 use crate::input::{is_failsafe, update_mods, Button, Desktop, Edge, HookHandler, RawEvent, Rect};
 use crate::ipc::{Event, State};
 use crate::keymap::{remap_mac_to_win, remap_win_to_mac, win_ime_key_to_mac};
@@ -201,12 +208,6 @@ impl Held {
     }
 }
 
-/// Work the hook thread must not do itself (injecting from inside a low-level hook can
-/// stall it past the OS timeout).
-enum Job {
-    ReleaseInjected,
-}
-
 /// What the UDP receiver needs to accept a datagram of the current session.
 #[derive(Clone, Copy)]
 struct UdpRx {
@@ -237,7 +238,9 @@ pub struct Peer {
     hook: Mutex<HookState>,
     held: Mutex<Held>,
     /// Virtual cursor position while controlled; avoids querying the OS for every packet.
-    pos: Mutex<(i32, i32)>,
+    cursor: Arc<Mutex<Cursor>>,
+    /// Files dragged over from the other machine.
+    drag: DragEngine,
     /// Bumped per session so per-session threads notice they are stale.
     gen: AtomicU64,
     /// Current session's UDP receive state; `None` while disconnected.
@@ -278,7 +281,10 @@ impl Peer {
         };
         info!("displays {:?}", desk.screens);
         let (jobs, job_rx) = mpsc::channel();
+        let cursor = Arc::new(Mutex::new(Cursor::default()));
         let peer = Arc::new(Peer {
+            drag: DragEngine::new(cursor.clone(), share.clone(), jobs.clone()),
+            cursor,
             inj: Injector::new(),
             clipboard_on: AtomicBool::new(clipboard),
             share,
@@ -291,7 +297,6 @@ impl Peer {
             mode: AtomicU8::new(LOCAL),
             hook: Mutex::new(HookState::default()),
             held: Mutex::new(Held::default()),
-            pos: Mutex::new((0, 0)),
             gen: AtomicU64::new(0),
             udp_rx: Mutex::new(None),
             udp_started: Once::new(),
@@ -306,11 +311,10 @@ impl Peer {
         });
         let p = peer.clone();
         thread::Builder::new().name("peer-jobs".into()).spawn(move || {
-            for job in job_rx {
-                match job {
-                    Job::ReleaseInjected => p.release_injected(),
-                }
-            }
+            p.drag.work(job_rx, |injection| match injection {
+                Injection::ReleaseInjected => p.release_injected(),
+                Injection::Drag(action) => p.inject_drag(action),
+            });
         })?;
         Ok(peer)
     }
@@ -323,7 +327,7 @@ impl Peer {
             ShareOut::Event(e) => {
                 let _ = self.events.send(e);
             }
-            ShareOut::Drag(_) => {}
+            ShareOut::Drag(d) => self.drag.share_out(d),
         }
     }
 
@@ -456,6 +460,11 @@ impl Peer {
             | Msg::FilesReply { .. }
             | Msg::FilesDone { .. }
             | Msg::FilesCancel { .. } => self.on_blob(m),
+            // The engine's alone: the sharing hears of a drag through `ShareCmd`.
+            Msg::DragStart { items } => {
+                self.drag.start(items, || self.controlled() && self.sharing.load(Ordering::SeqCst));
+            }
+            Msg::DragCancel => self.drag.peer_cancel(),
             Msg::Motion { dx, dy, scroll_x, scroll_y } => {
                 if self.controlled() {
                     self.apply_motion(dx, dy, scroll_x, scroll_y);
@@ -525,6 +534,7 @@ impl Peer {
         if on {
             return;
         }
+        self.drag.step(Input::Cancel);
         // Paused: nothing may keep moving in either direction.
         self.share.send(ShareCmd::Abort("paused".into()));
         let h = self.hook.lock().unwrap();
@@ -602,6 +612,7 @@ impl Peer {
             h.link = None;
             self.mode.swap(LOCAL, Ordering::SeqCst)
         };
+        self.drag.disconnected();
         match prev {
             FORWARDING => {
                 platform::unlock_cursor();
@@ -610,6 +621,8 @@ impl Peer {
             CONTROLLED => self.release_injected(),
             _ => {}
         }
+        // The process may be about to exit, and must not leave a drag's button down.
+        self.drag.flush();
     }
 }
 
@@ -674,6 +687,7 @@ impl Peer {
                 }
             }
             CONTROLLED => self.take_back(h),
+            _ if self.drag.busy() => {} // as at the edge
             _ => {
                 let ratio = match h.last_pos {
                     Some((x, y)) => self.desk.lock().unwrap().ratio(self.edge(), x, y),
@@ -694,7 +708,8 @@ impl Peer {
                     let desk = self.desk.lock().unwrap();
                     (desk.at(edge, x, y), desk.ratio(edge, x, y))
                 };
-                if at && self.edge_crossing() {
+                // Crossing moves the cursor, which a drop still needs where it is.
+                if at && self.edge_crossing() && !self.drag.busy() {
                     self.start_forwarding(h, ratio);
                     return true;
                 }
@@ -758,7 +773,8 @@ impl Peer {
         if self.mode.compare_exchange(CONTROLLED, LOCAL, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return;
         }
-        let (px, py) = *self.pos.lock().unwrap();
+        self.drag.step(Input::Leave);
+        let (px, py) = self.cursor.lock().unwrap().at;
         let ratio = self.desk.lock().unwrap().ratio(self.edge(), px, py);
         send_tcp(h, Msg::LeaveScreen { ratio });
         let _ = self.jobs.send(Job::ReleaseInjected);
@@ -774,6 +790,7 @@ impl HookHandler for Peer {
 
     /// The hook saw nothing of what was released during the switch: let go of everything.
     fn on_desktop_changed(&self) {
+        self.drag.desktop_changed();
         let mode = {
             let mut h = self.hook.lock().unwrap();
             let mode = self.mode.load(Ordering::SeqCst);
@@ -806,6 +823,9 @@ impl HookHandler for Peer {
                 return true; // swallow the Q
             }
         }
+        if self.drag.local_muted(ev) {
+            return true;
+        }
         // Paused: everything passes through and the edge does not cross.
         if h.link.is_none() || !self.sharing.load(Ordering::SeqCst) {
             return false;
@@ -817,6 +837,15 @@ impl HookHandler for Peer {
             if key.is_some_and(|k| k.pressed(h.mods, vk, true)) {
                 self.switch(&mut h);
                 return true; // swallow the key
+            }
+        }
+
+        match self.drag.local(ev, &mut h.local_buttons) {
+            Local::Pass => {}
+            Local::Swallow => return true,
+            Local::TakeBack => {
+                self.take_back(&h);
+                return true;
             }
         }
 
@@ -848,6 +877,7 @@ impl Peer {
             info!("both cursors crossed at the same moment: this side keeps control");
             return;
         }
+        self.drag.step(Input::Leave); // it had left without our hearing of it
         self.release_injected();
         let (x, y) = self.desk.lock().unwrap().place(self.edge(), ratio, self.inset());
         {
@@ -856,9 +886,14 @@ impl Peer {
                 // Both cursors crossed at the same moment: the other side wins.
                 platform::unlock_cursor();
             }
-            *self.pos.lock().unwrap() = (x, y);
-            // Injected (and marked), so our own hook does not mistake it for local input.
-            self.inj.move_to(x, y, 0, 0);
+            let mut cursor = self.cursor.lock().unwrap();
+            if let Some(held) = cursor.hold {
+                cursor.at = held; // a drop waits there for its files
+            } else {
+                cursor.at = (x, y);
+                // Injected (and marked), so our own hook does not mistake it for local input.
+                self.inj.move_to(x, y, 0, 0);
+            }
             self.mode.store(CONTROLLED, Ordering::SeqCst);
         }
         self.status(State::Controlled);
@@ -870,6 +905,8 @@ impl Peer {
         if self.mode.compare_exchange(CONTROLLED, LOCAL, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return;
         }
+        // Before anything is released: letting go of the button first would drop the files.
+        self.drag.step(Input::Leave);
         self.release_injected();
         {
             let h = self.hook.lock().unwrap();
@@ -885,6 +922,7 @@ impl Peer {
     /// The other machine used its failsafe.
     fn released(&self) {
         if self.mode.compare_exchange(CONTROLLED, LOCAL, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            self.drag.step(Input::Leave);
             self.release_injected();
             self.status(self.idle_state());
             info!("the other machine released control");
@@ -897,6 +935,9 @@ impl Peer {
 
     fn inject_key(&self, vk: u16, down: bool) {
         if !self.controlled() {
+            return;
+        }
+        if self.drag.peer_key(vk, down) {
             return;
         }
         if let Some(seq) = self.ime_sequence(vk) {
@@ -921,7 +962,7 @@ impl Peer {
     }
 
     fn inject_button(&self, button: Button, down: bool) {
-        if !self.controlled() {
+        if !self.controlled() || self.drag.peer_button(button, down) {
             return;
         }
         let mut held = self.held.lock().unwrap();
@@ -929,14 +970,35 @@ impl Peer {
         self.inj.button(button, down);
     }
 
+    /// The button of a drag is not in `held`: only the drag lets go of it.
+    fn inject_drag(&self, action: Action) {
+        match action {
+            Action::Press => self.inj.button(Button::Left, true),
+            Action::Lift => self.inj.button(Button::Left, false),
+            Action::Escape => {
+                // With Ctrl or Alt held Windows takes Esc for itself, and the drag would go on.
+                self.release_keys(&mut self.held.lock().unwrap());
+                self.inj.key(VK_ESCAPE, true);
+                self.inj.key(VK_ESCAPE, false);
+            }
+            Action::Freeze => platform::freeze_cursor(),
+            Action::Thaw => platform::thaw_cursor(),
+            _ => {}
+        }
+    }
+
     /// Releases every key/button we pressed on behalf of the other machine.
     fn release_injected(&self) {
         let mut held = self.held.lock().unwrap();
-        for vk in held.keys.drain() {
-            self.inj.key(self.translate_key(vk), false);
-        }
+        self.release_keys(&mut held);
         for b in held.buttons.drain() {
             self.inj.button(b, false);
+        }
+    }
+
+    fn release_keys(&self, held: &mut Held) {
+        for vk in held.keys.drain() {
+            self.inj.key(self.translate_key(vk), false);
         }
     }
 
@@ -1010,7 +1072,8 @@ impl Peer {
     }
 
     fn apply_motion(&self, dx: i32, dy: i32, sx: i32, sy: i32) {
-        if sx != 0 || sy != 0 {
+        let held = self.cursor.lock().unwrap().hold.is_some();
+        if (sx != 0 || sy != 0) && !held {
             let (ix, iy) = {
                 let s = self.settings.lock().unwrap();
                 (s.invert_scroll_x, s.invert_scroll_y)
@@ -1023,19 +1086,23 @@ impl Peer {
             return;
         }
         let edge = self.edge();
-        let mut pos = self.pos.lock().unwrap();
+        let mut cursor = self.cursor.lock().unwrap();
         let desk = self.desk.lock().unwrap();
-        let (nx, ny) = desk.step(*pos, dx, dy);
+        let (nx, ny) = desk.step(cursor.at, dx, dy);
         if desk.at(edge, nx, ny) && pushes_out(edge, dx, dy) && self.edge_crossing() {
             let ratio = desk.ratio(edge, nx, ny);
             drop(desk);
-            drop(pos);
+            drop(cursor);
             self.leave(ratio);
             return;
         }
         drop(desk);
-        *pos = (nx, ny);
-        drop(pos);
+        cursor.at = (nx, ny);
+        let held = cursor.hold.is_some();
+        drop(cursor);
+        if held {
+            return;
+        }
         self.inj.move_to(nx, ny, dx, dy);
     }
 }

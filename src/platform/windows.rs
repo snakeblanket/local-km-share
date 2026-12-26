@@ -160,6 +160,11 @@ pub fn unlock_cursor() {
     LOCKED.store(false, Ordering::SeqCst);
 }
 
+/// Nothing to do: moves the hook swallows do not move the cursor.
+pub fn freeze_cursor() {}
+
+pub fn thaw_cursor() {}
+
 // ---------------------------------------------------------------- hooks
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

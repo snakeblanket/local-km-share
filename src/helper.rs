@@ -115,6 +115,8 @@ struct State {
     link: Option<Option<u64>>,
     /// The helper was given a drag to send and has not yet offered or cancelled it.
     dragging: bool,
+    /// The helper was given a drag to show, and it is not over.
+    showing: bool,
     /// Ids of the batches offered over the current link, either way, and not yet over.
     offered: BTreeSet<u32>,
     /// The batch under way, which has had no outcome yet.
@@ -140,6 +142,7 @@ impl RemoteShare {
             side: None,
             link: None,
             dragging: false,
+            showing: false,
             offered: BTreeSet::new(),
             sending: None,
             receiving: None,
@@ -213,9 +216,15 @@ impl Share for RemoteShare {
             _ => None,
         };
         let drag = matches!(cmd, ShareCmd::DragSend { .. }) && s.link.flatten().is_some();
+        let showing = match &cmd {
+            ShareCmd::DragShow { .. } => true,
+            ShareCmd::DragDiscard => false,
+            _ => s.showing,
+        };
         let cmd = match &s.helper {
             Some(helper) => match helper.send(cmd) {
                 Ok(()) => {
+                    s.showing = showing;
                     if let Some(open) = sent {
                         s.sending.get_or_insert(open);
                     }
@@ -293,7 +302,12 @@ impl State {
 
     fn on_frame(&mut self, frame: WireOut) {
         let out = match frame {
-            WireOut::Drag(d) => ShareOut::Drag(d),
+            WireOut::Drag(d) => {
+                if matches!(d, DragOut::Ended { .. }) {
+                    self.showing = false;
+                }
+                ShareOut::Drag(d)
+            }
             WireOut::ToPeer(link, m) => {
                 if self.link.flatten() == Some(link) {
                     if matches!(m, Msg::FilesOffer { drag: true, .. } | Msg::DragCancel) {
@@ -349,6 +363,10 @@ impl State {
     fn lost(&mut self) {
         self.conn += 1;
         self.helper = None;
+        // Its window went with it: whether or not the files are there, nothing can be dropped.
+        if std::mem::take(&mut self.showing) {
+            self.drag(DragOut::Files { ok: false });
+        }
         let offered = std::mem::take(&mut self.offered);
         let dragging = std::mem::take(&mut self.dragging);
         if let Some(link) = self.link.flatten() {
@@ -697,6 +715,35 @@ mod tests {
         let (r, w) = attach(&s);
         s.send(drag_send());
         s.send(ShareCmd::Link(Some(5)));
+        drop((r, w));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn helper_death_ends_the_drag_it_shows() {
+        let lost = ShareOut::Drag(DragOut::Files { ok: false });
+        let show = || ShareCmd::DragShow { items: vec![] };
+        let (s, rx) = remote();
+        let (r, mut w) = attach(&s);
+        s.send(show());
+        // Also with the files in place: the window is gone.
+        write_frame(&mut w, &WireOut::Drag(DragOut::Files { ok: true })).unwrap();
+        next(&rx);
+        drop((r, w));
+        assert_eq!(next(&rx), lost);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "once");
+
+        // Not for a drag that is over.
+        let (r, w) = attach(&s);
+        s.send(show());
+        s.send(ShareCmd::DragDiscard);
+        drop((r, w));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        let (r, mut w) = attach(&s);
+        s.send(show());
+        let ended = DragOut::Ended { dropped: true };
+        write_frame(&mut w, &WireOut::Drag(ended.clone())).unwrap();
+        assert_eq!(next(&rx), ShareOut::Drag(ended));
         drop((r, w));
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
     }

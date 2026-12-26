@@ -219,8 +219,16 @@ pub fn set_cursor_pos(x: i32, y: i32) {
     }
 }
 
-/// Where the cursor is pinned while input is forwarded (None = not locked).
-static ANCHOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+struct Anchor {
+    x: f64,
+    y: f64,
+    /// By `lock_cursor`; `freeze_cursor` leaves the cursor visible.
+    hidden: bool,
+}
+
+/// Where the cursor is pinned (None = it is not).
+static ANCHOR: Mutex<Option<Anchor>> = Mutex::new(None);
 
 /// Freezes and hides the cursor while input is forwarded. Detaching the mouse from the
 /// cursor alone is not reliable (macOS re-attaches it at times), so the tap also warps
@@ -228,11 +236,11 @@ static ANCHOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 pub fn lock_cursor() {
     let (x, y) = cursor_pos();
     let mut a = ANCHOR.lock().unwrap();
-    let was_locked = a.is_some();
-    *a = Some((x as f64, y as f64));
+    let was_hidden = a.is_some_and(|a| a.hidden);
+    *a = Some(Anchor { x: x as f64, y: y as f64, hidden: true });
     unsafe {
         CGAssociateMouseAndMouseCursorPosition(0);
-        if !was_locked {
+        if !was_hidden {
             // Hiding the cursor normally only works for the frontmost app; this connection
             // property (used by Synergy/Barrier too) lifts that restriction.
             let conn = _CGSDefaultConnection();
@@ -249,21 +257,41 @@ pub fn lock_cursor() {
 }
 
 pub fn unlock_cursor() {
-    let was_locked = ANCHOR.lock().unwrap().take().is_some();
+    let was_hidden = ANCHOR.lock().unwrap().take().is_some_and(|a| a.hidden);
     unsafe {
         CGAssociateMouseAndMouseCursorPosition(1);
-        if was_locked {
+        if was_hidden {
             CGDisplayShowCursor(0);
         }
     }
 }
 
-/// Called by the tap for local mouse moves: keeps a locked cursor at its anchor.
+/// Pins the cursor where it is, still visible, while a drop waits for its files. Does nothing
+/// while it is locked.
+pub fn freeze_cursor() {
+    let (x, y) = cursor_pos();
+    let mut a = ANCHOR.lock().unwrap();
+    if a.is_none() {
+        *a = Some(Anchor { x: x as f64, y: y as f64, hidden: false });
+        unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
+    }
+}
+
+/// Undoes `freeze_cursor`, and only that: a lock that came since stays.
+pub fn thaw_cursor() {
+    let mut a = ANCHOR.lock().unwrap();
+    if a.is_some_and(|a| !a.hidden) {
+        *a = None;
+        unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+    }
+}
+
+/// Called by the tap for local mouse moves: keeps a pinned cursor at its anchor.
 fn repin(p: CGPoint) {
-    if let Some((ax, ay)) = *ANCHOR.lock().unwrap() {
-        if (p.x - ax).abs() >= 0.5 || (p.y - ay).abs() >= 0.5 {
+    if let Some(a) = *ANCHOR.lock().unwrap() {
+        if (p.x - a.x).abs() >= 0.5 || (p.y - a.y).abs() >= 0.5 {
             unsafe {
-                CGWarpMouseCursorPosition(CGPoint::new(ax, ay));
+                CGWarpMouseCursorPosition(CGPoint::new(a.x, a.y));
                 CGAssociateMouseAndMouseCursorPosition(0);
             }
         }

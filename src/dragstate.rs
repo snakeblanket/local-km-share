@@ -30,8 +30,8 @@ pub enum Action {
     Discard,
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Phase {
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Phase {
     #[default]
     Idle,
     Preparing,
@@ -41,8 +41,12 @@ enum Phase {
     Finishing,
 }
 
+/// Which drag (they are counted), and how far it is. It never comes back once left.
+pub type Turn = (u64, Phase);
+
 #[derive(Default)]
 pub struct DragState {
+    number: u64,
     phase: Phase,
     released: bool,
     files: bool,
@@ -56,7 +60,7 @@ impl DragState {
         match (self.phase, input) {
             // Also from Finishing: a lost `Ended` must not stop all later drags.
             (Idle | Finishing, Input::Start) => {
-                *self = DragState { phase: Preparing, ..DragState::default() };
+                *self = DragState { number: self.number + 1, phase: Preparing, ..DragState::default() };
                 vec![ShowSource]
             }
             (Preparing, Input::SourceReady) => {
@@ -138,6 +142,11 @@ impl DragState {
         !matches!(self.phase, Phase::Idle | Phase::Finishing)
     }
 
+    /// Tells a timer whether the drag it was set for is still where it was.
+    pub fn turn(&self) -> Turn {
+        (self.number, self.phase)
+    }
+
     /// Released, waiting for the files.
     pub fn frozen(&self) -> bool {
         self.phase == Phase::Waiting
@@ -145,16 +154,19 @@ impl DragState {
 }
 
 /// How long a crossing waits for the answer to a probe.
+#[allow(dead_code)] // used from the drag's sending side on
 const PROBE_WAIT: Duration = Duration::from_millis(400);
 
 /// Sending side: what an edge (or hotkey) crossing does.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // used from the drag's sending side on
 pub enum Crossing {
     Cross,
     Probe,
     Wait,
 }
 
+#[allow(dead_code)] // used from the drag's sending side on
 pub fn crossing(left_held: bool, probing: Option<Instant>, now: Instant) -> Crossing {
     match probing {
         _ if !left_held => Crossing::Cross,
@@ -414,6 +426,21 @@ mod tests {
         let mut s = after(&[Start, Release, FilesReady, Cancel]);
         assert_eq!(run(&mut s, &[Start, SourceReady, Began]), [ShowSource, Press]);
         assert_eq!(s.step(Release), [Freeze]);
+    }
+
+    #[test]
+    fn every_step_ahead_is_another_turn() {
+        let mut s = DragState::default();
+        let mut turns = vec![s.turn()];
+        for input in [Start, SourceReady, Began, Release, FilesReady, Start, Cancel, Start] {
+            s.step(input);
+            assert!(!turns.contains(&s.turn()), "{input:?}");
+            turns.push(s.turn());
+        }
+        // What does not move the drag on leaves the turn.
+        s.step(Release);
+        assert_eq!(turns.last(), Some(&s.turn()));
+        assert_eq!(s.turn().0, 3, "the third drag");
     }
 
     #[test]
