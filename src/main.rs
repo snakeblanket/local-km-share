@@ -9,6 +9,8 @@ mod config;
 mod conn;
 mod discovery;
 mod dragstage;
+#[allow(dead_code)] // used by the engine, from the drag wiring on
+mod dragstate;
 mod filexfer;
 mod gui;
 #[cfg_attr(not(windows), allow(dead_code))] // only the Windows service mode uses it
