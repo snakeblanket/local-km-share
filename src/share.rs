@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// Engine -> sharing.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -65,20 +65,19 @@ pub struct Dragged {
 }
 
 impl Dragged {
-    /// `None` if they cannot be taken over. Looks at the files, which may take long.
-    fn find(paths: Vec<PathBuf>) -> Option<Dragged> {
+    /// The error is why they cannot be taken over (`Refused::reason`). Looks at the files, which
+    /// may take long.
+    fn find(paths: Vec<PathBuf>) -> Result<Dragged, &'static str> {
         if paths.len() > MAX_BATCH_FILES {
-            warn!("{} dragged items are too many to take over", paths.len());
-            return None;
+            return Err("too_many");
         }
-        let items = xscan::drag_items(&paths).inspect_err(|e| warn!("dragged files are left behind: {e:?}")).ok()?;
+        let items = xscan::drag_items(&paths).map_err(|_| "unreadable")?;
         let paths = paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let found = Dragged { paths, items };
         if found.size() > MAX_FRAME {
-            warn!("the names of the dragged files are too long to take over");
-            return None;
+            return Err("too_many"); // or their names too long
         }
-        Some(found)
+        Ok(found)
     }
 
     /// No message with the paths, the items or both is larger than this.
@@ -90,12 +89,56 @@ impl Dragged {
     }
 }
 
+/// Dragged files that cannot be taken over.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Refused {
+    /// The first of them.
+    pub name: String,
+    /// As in `BatchResult::Failed`.
+    pub reason: String,
+}
+
+/// What is dragged on this machine.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum Found {
+    /// Nothing, or no files.
+    Nothing,
+    Files(Dragged),
+    Refused(Refused),
+}
+
+/// How long looking at the dragged files may take. With the wait for the UI's answer this stays
+/// below the engine's (`dragstate::crossing`).
+const LOOK_WAIT: Duration = Duration::from_millis(250);
+
+/// `find`'s answer about the files named after `name`, or a refusal after `wait`: a network drive
+/// may hang.
+fn look(name: String, wait: Duration, find: impl FnOnce() -> Result<Dragged, &'static str> + Send + 'static) -> Found {
+    let (tx, rx) = mpsc::channel();
+    let spawned = thread::Builder::new().name("drag-look".into()).spawn(move || {
+        let _ = tx.send(find());
+    });
+    let found = match spawned {
+        Ok(_) => rx.recv_timeout(wait).unwrap_or(Err("timeout")),
+        Err(_) => Err("unreadable"),
+    };
+    match found {
+        Ok(files) => Found::Files(files),
+        Err(reason) => {
+            warn!("dragged files are left behind: {reason}");
+            Found::Refused(Refused { name, reason: reason.into() })
+        }
+    }
+}
+
 /// What the sharing says about a drag.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum DragOut {
-    /// The answer to the `DragProbe` of this number; `None`: no files are dragged, or they
-    /// cannot be taken over.
-    Probed(u64, Option<Dragged>),
+    /// To the `DragProbe` of this number: files are dragged, the first of this name. They are
+    /// still being looked at; `Probed` follows.
+    Dragging(u64, String),
+    /// The answer to the `DragProbe` of this number.
+    Probed(u64, Found),
     /// The drag window is under the cursor.
     Ready,
     Began,
@@ -244,18 +287,25 @@ impl LocalShare {
 
     fn probe(&self, number: u64) {
         let out = self.out.clone();
+        let say = move |what| {
+            let _ = out.send(ShareOut::Drag(what));
+        };
         // The reply comes on the UI's thread, and looking at the files may take long.
         self.ui.probe(Box::new(move |found| {
-            let answer = out.clone();
+            let Some(paths) = found else { return say(DragOut::Probed(number, Found::Nothing)) };
+            let name = paths.first().and_then(|p| p.file_name());
+            let name = name.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            // At once: whether or not they can go, the drag here must end before control goes over.
+            say(DragOut::Dragging(number, name.clone()));
+            let (first, answer) = (name.clone(), say.clone());
+            // Here and not in the engine, which may run as SYSTEM: that does not see the user's
+            // network drives.
             let spawned = thread::Builder::new().name("drag-probe".into()).spawn(move || {
-                // Here and not in the engine, which may run as SYSTEM: that does not see the
-                // user's network drives.
-                let found = found.and_then(Dragged::find);
-                let _ = answer.send(ShareOut::Drag(DragOut::Probed(number, found)));
+                answer(DragOut::Probed(number, look(first, LOOK_WAIT, move || Dragged::find(paths))));
             });
             if let Err(e) = spawned {
                 warn!("dragged files are left behind: {e}");
-                let _ = out.send(ShareOut::Drag(DragOut::Probed(number, None)));
+                say(DragOut::Probed(number, Found::Refused(Refused { name, reason: "unreadable".into() })));
             }
         }));
     }
@@ -636,20 +686,44 @@ mod tests {
             paths: vec![text(file.as_os_str()), text(dir.as_os_str())],
             items: vec![item(&file, false), item(&dir, true)],
         };
-        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(1, Some(found))));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Dragging(1, "a.txt".into())));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(1, Found::Files(found))));
         assert_eq!(*ui.calls.lock().unwrap(), ["arm", "probe"]);
         let (s, rx) = share("share-drag-probe-nothing", true);
         s.send(ShareCmd::DragProbe(2));
-        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(2, None)));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(2, Found::Nothing)));
+    }
+
+    #[test]
+    fn files_that_cannot_go_are_refused_and_not_taken_for_nothing() {
+        let gone = test_dir("share-drag-gone").join("gone.txt");
+        for (dragged, reason) in [(vec![gone.clone()], "unreadable"), (vec![gone; MAX_BATCH_FILES + 1], "too_many")] {
+            let ui = Arc::new(FakeUi { dragged: Some(dragged), ..FakeUi::default() });
+            let (s, rx) = share_with("share-drag-refused", true, ui);
+            s.send(ShareCmd::DragProbe(3));
+            assert_eq!(next(&rx), ShareOut::Drag(DragOut::Dragging(3, "gone.txt".into())));
+            let refused = Refused { name: "gone.txt".into(), reason: reason.into() };
+            assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(3, Found::Refused(refused))));
+        }
+    }
+
+    #[test]
+    fn looking_at_the_files_does_not_take_forever() {
+        let hung = || {
+            thread::sleep(Duration::from_secs(2));
+            Err("unreadable")
+        };
+        let refused = Refused { name: "a".into(), reason: "timeout".into() };
+        assert_eq!(look("a".into(), Duration::from_millis(20), hung), Found::Refused(refused));
     }
 
     #[test]
     fn what_cannot_be_taken_over_is_not_found() {
         let file = test_dir("share-dragged").join("a.txt");
         std::fs::write(&file, "a").unwrap();
-        assert!(Dragged::find(vec![file.clone()]).is_some());
-        assert_eq!(Dragged::find(vec![file.with_file_name("nope")]), None);
-        assert_eq!(Dragged::find(vec![file; MAX_BATCH_FILES + 1]), None);
+        assert!(Dragged::find(vec![file.clone()]).is_ok());
+        assert_eq!(Dragged::find(vec![file.with_file_name("nope")]), Err("unreadable"));
+        assert_eq!(Dragged::find(vec![file; MAX_BATCH_FILES + 1]), Err("too_many"));
     }
 
     #[test]
@@ -658,7 +732,7 @@ mod tests {
             let item = DragItem { name: "n".repeat(len), dir: true };
             let found = Dragged { paths: vec!["p".repeat(len); count], items: vec![item; count] };
             let size = |n: Vec<u8>| assert!(n.len() <= found.size(), "{count} x {len}: {}", n.len());
-            size(postcard::to_allocvec(&DragOut::Probed(u64::MAX, Some(found.clone()))).unwrap());
+            size(postcard::to_allocvec(&DragOut::Probed(u64::MAX, Found::Files(found.clone()))).unwrap());
             size(postcard::to_allocvec(&ShareCmd::DragSend { paths: found.paths.clone(), paused: true }).unwrap());
             size(postcard::to_allocvec(&Msg::DragStart { items: found.items.clone() }).unwrap());
         }

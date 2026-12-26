@@ -1,12 +1,13 @@
 //! Windows backend: low-level hooks (WH_MOUSE_LL / WH_KEYBOARD_LL) and SendInput.
 
+use super::track::{Moved, Track};
 use crate::input::{Button, HookHandler, RawEvent, Rect};
 use crate::keymap::{hook_vk, win_key};
 use crate::win::desktop;
 use anyhow::{bail, Result};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -48,12 +49,8 @@ const LLMHF_INJECTED: u32 = 0x01;
 const LLKHF_INJECTED: u32 = 0x10;
 
 static HANDLER: OnceLock<Arc<dyn HookHandler>> = OnceLock::new();
-/// While true the physical cursor is parked at `ANCHOR` and deltas are measured from it.
-static LOCKED: AtomicBool = AtomicBool::new(false);
-static ANCHOR_X: AtomicI32 = AtomicI32::new(0);
-static ANCHOR_Y: AtomicI32 = AtomicI32::new(0);
-static LAST_X: AtomicI32 = AtomicI32::new(i32::MIN);
-static LAST_Y: AtomicI32 = AtomicI32::new(i32::MIN);
+/// Never held during a call to Windows: the hook takes it.
+static TRACK: Mutex<Track> = Mutex::new(Track::new());
 /// Virtual screen (x, y, w, h) used to normalize injected moves. Refreshed by `screens()`,
 /// which runs at startup and at every connection (the same moments the engine re-reads its
 /// display layout), so `move_to` does not call GetSystemMetrics four times per packet.
@@ -140,24 +137,26 @@ pub fn screens() -> Vec<Rect> {
 }
 
 pub fn set_cursor_pos(x: i32, y: i32) {
+    park(x, y);
+    TRACK.lock().unwrap().placed((x, y));
+}
+
+fn park(x: i32, y: i32) {
     on_input_desktop(|| unsafe { SetCursorPos(x, y).is_ok() });
-    LAST_X.store(x, Ordering::SeqCst);
-    LAST_Y.store(y, Ordering::SeqCst);
 }
 
 /// Parks the cursor at the screen center. Swallowed mouse moves leave it there, so
-/// `pt - anchor` is the raw relative movement (no clamping at the screen edge).
+/// `pt - anchor` is the raw relative movement (no clamping at the screen edge). On any thread:
+/// the hook parks it once more at the first move (`Track`).
 pub fn lock_cursor() {
     let (w, h) = primary_size();
     let (ax, ay) = (w / 2, h / 2);
-    ANCHOR_X.store(ax, Ordering::SeqCst);
-    ANCHOR_Y.store(ay, Ordering::SeqCst);
-    set_cursor_pos(ax, ay);
-    LOCKED.store(true, Ordering::SeqCst);
+    TRACK.lock().unwrap().lock((ax, ay));
+    park(ax, ay);
 }
 
 pub fn unlock_cursor() {
-    LOCKED.store(false, Ordering::SeqCst);
+    TRACK.lock().unwrap().unlock();
 }
 
 /// Nothing to do: moves the hook swallows do not move the cursor.
@@ -176,17 +175,15 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 let ev = match wparam.0 as u32 {
                     WM_MOUSEMOVE => {
                         let (x, y) = (ms.pt.x, ms.pt.y);
-                        let (bx, by) = if LOCKED.load(Ordering::SeqCst) {
-                            (ANCHOR_X.load(Ordering::SeqCst), ANCHOR_Y.load(Ordering::SeqCst))
-                        } else {
-                            (LAST_X.load(Ordering::SeqCst), LAST_Y.load(Ordering::SeqCst))
-                        };
-                        let (dx, dy) = if bx == i32::MIN { (0, 0) } else { (x - bx, y - by) };
-                        if !LOCKED.load(Ordering::SeqCst) {
-                            LAST_X.store(x, Ordering::SeqCst);
-                            LAST_Y.store(y, Ordering::SeqCst);
+                        // Its own statement: the lock must be free again before `park`.
+                        let moved = TRACK.lock().unwrap().moved(x, y);
+                        match moved {
+                            Moved::By(dx, dy) => Some(RawEvent::Move { x, y, dx, dy }),
+                            Moved::Park(x, y) => {
+                                park(x, y);
+                                return LRESULT(1);
+                            }
                         }
-                        Some(RawEvent::Move { x, y, dx, dy })
                     }
                     WM_LBUTTONDOWN => Some(RawEvent::Button { button: Button::Left, down: true }),
                     WM_LBUTTONUP => Some(RawEvent::Button { button: Button::Left, down: false }),
@@ -388,23 +385,32 @@ impl Injector {
     }
 
     pub fn key(&self, vk: u16, down: bool) {
-        // The keypad Enter key arrives as VK_RETURN | 0x100 (see `keymap::VK_NUMPAD_ENTER`).
-        let (vk, extended) = win_key(vk);
-        let mut flags = KEYBD_EVENT_FLAGS(0);
-        if extended {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        if !down {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
-        let input = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
-            },
-        };
-        send(&[input]);
+        self.keys(&[(vk, down)]);
+    }
+
+    /// In one `SendInput`: no other input comes in between.
+    pub fn keys(&self, keys: &[(u16, bool)]) {
+        let inputs: Vec<INPUT> = keys.iter().map(|&(vk, down)| key_input(vk, down)).collect();
+        send(&inputs);
+    }
+}
+
+fn key_input(vk: u16, down: bool) -> INPUT {
+    // The keypad Enter key arrives as VK_RETURN | 0x100 (see `keymap::VK_NUMPAD_ENTER`).
+    let (vk, extended) = win_key(vk);
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+        },
     }
 }
 

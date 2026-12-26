@@ -32,8 +32,8 @@
 //! left button. While it waits for them the cursor is held, also in `LOCAL`.
 //!
 //! With the left button held here, a crossing first asks the sharing what is dragged (`source`).
-//! If it is files, Esc ends the drag here and they go over; else, or without an answer in time,
-//! only the control does.
+//! If it is files, Esc ends the drag here and they go over. Files that cannot go stay, and the
+//! user is told. Without files, or word of any in time, only the control goes over.
 //!
 //! Our own injected events never reach `on_event` (Windows flags them as injected, the
 //! macOS backend marks them), so only real local input can take control back.
@@ -42,18 +42,18 @@ mod drag;
 mod source;
 
 use self::drag::{Cursor, DragEngine, Injection, Job, Local, VK_ESCAPE};
-use self::source::Source;
+use self::source::{Over, Source, Word};
 use crate::config::Settings;
 use crate::conn::{Closer, EngineLink, SessionInfo};
 use crate::dragstate::{Action, Crossing, Input};
 use crate::input::{
     is_failsafe, update_mods, Button, Desktop, Edge, HookHandler, RawEvent, Rect, MOD_ALT, MOD_CTRL, MOD_SHIFT,
 };
-use crate::ipc::{Event, State};
+use crate::ipc::{BatchResult, Event, FileDir, State};
 use crate::keymap::{remap_mac_to_win, remap_win_to_mac, win_ime_key_to_mac};
 use crate::platform::{self, Injector};
 use crate::protocol::{seq_newer, DragItem, MotionPacket, Msg, Os};
-use crate::share::{DragOut, Dragged, Share, ShareCmd, ShareOut};
+use crate::share::{DragOut, Found, Refused, Share, ShareCmd, ShareOut};
 use crate::udpcrypt;
 use log::{info, warn};
 use std::collections::HashSet;
@@ -196,6 +196,20 @@ fn start_messages(ratio: f32, items: Option<Vec<DragItem>>) -> Vec<Msg> {
 fn start_commands(paths: Option<Vec<String>>, paused: bool) -> Vec<ShareCmd> {
     let drag = paths.map(|paths| ShareCmd::DragSend { paths, paused });
     drag.into_iter().chain([ShareCmd::Push]).collect()
+}
+
+/// What the user is told of files that were dragged over and stay here.
+fn refusal(Refused { name, reason }: Refused) -> Event {
+    let result = BatchResult::Failed { reason };
+    let dir = FileDir::Send;
+    Event::Batch { dir, name, folder: false, count: 0, ok: 0, failed: 0, result, clip: false, drag: true }
+}
+
+/// The keys that end an OS drag: Esc, once the `held` keys and those of `mods` are let go. With
+/// Ctrl or Alt down Windows takes Esc for itself, and the drag would go on.
+fn escape_keys(held: impl IntoIterator<Item = u16>, mods: u8) -> Vec<(u16, bool)> {
+    let up = held.into_iter().chain(modifier_keys(mods)).map(|vk| (vk, false));
+    up.chain([(VK_ESCAPE, true), (VK_ESCAPE, false)]).collect()
 }
 
 /// Keys/buttons we injected on behalf of the other machine and have not released yet.
@@ -367,7 +381,8 @@ impl Peer {
             ShareOut::Event(e) => {
                 let _ = self.events.send(e);
             }
-            ShareOut::Drag(DragOut::Probed(probe, files)) => self.probed(probe, files),
+            ShareOut::Drag(DragOut::Dragging(probe, name)) => self.dragging(probe, name),
+            ShareOut::Drag(DragOut::Probed(probe, found)) => self.probed(probe, found),
             ShareOut::Drag(d) => self.drag.share_out(d),
         }
     }
@@ -709,7 +724,8 @@ impl Peer {
     fn cross(&self, h: &mut HookState, ratio: f32) -> bool {
         match h.source.cross(ratio, Instant::now()) {
             Crossing::Cross => {
-                self.start_forwarding(h, ratio, None);
+                let over = h.source.unanswered(ratio);
+                self.start_forwarding(h, over);
                 true
             }
             Crossing::Probe => {
@@ -720,32 +736,33 @@ impl Peer {
         }
     }
 
-    /// The answer to a probe: the crossing that waited for it goes on. Not on the hook thread.
-    fn probed(&self, probe: u64, files: Option<Dragged>) {
-        let waiting = |h: &mut HookState| {
-            let may_cross = h.link.is_some()
-                && self.sharing.load(Ordering::SeqCst)
-                && self.mode.load(Ordering::SeqCst) == LOCAL
-                && !self.drag.busy();
-            h.source.answered(probe, Instant::now()).filter(|_| may_cross)
-        };
-        if waiting(&mut self.hook.lock().unwrap()).is_none() {
-            return;
-        }
-        if files.is_some() {
-            // Before control goes over, or the button's release could drop the files here. Not
-            // under the hook lock, so again: the button may be up by the time this is done.
+    /// Files are dragged here. Whether or not they can go over, their drag must end first, or the
+    /// button's release would drop them here. Not on the hook thread, nor under its lock.
+    fn dragging(&self, probe: u64, name: String) {
+        let word = self.hook.lock().unwrap().source.dragging(probe, name, Instant::now());
+        if word != Word::Ignore {
             self.inject_escape();
         }
-        let mut h = self.hook.lock().unwrap();
-        if let Some(ratio) = waiting(&mut h) {
-            self.start_forwarding(&mut h, ratio, files);
+        if let Word::EndLate(refused) = word {
+            let _ = self.events.send(refusal(refused));
         }
     }
 
-    /// LOCAL to FORWARDING at `ratio` along the edge: the other machine takes over our input,
-    /// and drags `files` on.
-    fn start_forwarding(&self, h: &mut HookState, ratio: f32, files: Option<Dragged>) {
+    /// The answer to a probe: the crossing that waited for it goes on.
+    fn probed(&self, probe: u64, found: Found) {
+        let mut h = self.hook.lock().unwrap();
+        let may_cross = h.link.is_some()
+            && self.sharing.load(Ordering::SeqCst)
+            && self.mode.load(Ordering::SeqCst) == LOCAL
+            && !self.drag.busy();
+        if let Some(over) = h.source.answered(probe, found, may_cross, Instant::now()) {
+            self.start_forwarding(&mut h, over);
+        }
+    }
+
+    /// LOCAL to FORWARDING: the other machine takes over our input, and drags the files on.
+    fn start_forwarding(&self, h: &mut HookState, over: Over) {
+        let Over { ratio, files, refused } = over;
         h.sent = Sent::default(); // the other machine released everything when we last left
         h.source.crossed(files.is_some());
         let (paths, items) = files.map(|f| (f.paths, f.items)).unzip();
@@ -757,6 +774,9 @@ impl Peer {
             for cmd in start_commands(paths, !self.sharing.load(Ordering::SeqCst)) {
                 self.share.send(cmd);
             }
+        }
+        if let Some(refused) = refused {
+            let _ = self.events.send(refusal(refused));
         }
         self.mode.store(FORWARDING, Ordering::SeqCst);
         platform::lock_cursor();
@@ -978,7 +998,7 @@ impl Peer {
         self.release_injected();
         let (x, y) = self.desk.lock().unwrap().place(self.edge(), ratio, self.inset());
         {
-            let _h = self.hook.lock().unwrap();
+            let mut h = self.hook.lock().unwrap();
             if self.mode.load(Ordering::SeqCst) == FORWARDING {
                 // Both cursors crossed at the same moment: the other side wins.
                 platform::unlock_cursor();
@@ -991,6 +1011,7 @@ impl Peer {
                 // Injected (and marked), so our own hook does not mistake it for local input.
                 self.inj.move_to(x, y, 0, 0);
             }
+            h.source.end(); // no crossing from here waits any more
             self.mode.store(CONTROLLED, Ordering::SeqCst);
         }
         self.status(State::Controlled);
@@ -1080,18 +1101,13 @@ impl Peer {
 
     /// Ends the OS drag on this machine. Neither on the hook thread nor under its lock.
     fn inject_escape(&self) {
-        // With Ctrl or Alt held Windows takes Esc for itself, and the drag would go on.
-        self.release_keys(&mut self.held.lock().unwrap());
-        if cfg!(windows) {
-            // Also those held on this machine's keyboard (macOS goes by the event's flags), as for
-            // the switch hotkey. `HookState::mods` keeps them: the hook does not see what is injected.
-            let mods = self.hook.lock().unwrap().mods;
-            for vk in modifier_keys(mods) {
-                self.inj.key(vk, false);
-            }
-        }
-        self.inj.key(VK_ESCAPE, true);
-        self.inj.key(VK_ESCAPE, false);
+        // Also those held on this machine's keyboard (macOS goes by the event's flags), as for the
+        // switch hotkey. `HookState::mods` keeps them: the hook does not see what is injected.
+        let mods = if cfg!(windows) { self.hook.lock().unwrap().mods } else { 0 };
+        let mut held = self.held.lock().unwrap();
+        let keys = escape_keys(held.keys.drain().map(|vk| self.translate_key(vk)), mods);
+        // In one go: a held key repeats, and must not come between.
+        self.inj.keys(&keys);
     }
 
     /// Releases every key/button we pressed on behalf of the other machine.
@@ -1486,6 +1502,13 @@ mod tests {
         assert_eq!(start_commands(None, false), [ShareCmd::Push]);
         let send = ShareCmd::DragSend { paths: paths.clone(), paused: true };
         assert_eq!(start_commands(Some(paths), true), [send, ShareCmd::Push]);
+    }
+
+    #[test]
+    fn escape_comes_after_every_key_is_let_go() {
+        assert_eq!(escape_keys([], 0), [(VK_ESCAPE, true), (VK_ESCAPE, false)]);
+        let keys = [(0x41, false), (0xA2, false), (0xA3, false), (VK_ESCAPE, true), (VK_ESCAPE, false)];
+        assert_eq!(escape_keys([0x41], MOD_CTRL), keys);
     }
 
     #[test]

@@ -478,7 +478,7 @@ impl DragEngine {
 
 fn drag_input(out: DragOut) -> Option<Input> {
     Some(match out {
-        DragOut::Probed(..) => return None, // of the sending side
+        DragOut::Dragging(..) | DragOut::Probed(..) => return None, // of the sending side
         DragOut::Ready => Input::SourceReady,
         DragOut::Began => Input::Began,
         DragOut::Ended { dropped } => Input::Ended { dropped },
@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn what_the_sharing_says_becomes_a_step() {
-        assert_eq!(drag_input(DragOut::Probed(1, None)), None);
+        assert_eq!(drag_input(DragOut::Probed(1, crate::share::Found::Nothing)), None);
         assert_eq!(drag_input(DragOut::Ready), Some(SourceReady));
         assert_eq!(drag_input(DragOut::Began), Some(Began));
         assert_eq!(drag_input(DragOut::Ended { dropped: true }), Some(Ended { dropped: true }));

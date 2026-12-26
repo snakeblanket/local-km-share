@@ -670,6 +670,12 @@ impl Injector {
         }
     }
 
+    pub fn keys(&self, keys: &[(u16, bool)]) {
+        for &(vk, down) in keys {
+            self.key(vk, down);
+        }
+    }
+
     pub fn key(&self, vk: u16, down: bool) {
         let Some(code) = vk_to_mac(vk) else {
             log::debug!("no macOS keycode for VK {vk:#x}");
