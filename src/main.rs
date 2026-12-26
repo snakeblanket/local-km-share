@@ -72,9 +72,14 @@ fn main() -> Result<()> {
     run_engine(&cli.config, ipc::commands, local_share, || {})
 }
 
-/// Clipboard and files in this process.
+/// Clipboard and files in this process. Only for `run_engine`: on macOS the drag window needs
+/// the application that `platform::run_hook` runs.
 fn local_share(clipboard_on: bool, out: Sender<ShareOut>) -> Arc<dyn Share> {
-    Arc::new(share::LocalShare::new(clipboard_on, out, Arc::new(dragui::NoUi)))
+    #[cfg(target_os = "macos")]
+    let ui = dragui::MacUi::new();
+    #[cfg(not(target_os = "macos"))]
+    let ui = dragui::NoUi;
+    Arc::new(share::LocalShare::new(clipboard_on, out, Arc::new(ui)))
 }
 
 /// The engine, until it exits. `commands` is called once the settings and the key are in,
@@ -139,7 +144,7 @@ fn run_engine(
         }
     })?;
 
-    // Blocks: the hook (and its event loop) must live on this thread.
+    // Blocks: the OS event loop must live on this thread.
     platform::run_hook(peer)
 }
 

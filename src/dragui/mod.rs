@@ -4,9 +4,14 @@
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::MacUi;
+
 /// What happens to the window of `DragUi::show`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)] // made by the platform windows, from them on
+#[cfg_attr(windows, allow(dead_code))] // made by the platform window, from it on
 pub enum UiEvent {
     /// The window is under the cursor: a button press on it starts the drag.
     Ready,

@@ -2,10 +2,13 @@
 //!
 //! The tap and event-creation calls are declared directly against the CoreGraphics C API
 //! (stable ABI); `core-graphics` / `core-foundation` provide the geometry types and run loop.
+//!
+//! The tap has a thread of its own, so nothing the main thread does can hold up input. The main
+//! thread runs the `NSApplication` that the drag window (`dragui::MacUi`) needs.
 
 use crate::input::{Button, HookHandler, RawEvent, Rect};
 use crate::keymap::{caps_is_new_press, mac_to_vk, vk_to_mac};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
@@ -13,10 +16,16 @@ use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
 use core_foundation::string::CFString;
 use core_foundation::string::CFStringRef;
 use core_graphics::geometry::{CGPoint, CGRect};
+use objc2::rc::Retained;
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply};
+use objc2_foundation::{ns_string, NSActivityOptions, NSProcessInfo};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 type CFRef = *mut c_void;
@@ -34,6 +43,13 @@ extern "C" {
     fn CFMachPortCreateRunLoopSource(allocator: *const c_void, port: CFRef, order: isize) -> CFRef;
     fn CFRunLoopAddSource(rl: *const c_void, source: CFRef, mode: *const c_void);
 }
+
+extern "C" {
+    /// pthread/qos.h
+    fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+}
+
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -179,7 +195,7 @@ pub fn init() {
     }
 }
 
-/// No-op: the event tap and run loop threads already run at user-interactive QoS.
+/// No-op: the event tap's thread asks for user-interactive QoS itself (`run_hook`).
 pub fn boost_thread_priority() {}
 
 /// All active displays in global coordinates (main display at the origin).
@@ -431,9 +447,31 @@ extern "C" fn tap_callback(_proxy: CFRef, kind: u32, ev: CFRef, _user: *mut c_vo
     }
 }
 
-/// Installs the event tap and runs the current thread's run loop (blocks).
+/// Installs the event tap on its own thread and runs the application on this one, which must be
+/// the main thread (blocks).
 pub fn run_hook(handler: Arc<dyn HookHandler>) -> Result<()> {
+    let Some(mtm) = MainThreadMarker::new() else { bail!("the hook must be started on the main thread") };
     let _ = HANDLER.set(handler);
+    let (tx, installed) = mpsc::channel();
+    thread::Builder::new().name("event-tap".into()).spawn(move || {
+        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+        let result = install_tap();
+        let ok = result.is_ok();
+        let _ = tx.send(result);
+        if ok {
+            CFRunLoop::run_current();
+            // Only when the system took the tap away: there is no input to share without it.
+            log::error!("the event tap is gone");
+            crate::status::shutdown(1);
+        }
+    })?;
+    installed.recv().context("the event tap thread ended")??;
+    run_app(mtm);
+    Ok(())
+}
+
+/// Installs the event tap on the current thread's run loop.
+fn install_tap() -> Result<()> {
     let mask = [
         LEFT_DOWN,
         LEFT_UP,
@@ -468,8 +506,39 @@ pub fn run_hook(handler: Arc<dyn HookHandler>) -> Result<()> {
         CFRunLoopAddSource(rl.as_concrete_TypeRef() as *const c_void, source, kCFRunLoopCommonModes as *const c_void);
         CGEventTapEnable(tap, true);
     }
-    CFRunLoop::run_current();
     Ok(())
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and this type has no `Drop`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct AppDelegate;
+
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        /// Logging out asks an application to quit instead of sending SIGTERM, and AppKit would
+        /// then just exit: keys could stay held on the other machine.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            crate::status::shutdown(0)
+        }
+    }
+);
+
+/// Runs the main thread's event loop as an application without a Dock icon or menu bar.
+fn run_app(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let delegate: Retained<AppDelegate> = unsafe { msg_send![AppDelegate::alloc(mtm), init] };
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    // An application without a visible window is put to App Nap, which would delay input.
+    let _awake = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+        NSActivityOptions::UserInitiatedAllowingIdleSystemSleep | NSActivityOptions::LatencyCritical,
+        ns_string!("sharing the mouse and keyboard"),
+    );
+    app.run();
 }
 
 // ---------------------------------------------------------------- injection
