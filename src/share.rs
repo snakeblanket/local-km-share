@@ -274,7 +274,7 @@ mod tests {
         assert_eq!(route(&Msg::BlobStart { id: FILE_ID_BIT | 1, kind: file, len: 1 }), Route::File);
         assert_eq!(route(&Msg::BlobStart { id: 1, kind: BlobKind::ClipboardImage, len: 1 }), Route::Image);
         for m in [
-            Msg::FilesOffer { batch: 1, root: None, count: 1, total: 1, empty_dirs: vec![], clip: false },
+            Msg::FilesOffer { batch: 1, root: None, count: 1, total: 1, empty_dirs: vec![], clip: false, drag: false },
             Msg::FilesReply { batch: 1, accept: true, reason: None },
             Msg::FilesDone { batch: 1, sent: 1, failed: 0 },
             Msg::FilesCancel { batch: 1, reason: None },

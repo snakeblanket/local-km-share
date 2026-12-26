@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-pub const VERSION: u8 = 11;
+pub const VERSION: u8 = 12;
 
 /// Largest TCP frame accepted; bounds the allocation a peer can cause.
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
@@ -50,6 +50,13 @@ pub const FMT_RTF: &str = "rtf";
 pub struct ClipItem {
     pub format: String,
     pub data: Vec<u8>,
+}
+
+/// One top-level file or folder of a drag (`Msg::DragStart`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DragItem {
+    pub name: String,
+    pub dir: bool,
 }
 
 /// Chunked transfers (`Msg::Blob*`): bytes per `BlobChunk`.
@@ -245,6 +252,8 @@ pub enum Msg {
         /// A copied file list for the other computer's clipboard (see `filexfer`): `root` is
         /// then the one folder its top-level items are in.
         clip: bool,
+        /// The files of a drag (v12): they follow the `DragStart` sent before.
+        drag: bool,
     },
     /// Receiver -> sender: the answer to `FilesOffer`; `reason` when refused.
     FilesReply {
@@ -266,6 +275,12 @@ pub enum Msg {
     },
     /// The sender's user asked for the receiver's Ctrl+Alt+Del screen (v11; Windows only).
     SecureAttention,
+    /// Sender -> receiver: files are being dragged across (v12), right after `EnterScreen`.
+    DragStart {
+        items: Vec<DragItem>,
+    },
+    /// Sender -> receiver: the dragged files will not come (v12).
+    DragCancel,
 }
 
 /// True if `seq` is newer than `last` (wrapping comparison).
@@ -420,9 +435,18 @@ mod tests {
                 total: 1 << 33,
                 empty_dirs: vec!["빈/폴더".into(), String::new()],
                 clip: false,
+                drag: false,
             },
-            Msg::FilesOffer { batch: 4, root: None, count: 1, total: 5, empty_dirs: vec![], clip: false },
-            Msg::FilesOffer { batch: 5, root: Some("clip".into()), count: 2, total: 9, empty_dirs: vec![], clip: true },
+            Msg::FilesOffer { batch: 4, root: None, count: 1, total: 5, empty_dirs: vec![], clip: false, drag: false },
+            Msg::FilesOffer {
+                batch: 5,
+                root: Some("clip".into()),
+                count: 2,
+                total: 9,
+                empty_dirs: vec![],
+                clip: true,
+                drag: false,
+            },
             Msg::FilesReply { batch: 3, accept: false, reason: Some("too_many".into()) },
             Msg::FilesReply { batch: 3, accept: true, reason: None },
             Msg::FilesDone { batch: 3, sent: 11, failed: 1 },
@@ -478,7 +502,21 @@ mod tests {
         assert!(clip_within_limits(1000, MAX_CLIP_FILES_BYTES));
         assert!(!clip_within_limits(1001, 0));
         assert!(!clip_within_limits(1, MAX_CLIP_FILES_BYTES + 1));
-        assert_eq!(VERSION, 11);
+        assert_eq!(VERSION, 12);
+    }
+
+    #[test]
+    fn drag_messages_round_trip() {
+        let msgs = [
+            Msg::DragStart { items: vec![DragItem { name: "사진".into(), dir: true }] },
+            Msg::DragCancel,
+            Msg::FilesOffer { batch: 6, root: None, count: 1, total: 5, empty_dirs: vec![], clip: false, drag: true },
+        ];
+        let mut buf = Vec::new();
+        for m in &msgs {
+            encode_msg(m, &mut buf).unwrap();
+            assert_eq!(&decode_msg(&buf).unwrap(), m);
+        }
     }
 
     #[test]
@@ -493,11 +531,15 @@ mod tests {
         let cancel = postcard::to_stdvec(&Msg::BlobCancel { id: 0 }).unwrap()[0];
         let first = |m: Msg| postcard::to_stdvec(&m).unwrap()[0];
         assert_eq!(first(Msg::ClipboardRich { items: vec![] }), cancel + 1);
-        let offer = Msg::FilesOffer { batch: 0, root: None, count: 0, total: 0, empty_dirs: vec![], clip: false };
+        let offer =
+            Msg::FilesOffer { batch: 0, root: None, count: 0, total: 0, empty_dirs: vec![], clip: false, drag: false };
         assert_eq!(first(offer), cancel + 2);
         assert_eq!(first(Msg::FilesReply { batch: 0, accept: true, reason: None }), cancel + 3);
         assert_eq!(first(Msg::FilesDone { batch: 0, sent: 0, failed: 0 }), cancel + 4);
         assert_eq!(first(Msg::FilesCancel { batch: 0, reason: None }), cancel + 5);
+        assert_eq!(first(Msg::SecureAttention), cancel + 6);
+        assert_eq!(first(Msg::DragStart { items: vec![] }), cancel + 7);
+        assert_eq!(first(Msg::DragCancel), cancel + 8);
     }
 
     #[test]

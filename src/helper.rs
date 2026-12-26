@@ -385,7 +385,7 @@ mod tests {
     }
 
     fn offer(batch: u32) -> Msg {
-        Msg::FilesOffer { batch, root: None, count: 3, total: 6, empty_dirs: vec![], clip: false }
+        Msg::FilesOffer { batch, root: None, count: 3, total: 6, empty_dirs: vec![], clip: false, drag: false }
     }
 
     fn cancelled(batch: u32) -> Msg {
