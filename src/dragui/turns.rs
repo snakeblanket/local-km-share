@@ -22,7 +22,9 @@ impl Turns {
         turn
     }
 
-    /// A drag begun from this window may go on, also when a newer window has replaced it.
+    /// A drop from this window may still get its files, also when a newer window has replaced it.
+    /// On macOS its drag may go on until then; on Windows it is ended (`winparts::next`), and only
+    /// a drop already under way completes.
     pub fn may_drop(&self, turn: u64) -> bool {
         turn > self.cancelled.load(Ordering::SeqCst)
     }

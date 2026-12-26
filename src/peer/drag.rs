@@ -3,7 +3,7 @@
 //! Steps come from many threads (network, input hook, sharing, timer). One lock covers a step
 //! and the queuing of what it asks for, so the job thread injects in the order of the steps.
 //! What goes to the sharing is sent within the step, except that the drag window is cancelled
-//! by the job thread: after the Esc of a running drag, or once the button is up before that.
+//! by the job thread, after the Esc and before the button goes up.
 //!
 //! Locks are taken in the order hook, drag, cursor.
 
@@ -120,6 +120,8 @@ struct Drag {
     lifts: u32,
     /// A desktop switch cancelled a drag: the desktop left did not see its Esc and release.
     unseen: bool,
+    /// Why the drag is given up, if the user is to be told (as in `BatchResult::Failed`).
+    failure: Option<&'static str>,
     from_peer: Muted,
     local: Muted,
 }
@@ -204,7 +206,10 @@ impl DragEngine {
                 Action::CancelSource => self.job(Job::Hide(turn.0)),
                 // `Discard` always follows, and `DragDiscard` does both.
                 Action::CancelFiles => {}
-                Action::Discard => self.share.send(ShareCmd::DragDiscard),
+                Action::Discard => {
+                    let reason = d.failure.take().unwrap_or("cancelled").into();
+                    self.share.send(ShareCmd::DragDiscard { reason });
+                }
             }
         }
         self.free_cursor(d);
@@ -475,6 +480,7 @@ impl DragEngine {
         let mut d = self.drag.lock().unwrap();
         if d.state.turn() == turn {
             warn!("the drag did not start in time: cancelled");
+            d.failure = Some("timeout");
             self.step_in(&mut d, Input::Cancel);
         }
     }
@@ -515,7 +521,8 @@ mod tests {
             let name = match cmd {
                 ShareCmd::DragShow { items } => format!("show {}", items.len()),
                 ShareCmd::DragHide => "hide".into(),
-                ShareCmd::DragDiscard => "discard".into(),
+                ShareCmd::DragDiscard { reason } if reason == "cancelled" => "discard".into(),
+                ShareCmd::DragDiscard { reason } => format!("discard {reason}"),
                 other => format!("{other:?}"),
             };
             self.0.lock().unwrap().push(name);
@@ -621,8 +628,8 @@ mod tests {
         r.drag(&[SourceReady]);
         r.engine.step(Leave);
         r.engine.job(Job::ReleaseInjected);
-        // The sharing hears of the discard at once, of the window only after the release.
-        assert_eq!(r.log(), ["show 1", "discard", "Press", "Escape", "Lift", "hide", "release"]);
+        // The sharing hears of the discard at once, of the window only after the Esc.
+        assert_eq!(r.log(), ["show 1", "discard", "Press", "Escape", "hide", "Lift", "release"]);
     }
 
     #[test]
@@ -657,10 +664,10 @@ mod tests {
         r.work();
         r.drag(&[]);
         thread::sleep(Duration::from_millis(300));
-        assert_eq!(r.log(), ["show 1", "discard", "hide"]);
+        assert_eq!(r.log(), ["show 1", "discard timeout", "hide"]);
         r.drag(&[SourceReady]);
         thread::sleep(Duration::from_millis(300));
-        assert_eq!(r.log(), ["show 1", "Press", "discard", "Escape", "Lift", "hide"]);
+        assert_eq!(r.log(), ["show 1", "Press", "discard timeout", "Escape", "hide", "Lift"]);
         // One that got on in time is left alone.
         r.drag(&[SourceReady, Began]);
         thread::sleep(Duration::from_millis(300));

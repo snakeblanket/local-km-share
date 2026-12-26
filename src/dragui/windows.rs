@@ -6,7 +6,7 @@
 //! cancelled, is in `Turns`, which every step of a drag asks.
 
 use super::turns::Turns;
-use super::winparts::{hdrop, hdrop_paths, next, step, Answer, Next};
+use super::winparts::{hdrop, hdrop_paths, next, step, taken, Answer, Next};
 use super::{DragUi, Reply, UiEvent};
 use crate::platform;
 use log::warn;
@@ -358,7 +358,7 @@ impl Ui {
         if result.is_err() {
             warn!("the files could not be dragged: {}", result.message());
         }
-        let dropped = result == DRAGDROP_S_DROP && effect == DROPEFFECT_COPY;
+        let dropped = taken(result == DRAGDROP_S_DROP, effect.0);
         let _ = up.shown.events.send(UiEvent::Ended { dropped });
         self.close();
         let waiting = self.waiting.take();
@@ -456,7 +456,8 @@ fn nudge() {
 
 // ---------------------------------------------------------------- what is dragged here
 
-#[implement(IDropTarget)]
+// Not agile: these belong to the STA thread, and hold what no other may touch.
+#[implement(IDropTarget, Agile = false)]
 struct Target {
     hwnd: HWND,
     answer: Answer,
@@ -552,7 +553,7 @@ fn files_format() -> FORMATETC {
 
 // ---------------------------------------------------------------- what is dragged from here
 
-#[implement(IDropSource)]
+#[implement(IDropSource, Agile = false)]
 struct Source(Rc<Up>);
 
 #[allow(non_snake_case)]
@@ -570,7 +571,7 @@ impl IDropSource_Impl for Source_Impl {
     }
 }
 
-#[implement(IDataObject)]
+#[implement(IDataObject, Agile = false)]
 struct Files(Rc<Up>);
 
 #[allow(non_snake_case)]

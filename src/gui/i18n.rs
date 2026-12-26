@@ -55,6 +55,7 @@ pub fn file_error(reason: &str) -> T {
         "busy" => T::FileFailBusy,
         "too_large" => T::FileFailTooLarge,
         "unreadable" => T::FileFailUnreadable,
+        "links" => T::FileFailLinks,
         "not_connected" => T::FileFailNotConnected,
         "paused" => T::FileFailPaused,
         "cancelled" => T::FileFailCancelled,
@@ -268,6 +269,10 @@ tr! {
     FileFailBusy => ("다른 파일을 주고받는 중이에요", "Another transfer is still going on"),
     FileFailTooLarge => ("파일이 너무 커요 (최대 256MB)", "The file is too large (256 MB at most)"),
     FileFailUnreadable => ("파일을 읽을 수 없어요", "The file can't be read"),
+    FileFailLinks => (
+        "심볼릭 링크나 특수 파일이 들어 있어 끌어다 놓을 수 없어요",
+        "It contains symbolic links or special files, which can't be dragged across"
+    ),
     FileFailNotConnected => ("연결된 기기가 없어요", "No device is connected"),
     FileFailPaused => ("일시 중지 중이에요", "Sharing is paused"),
     FileFailCancelled => ("취소되었어요", "Cancelled"),
@@ -330,6 +335,11 @@ mod tests {
         assert_eq!(pair_error("too_many_attempts"), T::ErrTooMany);
         assert_eq!(pair_error("failed"), T::ErrFailed);
         assert_eq!(pair_error("zzz"), T::ErrFailed);
+    }
+
+    #[test]
+    fn dragged_links_have_a_reason_of_their_own() {
+        assert_eq!(file_error("links"), T::FileFailLinks);
     }
 
     #[test]

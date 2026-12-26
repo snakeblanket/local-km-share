@@ -16,6 +16,8 @@ enum Drag {
     /// Esc is on its way.
     Ending(String),
     Ended(String),
+    /// The user cancelled it: there is none any more, whatever the answer.
+    Cancelled,
 }
 
 struct Probe {
@@ -80,6 +82,18 @@ impl Source {
         *self = Source { probes: self.probes, ..Source::default() };
     }
 
+    /// Esc went down here: no drag of this press so far goes over, though the crossing that asks
+    /// about it does. Whether what is dragged is to be told apart from now on (`ShareCmd::DragArm`):
+    /// on macOS the cancelled drag's files are still found otherwise.
+    pub fn escape(&mut self, now: Instant) -> bool {
+        self.late = None;
+        if let Some(probe) = &mut self.probe {
+            probe.drag = Drag::Cancelled;
+            probe.until = probe.until.min(now + PROBE_WAIT);
+        }
+        self.held
+    }
+
     /// The cursor or the hotkey crosses at `ratio`.
     pub fn cross(&mut self, ratio: f32, hotkey: bool, now: Instant) -> Step {
         if let Some(probe) = &mut self.probe {
@@ -107,7 +121,7 @@ impl Source {
     /// The cursor is off the edge: control must not go over from there later. An ended drag
     /// still does, as its files would be lost.
     pub fn left_edge(&mut self) {
-        self.probe.take_if(|p| !p.hotkey && matches!(p.drag, Drag::Unknown | Drag::On(_)));
+        self.probe.take_if(|p| !p.hotkey && !matches!(p.drag, Drag::Ending(_) | Drag::Ended(_)));
     }
 
     /// The last probe.
@@ -125,7 +139,7 @@ impl Source {
         if self.late.take_if(|late| *late == number).is_some() {
             return Some(too_slow(name));
         }
-        let probe = self.probe(number)?;
+        let probe = self.probe(number).filter(|p| p.drag != Drag::Cancelled)?;
         probe.until = now + FILES_WAIT;
         probe.drag = Drag::On(name);
         None
@@ -156,7 +170,7 @@ impl Source {
             return None;
         }
         let (files, refused) = match (&probe.drag, found) {
-            (Drag::Unknown, Found::Nothing) => (None, None),
+            (Drag::Unknown, Found::Nothing) | (Drag::Cancelled, _) => (None, None),
             (Drag::Ended(_), Found::Files(files)) => (Some(files), None),
             (Drag::Ended(_), Found::Refused(refused)) => (None, Some(refused)),
             _ => return None,
@@ -390,6 +404,59 @@ mod tests {
         s.crossed(false);
         s.end();
         assert_eq!(s.dragging(1, "a".into(), now), None, "released");
+    }
+
+    #[test]
+    fn a_drag_cancelled_with_escape_does_not_go_over() {
+        let plain = |ratio| over(ratio, None, None);
+        // Before the crossing: what is asked for later is only what was dragged since.
+        let (mut s, now) = pressed();
+        assert!(s.escape(now), "to be armed again");
+        assert_eq!(s.cross(0.5, false, now), Step::Probe);
+        assert_eq!(s.answered(1, Found::Nothing, true, now), plain(0.5));
+
+        // Before word of files.
+        let (mut s, now) = pressed();
+        s.cross(0.5, false, now);
+        assert!(s.escape(now));
+        assert_eq!(s.dragging(1, "a".into(), now), None);
+        assert!(!s.end_drag(1, now), "no Esc of ours");
+        assert_eq!(s.answered(1, Found::Files(files()), true, now), plain(0.5));
+
+        // While the list is read, which the cancel may cut short: no notice either.
+        for found in [Found::Files(files()), Found::Refused(refused("unreadable"))] {
+            let (mut s, now) = dragging();
+            assert!(s.escape(now));
+            assert!(!s.end_drag(1, now));
+            assert_eq!(s.answered(1, found, true, now), plain(0.5));
+        }
+
+        // Without an answer the crossing goes on in no more time than any other.
+        let (mut s, now) = dragging();
+        s.escape(now);
+        assert_eq!(s.cross(0.75, false, now + PROBE_WAIT), Step::Cross);
+        assert_eq!(Some(s.unanswered(0.75)), plain(0.75));
+
+        // While or after the drag is ended for the crossing.
+        for ended in [false, true] {
+            let (mut s, now) = dragging();
+            assert!(s.end_drag(1, now));
+            if ended {
+                s.ended(1);
+            }
+            s.escape(now);
+            s.ended(1);
+            assert_eq!(s.answered(1, Found::Files(files()), true, now), plain(0.5));
+        }
+
+        // Off the edge nothing crosses later.
+        let (mut s, now) = dragging();
+        s.escape(now);
+        s.left_edge();
+        assert_eq!(s.answered(1, Found::Nothing, true, now), None);
+
+        let mut s = Source::default();
+        assert!(!s.escape(now), "no press");
     }
 
     #[test]

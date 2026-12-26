@@ -859,6 +859,9 @@ impl Peer {
             }
             RawEvent::Key { vk, down: true } => {
                 h.local_keys.insert(vk);
+                if vk == VK_ESCAPE && h.source.escape(Instant::now()) {
+                    self.share.send(ShareCmd::DragArm);
+                }
             }
             RawEvent::Key { vk, down: false } => {
                 h.local_keys.remove(&vk);

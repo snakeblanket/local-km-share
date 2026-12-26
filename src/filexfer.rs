@@ -48,14 +48,16 @@ enum Cmd {
     Hooks(ClipHooks),
     /// The next drag offer goes into the stage this makes.
     ExpectDrag(MakeStage),
-    /// Cancel the drag being received and remove its stage.
-    DropDrag,
+    /// Cancel the drag being received and remove its stage, for this reason (as in `Abort`).
+    DropDrag(&'static str),
     DragHook(DragHook),
     /// A `Blob*` or `Files*` message from the peer, and the link to answer on.
     Blob(Msg, Sender<Msg>),
     /// A folder scan finished (on its own thread, so a slow disk does not stall the worker).
     Scanned {
         gen: u32,
+        /// As in `SendBatch`.
+        folder: bool,
         result: Result<xscan::Scan, ScanError>,
         link: Sender<Msg>,
     },
@@ -177,9 +179,10 @@ impl FileSync {
     }
 
     /// Cancels the drag being received and removes its stage, also one already filled (the
-    /// drop was not taken). The drag hook is not called.
-    pub fn drop_drag(&self) {
-        let _ = self.tx.send(Cmd::DropDrag);
+    /// drop was not taken). The drag hook is not called. Unless `reason` is "cancelled", the
+    /// drag failed for it, and the user is told.
+    pub fn drop_drag(&self, reason: &'static str) {
+        let _ = self.tx.send(Cmd::DropDrag(reason));
     }
 
     /// `done` is called once for each expected stage that reaches an end by itself.
@@ -227,6 +230,7 @@ struct SendBatch {
     link: Sender<Msg>,
     /// The folder's name or the first file's.
     name: String,
+    /// A folder is sent, or for a drag, its first item is one.
     folder: bool,
     count: u32,
     clip: bool,
@@ -340,6 +344,22 @@ fn peer_reason(reason: String) -> String {
     }
 }
 
+/// The outcome of a batch this side ends for `reason`; "cancelled" is the user's own doing.
+fn ended_by(reason: &str) -> BatchResult {
+    if reason == "cancelled" {
+        BatchResult::Cancelled
+    } else {
+        BatchResult::Failed { reason: reason.to_string() }
+    }
+}
+
+/// What a drag is shown as: the name of its first item, and whether that is a folder.
+fn first_item(stage: &Stage) -> (String, bool) {
+    let first = stage.items().into_iter().next();
+    let name = |p: PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    first.map(|(path, dir)| (name(path), dir)).unwrap_or_default()
+}
+
 /// Tells the other computer that the dragged files will not come.
 fn cancel_drag(link: &Sender<Msg>) {
     let _ = link.send(Msg::DragCancel);
@@ -432,12 +452,12 @@ impl Worker {
             Cmd::Hooks(h) => self.hooks = Some(h),
             Cmd::ExpectDrag(make) => {
                 self.filled = None; // the drop it was for is over: left to the cleanup by age
-                self.cancel_drag_recv();
+                self.cancel_drag_recv("cancelled");
                 if let Some(old) = std::mem::replace(&mut self.expected, make()) {
                     old.discard();
                 }
             }
-            Cmd::DropDrag => self.drop_drag(),
+            Cmd::DropDrag(reason) => self.drop_drag(reason),
             Cmd::DragHook(hook) => self.drag_hook = Some(hook),
             Cmd::Blob(msg, reply) => {
                 self.reply = Some(reply.clone());
@@ -446,7 +466,7 @@ impl Worker {
                 }
                 self.on_blob(msg, &reply);
             }
-            Cmd::Scanned { gen, result, link } => self.finish_send(gen, result, link),
+            Cmd::Scanned { gen, folder, result, link } => self.finish_send(gen, folder, result, link),
             Cmd::Side(first) => self.side_bit = if first { SIDE_BIT } else { 0 },
             Cmd::Abort(reason) => self.abort(reason),
         }
@@ -482,15 +502,13 @@ impl Worker {
         let gen = self.scan_gen;
         let (tx, scan_link) = (self.tx.clone(), link);
         let spawned = thread::Builder::new().name("filexfer-scan".into()).spawn(move || {
-            let result = if clip || drag { xscan::scan_clip(&paths) } else { xscan::scan(&paths, folder) };
-            // A drag travels like a copied list, in a folder of its own name.
-            let result = result.map(|mut s| {
-                if drag {
-                    s.root = Some("drag".into());
-                }
-                s
-            });
-            let _ = tx.send(Cmd::Scanned { gen, result, link: scan_link });
+            let result = match (clip, drag) {
+                (_, true) => xscan::scan_drag(&paths),
+                (true, _) => xscan::scan_clip(&paths),
+                _ => xscan::scan(&paths, folder),
+            };
+            let folder = if drag { paths.first().is_some_and(|p| p.is_dir()) } else { folder };
+            let _ = tx.send(Cmd::Scanned { gen, folder, result, link: scan_link });
         });
         match spawned {
             Ok(_) => self.scanning = Some(Scanning { gen, name, folder, clip, drag: dragged }),
@@ -499,8 +517,8 @@ impl Worker {
     }
 
     /// The scan is done: offers the batch, unless it was cancelled meanwhile.
-    fn finish_send(&mut self, gen: u32, result: Result<xscan::Scan, ScanError>, link: Sender<Msg>) {
-        let Some(Scanning { name, folder, clip, drag, .. }) = self.scanning.take_if(|s| s.gen == gen) else { return };
+    fn finish_send(&mut self, gen: u32, folder: bool, result: Result<xscan::Scan, ScanError>, link: Sender<Msg>) {
+        let Some(Scanning { name, clip, drag, .. }) = self.scanning.take_if(|s| s.gen == gen) else { return };
         let drag = drag.is_some();
         let fail = |w: &Worker, reason: &str| {
             if drag {
@@ -512,6 +530,7 @@ impl Worker {
         let scan = match result {
             Ok(s) => s,
             Err(ScanError::Unreadable) => return fail(self, "unreadable"),
+            Err(ScanError::Links) => return fail(self, "links"),
             Err(ScanError::TooMany | ScanError::TooLarge(_)) if clip => return fail(self, "clip_too_large"),
             Err(ScanError::TooMany) => return fail(self, "too_many"),
             Err(ScanError::TooLarge(_)) => return fail(self, "too_large"),
@@ -557,7 +576,7 @@ impl Worker {
             id,
             link,
             name: shown,
-            folder: scan.root.is_some(),
+            folder: if drag { folder } else { scan.root.is_some() },
             count,
             clip,
             drag,
@@ -770,7 +789,7 @@ impl Worker {
         // A drag's batch goes into the stage made for it, with no folder of its own.
         let staged = self.expected.as_ref().filter(|_| drag).map(Stage::incoming);
         if drag && staged.is_none() {
-            return Err("invalid");
+            return Err("cancelled"); // given up here while the other side was still listing it
         }
         let root = root.filter(|_| !drag);
         if clip && !clip_within_limits(count as usize, total) {
@@ -835,9 +854,7 @@ impl Worker {
         }
         let drag = self.expected.take_if(|_| drag);
         // Named after what was dragged, as on the sending side.
-        let first = drag.as_ref().and_then(|s| s.items().into_iter().next());
-        let folder_drag = first.as_ref().is_some_and(|(_, dir)| *dir);
-        let name = first.and_then(|(p, _)| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or(name);
+        let (name, folder_drag) = drag.as_ref().map_or((name, false), first_item);
         self.recv = Some(RecvBatch {
             id: batch,
             clip,
@@ -1053,16 +1070,9 @@ impl Worker {
     }
 
     fn abort(&mut self, reason: &str) {
-        let result = || {
-            if reason == "cancelled" {
-                BatchResult::Cancelled
-            } else {
-                BatchResult::Failed { reason: reason.to_string() }
-            }
-        };
         if let Some(Scanning { name, folder, clip, drag, .. }) = self.scanning.take() {
             drag.iter().for_each(cancel_drag);
-            self.batch_event(FileDir::Send, &name, folder, [0, 0, 0], result(), [clip, drag.is_some()]);
+            self.batch_event(FileDir::Send, &name, folder, [0, 0, 0], ended_by(reason), [clip, drag.is_some()]);
         }
         if let Some(b) = self.send.as_mut() {
             if let Some(o) = b.cur.take() {
@@ -1071,14 +1081,14 @@ impl Worker {
                 let _ = b.link.send(Msg::BlobCancel { id: o.id });
             }
             let _ = b.link.send(Msg::FilesCancel { batch: b.id, reason: Some(reason.to_string()) });
-            self.end_send(result());
+            self.end_send(ended_by(reason));
         }
-        self.cancel_recv(reason, result());
+        self.cancel_recv(reason);
         self.fail_expected();
     }
 
     /// Ends the received batch from this side and tells the sender.
-    fn cancel_recv(&mut self, reason: &str, result: BatchResult) {
+    fn cancel_recv(&mut self, reason: &str) {
         let Some(b) = &self.recv else { return };
         if let Some(reply) = &self.reply {
             // The batch first: told of the file alone, the sender would carry on without it.
@@ -1087,21 +1097,26 @@ impl Worker {
                 let _ = reply.send(Msg::BlobCancel { id });
             }
         }
-        self.end_recv(result, 0);
+        self.end_recv(ended_by(reason), 0);
     }
 
-    fn drop_drag(&mut self) {
-        for stage in [self.expected.take(), self.filled.take()].into_iter().flatten() {
-            stage.discard();
+    fn drop_drag(&mut self, reason: &str) {
+        let receiving = self.recv.as_ref().is_some_and(|b| b.drag.is_some());
+        let stages: Vec<Stage> = [self.expected.take(), self.filled.take()].into_iter().flatten().collect();
+        let first = stages.first().map(first_item);
+        stages.into_iter().for_each(Stage::discard);
+        self.cancel_drag_recv(reason);
+        // Being received, the end of its batch has said so. A cancel is no news.
+        if let (Some((name, folder)), false, true) = (first, receiving, reason != "cancelled") {
+            self.batch_event(FileDir::Recv, &name, folder, [0, 0, 0], ended_by(reason), [false, true]);
         }
-        self.cancel_drag_recv();
     }
 
     /// Cancels a drag being received, without telling the drag hook.
-    fn cancel_drag_recv(&mut self) {
+    fn cancel_drag_recv(&mut self, reason: &str) {
         if let Some(b) = self.recv.as_mut().filter(|b| b.drag.is_some()) {
             b.quiet = true;
-            self.cancel_recv("cancelled", BatchResult::Cancelled);
+            self.cancel_recv(reason);
         }
     }
 }
@@ -2770,6 +2785,47 @@ mod tests {
         rm(&[&d.dir]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_drag_with_a_link_or_special_file_is_refused() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        type Put = fn(&Path);
+        let puts: [Put; 4] = [
+            |d| symlink("a.txt", d.join("f/link")).unwrap(),
+            |d| symlink("f", d.join("link")).unwrap(),
+            |d| drop(UnixListener::bind(d.join("f/s")).unwrap()),
+            |d| drop(UnixListener::bind(d.join("link")).unwrap()),
+        ];
+        for (i, put) in puts.into_iter().enumerate() {
+            let d = dragging("fxl", OFFER_REPLY, |d| {
+                write_file(d, "f/a.txt", 1);
+                put(d);
+                let top = d.join("link");
+                [d.join("f")].into_iter().chain(top.symlink_metadata().is_ok().then_some(top)).collect()
+            });
+            assert_eq!(msg(&d.link), Msg::DragCancel, "no offer ({i})");
+            let failed = final_batch(&d.rx, 3);
+            assert_eq!((failed.2, failed.6), (true, BatchResult::Failed { reason: "links".into() }), "{i}");
+            assert_eq!(drag_cancels(&d.link), 0);
+            rm(&[&d.dir]);
+        }
+    }
+
+    #[test]
+    fn a_failed_drag_is_a_folder_only_if_the_first_item_is() {
+        for (first, folder) in [("a.txt", false), ("f", true)] {
+            let d = dragging("fx-drag-kind", OFFER_REPLY, |d| {
+                write_file(d, "a.txt", 1);
+                write_file(d, "f/b", 1);
+                vec![d.join(first)]
+            });
+            d.answer(false);
+            let failed = final_batch(&d.rx, 3);
+            assert_eq!((failed.1.as_str(), failed.2), (first, folder));
+            rm(&[&d.dir]);
+        }
+    }
+
     #[test]
     fn a_refused_drag_is_cancelled() {
         let d = dragging("fx-drag-refused", OFFER_REPLY, |d| vec![write_file(d, "a", 1)]);
@@ -2964,7 +3020,7 @@ mod tests {
     fn a_drag_offer_without_a_stage_is_refused() {
         let r = receiver("fx-dr-nostage");
         let done = drag_hook(&r.fs);
-        assert_eq!(r.offer_drag(1, 1, 3, &[]), (false, Some("invalid".into())));
+        assert_eq!(r.offer_drag(1, 1, 3, &[]), (false, Some("cancelled".into())), "it was cancelled here meanwhile");
         assert!(empty(&r.dir));
         assert!(not_reported(&done), "no stage came to an end");
         rm(&[&r.dir]);
@@ -3014,7 +3070,7 @@ mod tests {
         assert!(r.offer_drag(1, 1, 50, &[]).0);
         r.start(1, 1, "a", 50);
         r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 1, data: vec![1; 10] }, r.reply.clone());
-        r.fs.drop_drag();
+        r.fs.drop_drag("cancelled");
         loop {
             match msg(&r.replies) {
                 Msg::FilesCancel { batch: 1, reason } => {
@@ -3033,11 +3089,63 @@ mod tests {
         // A stage no offer has come for yet.
         let (s, _, waiting) = stage("fx-dr-drop-waiting", &[drag_item("a", false)]);
         r.fs.expect_drag(move || Some(s));
-        r.fs.drop_drag();
-        assert_eq!(r.offer_drag(2, 1, 1, &[]), (false, Some("invalid".into())));
+        r.fs.drop_drag("cancelled");
+        assert_eq!(r.offer_drag(2, 1, 1, &[]), (false, Some("cancelled".into())));
         assert!(empty(&waiting));
         assert!(not_reported(&done));
         rm(&[&r.dir, &base, &waiting]);
+    }
+
+    #[test]
+    fn a_drag_that_fails_here_is_reported_however_far_its_files_are() {
+        let timeout = || BatchResult::Failed { reason: "timeout".into() };
+        for far in ["waiting", "receiving", "filled"] {
+            let r = receiver("fx-dr-fails");
+            let (s, _, base) = stage("fx-dr-fails-stage", &[drag_item("d", true)]);
+            let done = drag_hook(&r.fs);
+            r.fs.expect_drag(move || Some(s));
+            if far != "waiting" {
+                assert!(r.offer_drag(1, 1, 1, &[]).0);
+            }
+            if far == "filled" {
+                r.file(1, 1, "d/a", b"x");
+                r.done(1, 1, 0);
+                assert!(reported(&done));
+                assert_eq!(drag_batch(&r.rx).0, BatchResult::Done { path: None });
+            }
+            r.fs.drop_drag("timeout");
+            let got = final_batch(&r.rx, 5);
+            assert_eq!((got.0, got.1.as_str(), got.2, got.6), (FileDir::Recv, "d", true, timeout()), "{far}");
+            if far == "receiving" {
+                let cancel = Msg::FilesCancel { batch: 1, reason: Some("timeout".into()) };
+                assert_eq!(msg(&r.replies), cancel, "the other side is told why");
+            }
+            assert!(empty(&base) && not_reported(&done));
+            assert!(r.rx.try_recv().is_err(), "once");
+            // The offer of a big folder comes only now: no second notice for it.
+            assert_eq!(r.offer_drag(2, 1, 1, &[]), (false, Some("cancelled".into())));
+            rm(&[&r.dir, &base]);
+        }
+    }
+
+    #[test]
+    fn dragged_names_that_must_be_cleaned_arrive() {
+        let (da, db) = (xfile::test_dir("fx-dr-clean-a"), xfile::test_dir("fx-dr-clean-b"));
+        let p = connected(&da, &db);
+        let long = "n".repeat(200);
+        let names =
+            if cfg!(windows) { ["x/a_b", "y/a_b", "x/CONx", "y/z"] } else { ["x/a\\b", "y/a_b", "x/a:b", "y/CON"] };
+        let mut paths: Vec<PathBuf> = names.iter().map(|n| write_file(&da, n, 1)).collect();
+        paths.push(write_file(&da, &format!("{long}1"), 1));
+        paths.push(write_file(&da, &format!("{long}2"), 1));
+        let items = xscan::drag_items(&paths).unwrap();
+        let (s, staged, base) = stage("fx-dr-clean-stage", &items);
+        let done = drag_hook(&p.b);
+        p.b.expect_drag(move || Some(s));
+        p.a.send_drag(paths, p.a_to_b.clone());
+        assert!(reported(&done));
+        assert!(staged.iter().all(|p| std::fs::metadata(p).unwrap().len() == 1));
+        rm(&[&da, &db, &base]);
     }
 
     #[test]
@@ -3056,9 +3164,9 @@ mod tests {
                 "abort" => r.fs.abort("paused"),
                 "next" => {
                     r.fs.expect_drag(move || Some(next));
-                    r.fs.drop_drag();
+                    r.fs.drop_drag("cancelled");
                 }
-                _ => r.fs.drop_drag(),
+                _ => r.fs.drop_drag("cancelled"),
             }
             r.offer_drag(2, 1, 1, &[]); // the worker has taken what came before it
             assert_eq!(paths[0].exists(), end != "drop", "{end}");
@@ -3099,8 +3207,8 @@ mod tests {
         assert!(reported(&done));
         r.fs.expect_drag(move || Some(waiting));
         r.fs.expect_drag(move || None);
-        r.fs.drop_drag();
-        assert_eq!(r.offer_drag(2, 1, 1, &[]), (false, Some("invalid".into())));
+        r.fs.drop_drag("cancelled");
+        assert_eq!(r.offer_drag(2, 1, 1, &[]), (false, Some("cancelled".into())));
         assert_eq!(std::fs::read(&paths[0]).unwrap(), b"x");
         assert!(empty(&waiting_base), "the one still waiting is gone");
         assert!(not_reported(&done));

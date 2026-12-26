@@ -8,7 +8,7 @@ use crate::dragstage::{self, Stage};
 use crate::dragstate::FILES_WAIT;
 use crate::dragui::{DragUi, Listing, UiEvent};
 use crate::filexfer::{ClipHooks, FileSync};
-use crate::ipc::Event;
+use crate::ipc::{BatchResult, Event, FileDir};
 use crate::protocol::{is_file_id, BlobKind, DragItem, Msg, MAX_BATCH_FILES, MAX_FRAME};
 use crate::xscan;
 use log::warn;
@@ -42,7 +42,7 @@ pub enum ShareCmd {
     SendFiles { paths: Vec<String>, folder: bool, paused: bool },
     /// The user cancels the file batches in progress.
     CancelFiles,
-    /// The left button went down here (`DragUi::arm`).
+    /// The left button went down here, or Esc with it down (`DragUi::arm`).
     DragArm,
     /// Is something being dragged here? Answered with a `DragOut::Probed` of this number.
     DragProbe(u64),
@@ -53,7 +53,8 @@ pub enum ShareCmd {
     /// Remove the drag window.
     DragHide,
     /// The dragged files are not wanted: stop receiving them and remove them.
-    DragDiscard,
+    /// `reason` is "cancelled", or why the drag failed, which the user is told: "timeout".
+    DragDiscard { reason: String },
 }
 
 /// Files being dragged on this machine.
@@ -72,7 +73,10 @@ impl Dragged {
         if paths.len() > MAX_BATCH_FILES {
             return Err("too_many");
         }
-        let items = xscan::drag_items(&paths).map_err(|_| "unreadable")?;
+        let items = xscan::drag_items(&paths).map_err(|e| match e {
+            xscan::ScanError::Links => "links",
+            _ => "unreadable",
+        })?;
         let paths = paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let found = Dragged { paths, items };
         if found.size() > MAX_FRAME {
@@ -336,31 +340,31 @@ impl LocalShare {
         let mine = self.next_window();
         let Some(events) = self.window_events(mine) else {
             self.files.expect_drag(|| None);
-            self.files.drop_drag();
-            let _ = self.out.send(ShareOut::Drag(DragOut::Files { ok: false }));
-            return;
+            self.files.drop_drag("cancelled");
+            return no_stage(&self.out, &items, "failed");
         };
         let (ui, window, out, base) = (self.ui.clone(), self.window.clone(), self.out.clone(), self.drag_dir.clone());
         // Also without a stage: a later `drop_drag` must not reach the drag before this one.
         self.files.expect_drag(move || {
             let stage = if items.len() > MAX_BATCH_FILES {
                 warn!("{} dragged items are too many to stage", items.len());
-                None
+                Err("too_many")
             } else {
-                Stage::create(&base, &items).inspect_err(|e| warn!("dragged files cannot be staged: {e}")).ok()
+                Stage::create(&base, &items).map_err(|e| {
+                    warn!("dragged files cannot be staged: {e}");
+                    "disk"
+                })
             };
             // Held so that a window ended meanwhile is not shown, and one shown now is still
             // ended by a later `DragHide`.
             let current = window.lock().unwrap();
             if *current == mine {
                 match &stage {
-                    Some(stage) => ui.show(stage.items(), events),
-                    None => {
-                        let _ = out.send(ShareOut::Drag(DragOut::Files { ok: false }));
-                    }
+                    Ok(stage) => ui.show(stage.items(), events),
+                    Err(reason) => no_stage(&out, &items, reason),
                 }
             }
-            stage
+            stage.ok()
         });
     }
 
@@ -447,19 +451,40 @@ impl Share for LocalShare {
                 self.next_window();
                 self.ui.cancel();
             }
-            ShareCmd::DragDiscard => {
+            ShareCmd::DragDiscard { reason } => {
                 self.next_window();
-                self.files.drop_drag();
+                self.files.drop_drag(abort_reason(&reason));
             }
         }
     }
 }
 
-/// The file worker's name for an `Abort` reason.
+/// The drag cannot go on here: ends it, and tells the user, as the other machine only hears that
+/// it is over.
+fn no_stage(out: &Sender<ShareOut>, items: &[DragItem], reason: &str) {
+    let _ = out.send(ShareOut::Drag(DragOut::Files { ok: false }));
+    let (name, folder) = items.first().map(|i| (i.name.clone(), i.dir)).unwrap_or_default();
+    let result = BatchResult::Failed { reason: reason.into() };
+    let dir = FileDir::Recv;
+    let _ = out.send(ShareOut::Event(Event::Batch {
+        dir,
+        name,
+        folder,
+        count: 0,
+        ok: 0,
+        failed: 0,
+        result,
+        clip: false,
+        drag: true,
+    }));
+}
+
+/// The file worker's name for an `Abort` or `DragDiscard` reason.
 fn abort_reason(reason: &str) -> &'static str {
     match reason {
         "paused" => "paused",
         "cancelled" => "cancelled",
+        "timeout" => "timeout",
         _ => "not_connected",
     }
 }
@@ -496,7 +521,6 @@ mod tests {
     use super::*;
     use crate::dragui::fake::{FakeUi, Shown};
     use crate::dragui::UiEvent;
-    use crate::ipc::{BatchResult, Event};
     use crate::protocol::{BlobKind, Msg, MAX_BATCH_FILES};
     use crate::xfile::test_dir;
     use std::sync::mpsc::{self, Receiver};
@@ -627,6 +651,7 @@ mod tests {
         let item = |n| DragItem { name: format!("{n}"), dir: false };
         s.send(ShareCmd::DragShow { items: (0..=MAX_BATCH_FILES).map(item).collect() });
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Files { ok: false }));
+        assert_eq!(failure(next(&rx)), ("0".into(), "too_many".into()));
         assert!(!s.drag_dir.exists());
         assert!(ui.calls.lock().unwrap().is_empty());
     }
@@ -652,12 +677,55 @@ mod tests {
         assert_eq!(*ui.calls.lock().unwrap(), ["show", "cancel"]);
     }
 
+    /// Name and reason of a drag's failure on the receiving side.
+    fn failure(out: ShareOut) -> (String, String) {
+        match out {
+            ShareOut::Event(Event::Batch {
+                dir: FileDir::Recv,
+                name,
+                result: BatchResult::Failed { reason },
+                drag: true,
+                ..
+            }) => (name, reason),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_drag_that_never_starts_is_reported() {
+        let ui = Arc::new(FakeUi::default());
+        let (s, rx) = share_with("share-drag-expired", true, ui.clone());
+        s.send(drag_show());
+        shown(&ui, 0);
+        s.send(ShareCmd::DragDiscard { reason: "cancelled".into() });
+        assert!(quiet(&rx), "the user's own doing");
+        s.send(drag_show());
+        shown(&ui, 1);
+        s.send(ShareCmd::DragDiscard { reason: "timeout".into() });
+        assert_eq!(failure(next(&rx)), ("a.txt".into(), "timeout".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dragged_links_and_special_files_are_refused() {
+        let dir = test_dir("share-lnk");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        std::os::unix::fs::symlink(&file, dir.join("ln")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(dir.join("s")).unwrap();
+        for special in ["ln", "s"] {
+            assert_eq!(Dragged::find(vec![file.clone(), dir.join(special)]), Err("links"), "{special}");
+        }
+    }
+
     #[test]
     fn a_drag_that_cannot_be_staged_fails() {
         let ui = Arc::new(FakeUi::default());
         let (s, rx) = share_with("share-drag-unstaged", true, ui.clone());
-        s.send(ShareCmd::DragShow { items: vec![] });
+        std::fs::write(&s.drag_dir, "in the way").unwrap();
+        s.send(drag_show());
         assert_eq!(next(&rx), ShareOut::Drag(DragOut::Files { ok: false }));
+        assert_eq!(failure(next(&rx)), ("a.txt".into(), "disk".into()), "the user is told");
         assert!(ui.calls.lock().unwrap().is_empty());
     }
 
@@ -676,7 +744,10 @@ mod tests {
 
     #[test]
     fn events_of_a_superseded_window_are_dropped() {
-        for (i, after) in [drag_show(), ShareCmd::DragHide, ShareCmd::DragDiscard].into_iter().enumerate() {
+        for (i, after) in [drag_show(), ShareCmd::DragHide, ShareCmd::DragDiscard { reason: "cancelled".into() }]
+            .into_iter()
+            .enumerate()
+        {
             let ui = Arc::new(FakeUi::default());
             let (s, rx) = share_with(&format!("share-drag-superseded-{i}"), true, ui.clone());
             s.send(drag_show());

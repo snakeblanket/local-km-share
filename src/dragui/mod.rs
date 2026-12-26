@@ -42,7 +42,8 @@ pub enum UiEvent {
 
 /// No method may block: the input hook reaches them through `Share::send`.
 pub trait DragUi: Send + Sync {
-    /// The left button went down here.
+    /// The left button went down here, or Esc cancelled what was dragged with it: `probe` is to
+    /// find only what is dragged from now on.
     fn arm(&self);
     /// What is being dragged: `reply` is called within 150 ms, `None` for no files. It must not
     /// wait for the `Listing`'s paths; those may come later.

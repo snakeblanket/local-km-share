@@ -28,9 +28,10 @@ pub struct Stage {
 }
 
 impl Stage {
-    /// Makes a new batch folder below `base` with an empty placeholder per item.
+    /// Makes a new batch folder below `base` with an empty placeholder per item, under the name
+    /// its files are received as (`xfile::safe_components`).
     pub fn create(base: &Path, items: &[DragItem]) -> io::Result<Stage> {
-        let items: Vec<(String, bool)> = items.iter().map(|i| (xfile::sanitize_name(&i.name), i.dir)).collect();
+        let items: Vec<(String, bool)> = items.iter().map(|i| (xfile::safe_component(&i.name), i.dir)).collect();
         let mut seen = HashSet::new();
         if items.is_empty() || !items.iter().all(|(name, _)| seen.insert(name.to_lowercase())) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no items, or two with the same name"));
@@ -163,6 +164,15 @@ mod tests {
         assert!(Stage::create(&base, &[item("A", false), item("a", false)]).is_err());
         assert!(Stage::create(&base, &[]).is_err());
         assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_item_is_staged_under_the_name_it_is_received_as() {
+        for name in ["a\\b", "a:b.txt", "CON", "x. "] {
+            let s = Stage::create(&test_dir("stage-names"), &[item(name, false)]).unwrap();
+            let received = xfile::safe_components(name).unwrap();
+            assert_eq!(s.items()[0].0.file_name().unwrap(), received[0].as_str());
+        }
     }
 
     #[test]

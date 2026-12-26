@@ -163,7 +163,7 @@ pub enum BatchResult {
     /// received batch went: the new folder, the single file, or the download folder.
     Done { path: Option<String> },
     /// It stopped: "busy", "too_large", "too_many", "invalid", "unreadable", "not_connected",
-    /// "paused", "disk" or "timeout".
+    /// "paused", "disk", "timeout" or "links" (a drag with symbolic links or special files).
     Failed { reason: String },
     /// Either user cancelled it.
     Cancelled,

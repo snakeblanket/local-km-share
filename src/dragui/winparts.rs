@@ -53,6 +53,13 @@ pub fn next(wanted: bool, escape: bool, button_down: bool) -> Next {
     }
 }
 
+/// Whether the files were dropped, and so must stay. `performed`: the drag ended in a drop, which
+/// the target says had this `effect`. It may name another than the copy allowed and still read the
+/// files.
+pub fn taken(performed: bool, effect: u32) -> bool {
+    performed && effect != 0 // DROPEFFECT_NONE
+}
+
 /// A small horizontal step from `x` that a screen from `left` to `right` has room for.
 pub fn step(x: i32, left: i32, right: i32) -> i32 {
     if x - left < right - x {
@@ -143,6 +150,15 @@ mod tests {
         assert_eq!(next(true, true, false), Next::Cancel);
         assert_eq!(next(false, false, true), Next::Cancel);
         assert_eq!(next(false, false, false), Next::Cancel);
+    }
+
+    #[test]
+    fn a_performed_drop_is_taken_whatever_its_effect() {
+        for effect in [1, 2, 4, 0x8000_0000] {
+            assert!(taken(true, effect), "{effect}");
+            assert!(!taken(false, effect), "{effect}");
+        }
+        assert!(!taken(true, 0));
     }
 
     #[test]

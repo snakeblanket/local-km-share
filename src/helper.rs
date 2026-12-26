@@ -223,7 +223,7 @@ impl Share for RemoteShare {
         let drag = matches!(cmd, ShareCmd::DragSend { .. }) && s.link.flatten().is_some();
         let showing = match &cmd {
             ShareCmd::DragShow { .. } => true,
-            ShareCmd::DragDiscard => false,
+            ShareCmd::DragDiscard { .. } => false,
             _ => s.showing,
         };
         let cmd = match &s.helper {
@@ -746,7 +746,7 @@ mod tests {
         // Not for a drag that is over.
         let (r, w) = attach(&s);
         s.send(show());
-        s.send(ShareCmd::DragDiscard);
+        s.send(ShareCmd::DragDiscard { reason: "cancelled".into() });
         drop((r, w));
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
         let (r, mut w) = attach(&s);
