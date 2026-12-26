@@ -8,6 +8,9 @@ mod cliprtf;
 mod config;
 mod conn;
 mod discovery;
+mod dragstage;
+mod dragstate;
+mod dragui;
 mod filexfer;
 mod gui;
 #[cfg_attr(not(windows), allow(dead_code))] // only the Windows service mode uses it
@@ -69,9 +72,14 @@ fn main() -> Result<()> {
     run_engine(&cli.config, ipc::commands, local_share, || {})
 }
 
-/// Clipboard and files in this process.
+/// Clipboard and files in this process. Only for `run_engine`: on macOS the drag window needs
+/// the application that `platform::run_hook` runs.
 fn local_share(clipboard_on: bool, out: Sender<ShareOut>) -> Arc<dyn Share> {
-    Arc::new(share::LocalShare::new(clipboard_on, out))
+    #[cfg(target_os = "macos")]
+    let ui = dragui::MacUi::new();
+    #[cfg(windows)]
+    let ui = dragui::WinUi::new();
+    Arc::new(share::LocalShare::new(clipboard_on, out, Arc::new(ui)))
 }
 
 /// The engine, until it exits. `commands` is called once the settings and the key are in,
@@ -136,7 +144,7 @@ fn run_engine(
         }
     })?;
 
-    // Blocks: the hook (and its event loop) must live on this thread.
+    // Blocks: the OS event loop must live on this thread.
     platform::run_hook(peer)
 }
 
@@ -301,6 +309,7 @@ mod service_mode {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
         let conn = pipe::connect(&helper_pipe(session), HELPER_WAIT).context("connecting to the engine")?;
         // Off until the engine says otherwise, which it does first.
-        run_helper(conn.r, conn.w, false).context("sharing for the engine")
+        let ui = Arc::new(dragui::WinUi::new());
+        run_helper(conn.r, conn.w, false, ui).context("sharing for the engine")
     }
 }

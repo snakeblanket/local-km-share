@@ -1,14 +1,14 @@
 //! Listing what to send: the files the user picked, or everything inside a picked folder.
 //!
-//! Symbolic links are not followed (they are counted), junk files such as `.DS_Store` are
-//! left out of folders, and the limits of a batch (`protocol::MAX_BATCH_*`) are checked here,
-//! before anything is offered to the other machine.
+//! Symbolic links are not followed (they are counted; a drag with any is refused), junk files
+//! such as `.DS_Store` are left out of folders, and the limits of a batch
+//! (`protocol::MAX_BATCH_*`) are checked here, before anything is offered to the other machine.
 
 use crate::protocol::{
-    MAX_BATCH_BYTES, MAX_BATCH_DIRS, MAX_BATCH_DIRS_TOTAL, MAX_BATCH_FILES, MAX_FILE, MAX_OFFER_DIR_BYTES,
+    DragItem, MAX_BATCH_BYTES, MAX_BATCH_DIRS, MAX_BATCH_DIRS_TOTAL, MAX_BATCH_FILES, MAX_FILE, MAX_OFFER_DIR_BYTES,
     MAX_PATH_DEPTH,
 };
-use crate::xfile::is_junk;
+use crate::xfile::{self, is_junk};
 use std::path::{Path, PathBuf};
 
 /// One file to send.
@@ -30,8 +30,12 @@ pub struct Scan {
     pub empty_dirs: Vec<String>,
     pub total: u64,
     pub skipped_links: u32,
+    /// Entries of a folder that are no file, folder or link, such as sockets (they are not sent).
+    pub skipped_special: u32,
     /// Folders that could not be listed (what is in them is not sent).
     pub unreadable_dirs: u32,
+    /// Entries of a folder that could not be read or examined (they are not sent).
+    pub unreadable_entries: u32,
     /// Folders walked below the root, and the bytes of the empty-folder paths so far.
     dirs_seen: usize,
     dir_bytes: usize,
@@ -40,6 +44,8 @@ pub struct Scan {
 #[derive(Debug, PartialEq)]
 pub enum ScanError {
     Unreadable,
+    /// A drag has symbolic links or special files in it: all of it goes, or nothing.
+    Links,
     TooMany,
     /// A file over `MAX_FILE` (its name).
     TooLarge(String),
@@ -84,7 +90,9 @@ pub fn scan_with(paths: &[PathBuf], folder: bool, lim: Limits) -> Result<Scan, S
         empty_dirs: Vec::new(),
         total: 0,
         skipped_links: 0,
+        skipped_special: 0,
         unreadable_dirs: 0,
+        unreadable_entries: 0,
         dirs_seen: 0,
         dir_bytes: 0,
     };
@@ -108,8 +116,7 @@ pub fn scan_with(paths: &[PathBuf], folder: bool, lim: Limits) -> Result<Scan, S
             add(&mut out, p.clone(), name, meta.len(), &lim)?;
         }
     }
-    out.items.sort_by(|a, b| a.rel.cmp(&b.rel));
-    out.empty_dirs.sort();
+    sort(&mut out);
     Ok(out)
 }
 
@@ -120,41 +127,112 @@ pub fn scan_clip(paths: &[PathBuf]) -> Result<Scan, ScanError> {
 }
 
 pub fn scan_clip_with(paths: &[PathBuf], lim: Limits) -> Result<Scan, ScanError> {
+    let mut out = scan_list("clip", top_level(paths)?, &lim)?;
+    if out.items.is_empty() && out.empty_dirs.is_empty() {
+        return Err(ScanError::Unreadable);
+    }
+    sort(&mut out);
+    Ok(out)
+}
+
+/// Lists dragged files and folders like a copied list, in a root folder called `drag` and under
+/// the names of `drag_items`. Unlike there, nothing may be left out but junk.
+pub fn scan_drag(paths: &[PathBuf]) -> Result<Scan, ScanError> {
+    let mut out = scan_list("drag", drag_top_level(paths)?, &Limits::default())?;
+    if out.skipped_links + out.skipped_special > 0 {
+        return Err(ScanError::Links);
+    }
+    sort(&mut out);
+    Ok(out)
+}
+
+fn sort(out: &mut Scan) {
+    out.items.sort_by(|a, b| a.rel.cmp(&b.rel));
+    out.empty_dirs.sort();
+}
+
+/// The files of `top`, and of the folders in it, below `root`.
+fn scan_list(root: &str, (top, skipped_links): (Vec<TopLevel>, u32), lim: &Limits) -> Result<Scan, ScanError> {
     let mut out = Scan {
-        root: Some("clip".into()),
+        root: Some(root.into()),
         items: Vec::new(),
         empty_dirs: Vec::new(),
         total: 0,
         skipped_links: 0,
+        skipped_special: 0,
         unreadable_dirs: 0,
+        unreadable_entries: 0,
         dirs_seen: 0,
         dir_bytes: 0,
     };
+    out.skipped_links = skipped_links;
+    for t in top {
+        if t.meta.is_dir() {
+            out.dirs_seen += 1;
+            walk(t.path, &t.name, 1, &mut out, lim)?;
+        } else {
+            add(&mut out, t.path.to_path_buf(), t.name, t.meta.len(), lim)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The top-level files and folders of a drag, under the names `scan_drag` gives them. No file
+/// is opened and no folder is listed.
+pub fn drag_items(paths: &[PathBuf]) -> Result<Vec<DragItem>, ScanError> {
+    let (top, _) = drag_top_level(paths)?;
+    Ok(top.into_iter().map(|t| DragItem { dir: t.meta.is_dir(), name: t.name }).collect())
+}
+
+/// One of the paths of a copied or dragged list.
+struct TopLevel<'a> {
+    path: &'a Path,
+    name: String,
+    meta: std::fs::Metadata,
+}
+
+/// The files and folders of `paths` under names that do not repeat, and the number of symbolic
+/// links left out.
+fn top_level(paths: &[PathBuf]) -> Result<(Vec<TopLevel<'_>>, u32), ScanError> {
+    top_level_as(paths, unique_name, ScanError::Unreadable)
+}
+
+/// Like `top_level`, for a drag: links are an error, and the names are those the other machine
+/// will use, as it stages a file for each before they arrive.
+fn drag_top_level(paths: &[PathBuf]) -> Result<(Vec<TopLevel<'_>>, u32), ScanError> {
+    let (top, links) = top_level_as(paths, unique_safe_name, ScanError::Links)?;
+    if links > 0 {
+        return Err(ScanError::Links);
+    }
+    if top.is_empty() {
+        return Err(ScanError::Unreadable);
+    }
+    Ok((top, links))
+}
+
+/// `unique` makes the names; `special` is the error for what is no file, folder or link.
+fn top_level_as(
+    paths: &[PathBuf],
+    unique: fn(&str, &[String]) -> String,
+    special: ScanError,
+) -> Result<(Vec<TopLevel<'_>>, u32), ScanError> {
+    let (mut out, mut links) = (Vec::new(), 0);
     let mut used: Vec<String> = Vec::new();
     for p in paths {
         let meta = std::fs::symlink_metadata(p).map_err(|_| ScanError::Unreadable)?;
         if meta.file_type().is_symlink() {
-            out.skipped_links += 1;
+            links += 1;
             continue;
         }
-        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(ScanError::Unreadable)?;
-        let name = unique_name(&name, &used);
-        used.push(name.to_lowercase());
-        if meta.is_dir() {
-            out.dirs_seen += 1;
-            walk(p, &name, 1, &mut out, &lim)?;
-        } else if meta.is_file() {
-            add(&mut out, p.clone(), name, meta.len(), &lim)?;
-        } else {
-            return Err(ScanError::Unreadable);
+        if !meta.is_dir() && !meta.is_file() {
+            return Err(special);
         }
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(ScanError::Unreadable)?;
+        let name = unique(&name, &used);
+        used.push(name.to_lowercase());
+        out.push(TopLevel { path: p, name, meta });
     }
-    if out.items.is_empty() && out.empty_dirs.is_empty() {
-        return Err(ScanError::Unreadable);
-    }
-    out.items.sort_by(|a, b| a.rel.cmp(&b.rel));
-    out.empty_dirs.sort();
-    Ok(out)
+    Ok((out, links))
 }
 
 /// `name`, or `stem (n).ext` for the first n that is not in `used` (lower case).
@@ -168,6 +246,31 @@ fn unique_name(name: &str, used: &[String]) -> String {
     };
     (1..)
         .map(|n| format!("{stem} ({n}){ext}"))
+        .find(|c| !used.contains(&c.to_lowercase()))
+        .expect("an unbounded range has a free name")
+}
+
+/// `name` as `xfile::safe_component` leaves it, or that with ` (n)` like `unique_name`, and short
+/// enough that making it safe again changes nothing.
+fn unique_safe_name(name: &str, used: &[String]) -> String {
+    // Twice: a name cut short may end in a space or dot.
+    let name = xfile::safe_component(&xfile::safe_component(name));
+    if !used.contains(&name.to_lowercase()) {
+        return name;
+    }
+    let (stem, ext) = match xfile::split_ext(&name) {
+        (stem, ext) if ext.len() <= xfile::MAX_EXT => (stem, ext),
+        _ => (name.as_str(), ""),
+    };
+    (1..)
+        .map(|n| {
+            let end = format!(" ({n}){ext}");
+            let mut room = stem.len().min(xfile::MAX_NAME - end.len());
+            while !stem.is_char_boundary(room) {
+                room -= 1;
+            }
+            format!("{}{end}", &stem[..room])
+        })
         .find(|c| !used.contains(&c.to_lowercase()))
         .expect("an unbounded range has a free name")
 }
@@ -195,9 +298,16 @@ fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Scan, lim: &Limits) -> Re
         return Ok(());
     };
     let mut any = false; // something below it is sent: it is not an empty folder
-    for e in entries.flatten() {
+    for e in entries {
+        let Ok(e) = e else {
+            out.unreadable_entries += 1;
+            continue;
+        };
         let name = e.file_name().to_string_lossy().into_owned();
-        let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
+            out.unreadable_entries += 1;
+            continue;
+        };
         let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
         if meta.file_type().is_symlink() {
             out.skipped_links += 1;
@@ -217,6 +327,8 @@ fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Scan, lim: &Limits) -> Re
             }
             any = true;
             add(out, e.path(), child, meta.len(), lim)?;
+        } else if !meta.is_file() {
+            out.skipped_special += 1;
         }
     }
     if !any && !rel.is_empty() {
@@ -474,5 +586,72 @@ mod tests {
         let lim = Limits { depth: 3, ..Limits::default() };
         assert!(scan_with(&[d.join("f")], true, lim).is_ok());
         let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn drag_items_match_the_scan() {
+        let d = test_dir("drag-items");
+        let (a, b) = (put(&d, "x/a.txt", 1), put(&d, "y/a.txt", 2));
+        fs::create_dir_all(d.join("x/d")).unwrap(); // empty: it must still be one of the names
+        let paths = [a, b, d.join("x/d")];
+        let items = drag_items(&paths).unwrap();
+        let got: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.dir)).collect();
+        assert_eq!(got, [("a.txt", false), ("a (1).txt", false), ("d", true)]);
+        let s = scan_drag(&paths).unwrap();
+        assert_eq!(s.root.as_deref(), Some("drag"));
+        let scanned: std::collections::BTreeSet<&str> = s
+            .items
+            .iter()
+            .map(|i| i.rel.as_str())
+            .chain(s.empty_dirs.iter().map(String::as_str))
+            .map(|r| r.split('/').next().unwrap())
+            .collect();
+        assert_eq!(scanned, items.iter().map(|i| i.name.as_str()).collect());
+        assert_eq!(drag_items(&[d.join("nope")]), Err(ScanError::Unreadable));
+        assert_eq!(drag_items(&[]), Err(ScanError::Unreadable));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drag_with_a_link_or_special_file_is_refused_whole() {
+        let d = test_dir("drag-lnk");
+        let a = put(&d, "a.txt", 1);
+        put(&d, "f/b", 1);
+        std::os::unix::fs::symlink(&a, d.join("ln")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(d.join("s")).unwrap();
+        for special in ["ln", "s"] {
+            let paths = [a.clone(), d.join(special)];
+            assert_eq!(drag_items(&paths), Err(ScanError::Links), "{special}");
+            assert_eq!(scan_drag(&paths), Err(ScanError::Links), "{special}");
+        }
+        assert!(scan_drag(&[d.join("f")]).is_ok());
+        std::os::unix::fs::symlink(&a, d.join("f/ln")).unwrap();
+        assert!(drag_items(&[d.join("f")]).is_ok(), "the early look does not list folders");
+        assert_eq!(scan_drag(&[d.join("f")]), Err(ScanError::Links));
+        fs::remove_file(d.join("f/ln")).unwrap();
+        let _inner = std::os::unix::net::UnixListener::bind(d.join("f/s")).unwrap();
+        assert_eq!(scan_drag(&[d.join("f")]), Err(ScanError::Links));
+        // Copied files still go without them.
+        assert_eq!(scan_clip(&[d.join("f")]).unwrap().items.len(), 1);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn dragged_names_are_unique_once_cleaned() {
+        let mut used: Vec<String> = Vec::new();
+        let long = "n".repeat(200);
+        let spaced = format!("{}{}", "s".repeat(xfile::MAX_NAME - 1), " tail");
+        let wide = format!("{}.txt", "가".repeat(100));
+        let exts = format!("x.{}", "e".repeat(200));
+        for name in
+            ["a\\b", "a_b", "A:b", "CON", "_CON", "a.txt", "a.txt", &long, &long, &spaced, &wide, &wide, &exts, &exts]
+        {
+            let name = unique_safe_name(name, &used);
+            assert_eq!(xfile::safe_component(&name), name, "the other machine keeps it");
+            assert!(!used.contains(&name.to_lowercase()), "{name}");
+            used.push(name.to_lowercase());
+        }
+        assert_eq!(used[..7], ["a_b", "a_b (1)", "a_b (2)", "_con", "_con (1)", "a.txt", "a (1).txt"]);
     }
 }

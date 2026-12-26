@@ -2,9 +2,10 @@
 //! that reaches it through `RemoteShare`. `ShareCmd` goes one way and `WireOut` the other,
 //! each as a `u32` little endian length and then postcard.
 
+use crate::dragui::DragUi;
 use crate::ipc::{BatchResult, Event, FileDir};
 use crate::protocol::{Msg, MAX_FRAME};
-use crate::share::{LocalShare, Share, ShareCmd, ShareOut};
+use crate::share::{DragOut, Found, LocalShare, Share, ShareCmd, ShareOut};
 use log::warn;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ const MAX_HELPER_FRAME: usize = MAX_FRAME + 64;
 enum WireOut {
     ToPeer(u64, Msg),
     Event(String),
+    Drag(DragOut),
 }
 
 fn invalid(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -67,8 +69,13 @@ fn write_frames<T: Serialize>(frames: impl IntoIterator<Item = T>, mut w: impl W
 
 /// The helper process: does the sharing for the engine at the other end of `r` and `w`, until
 /// `r` ends.
-pub fn run_helper(r: impl Read + Send + 'static, w: impl Write + Send + 'static, clipboard_on: bool) -> io::Result<()> {
-    serve(r, w, |out| LocalShare::new(clipboard_on, out))
+pub fn run_helper(
+    r: impl Read + Send + 'static,
+    w: impl Write + Send + 'static,
+    clipboard_on: bool,
+    ui: Arc<dyn DragUi>,
+) -> io::Result<()> {
+    serve(r, w, |out| LocalShare::new(clipboard_on, out, ui))
 }
 
 fn serve(
@@ -81,6 +88,7 @@ fn serve(
         let frames = rx.into_iter().filter_map(|out| match out {
             ShareOut::ToPeer(link, m) => Some(WireOut::ToPeer(link, m)),
             ShareOut::Event(e) => serde_json::to_string(&e).ok().map(WireOut::Event),
+            ShareOut::Drag(d) => Some(WireOut::Drag(d)),
         });
         write_frames(frames, w)
     })?;
@@ -110,6 +118,10 @@ struct State {
     enabled: Option<bool>,
     side: Option<bool>,
     link: Option<Option<u64>>,
+    /// The helper was given a drag to send and has not yet offered or cancelled it.
+    dragging: bool,
+    /// The helper was given a drag to show, and it is not over.
+    showing: bool,
     /// Ids of the batches offered over the current link, either way, and not yet over.
     offered: BTreeSet<u32>,
     /// The batch under way, which has had no outcome yet.
@@ -134,6 +146,8 @@ impl RemoteShare {
             enabled: None,
             side: None,
             link: None,
+            dragging: false,
+            showing: false,
             offered: BTreeSet::new(),
             sending: None,
             receiving: None,
@@ -192,6 +206,7 @@ impl Share for RemoteShare {
             ShareCmd::Link(link) => {
                 if s.link.flatten() != *link {
                     s.offered.clear();
+                    s.dragging = false;
                 }
                 s.link = Some(*link);
             }
@@ -205,12 +220,20 @@ impl Share for RemoteShare {
             }
             _ => None,
         };
+        let drag = matches!(cmd, ShareCmd::DragSend { .. }) && s.link.flatten().is_some();
+        let showing = match &cmd {
+            ShareCmd::DragShow { .. } => true,
+            ShareCmd::DragDiscard { .. } => false,
+            _ => s.showing,
+        };
         let cmd = match &s.helper {
             Some(helper) => match helper.send(cmd) {
                 Ok(()) => {
+                    s.showing = showing;
                     if let Some(open) = sent {
                         s.sending.get_or_insert(open);
                     }
+                    s.dragging |= drag;
                     return;
                 }
                 Err(SendError(cmd)) => cmd,
@@ -222,6 +245,14 @@ impl Share for RemoteShare {
                 s.not_connected(FileDir::Send, Open { name: file_name(&paths), folder, count: 0 })
             }
             ShareCmd::Peer(m) => s.refuse(&m),
+            ShareCmd::DragProbe(number) => s.drag(DragOut::Probed(number, Found::Unknown)),
+            ShareCmd::DragShow { .. } => s.drag(DragOut::Files { ok: false }),
+            // The peer has the `DragStart`: its files will not come.
+            ShareCmd::DragSend { .. } => {
+                if let Some(link) = s.link.flatten() {
+                    let _ = s.out.send(ShareOut::ToPeer(link, Msg::DragCancel));
+                }
+            }
             _ => {}
         }
     }
@@ -236,8 +267,12 @@ impl State {
     fn not_connected(&self, dir: FileDir, open: Open) {
         let Open { name, folder, count } = open;
         let result = BatchResult::Failed { reason: "not_connected".into() };
-        let event = Event::Batch { dir, name, folder, count, ok: 0, failed: 0, result, clip: false };
+        let event = Event::Batch { dir, name, folder, count, ok: 0, failed: 0, result, clip: false, drag: false };
         let _ = self.out.send(ShareOut::Event(event));
+    }
+
+    fn drag(&self, what: DragOut) {
+        let _ = self.out.send(ShareOut::Drag(what));
     }
 
     /// Answers for the helper what would leave the peer waiting.
@@ -272,8 +307,17 @@ impl State {
 
     fn on_frame(&mut self, frame: WireOut) {
         let out = match frame {
+            WireOut::Drag(d) => {
+                if matches!(d, DragOut::Ended { .. }) {
+                    self.showing = false;
+                }
+                ShareOut::Drag(d)
+            }
             WireOut::ToPeer(link, m) => {
                 if self.link.flatten() == Some(link) {
+                    if matches!(m, Msg::FilesOffer { drag: true, .. } | Msg::DragCancel) {
+                        self.dragging = false;
+                    }
                     self.track(&m);
                 }
                 ShareOut::ToPeer(link, m)
@@ -324,8 +368,17 @@ impl State {
     fn lost(&mut self) {
         self.conn += 1;
         self.helper = None;
+        // Its window went with it: whether or not the files are there, nothing can be dropped.
+        if std::mem::take(&mut self.showing) {
+            self.drag(DragOut::Files { ok: false });
+        }
         let offered = std::mem::take(&mut self.offered);
+        let dragging = std::mem::take(&mut self.dragging);
         if let Some(link) = self.link.flatten() {
+            // The peer has the `DragStart` and no offer: nothing else would end its wait.
+            if dragging {
+                let _ = self.out.send(ShareOut::ToPeer(link, Msg::DragCancel));
+            }
             for batch in offered {
                 let cancel = Msg::FilesCancel { batch, reason: Some("not_connected".into()) };
                 let _ = self.out.send(ShareOut::ToPeer(link, cancel));
@@ -342,8 +395,11 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dragui::fake::FakeUi;
+    use crate::dragui::NoUi;
     use crate::ipc::FileState;
-    use crate::protocol::BlobKind;
+    use crate::protocol::{BlobKind, DragItem};
+    use crate::share::Dragged;
     use std::io::PipeReader;
     use std::io::PipeWriter;
     use std::sync::mpsc::Receiver;
@@ -381,11 +437,12 @@ mod tests {
 
     fn batch(dir: FileDir, name: &str, count: u32, reason: &str) -> Event {
         let result = BatchResult::Failed { reason: reason.into() };
-        Event::Batch { dir, name: name.into(), folder: false, count, ok: 0, failed: 0, result, clip: false }
+        let drag = false;
+        Event::Batch { dir, name: name.into(), folder: false, count, ok: 0, failed: 0, result, clip: false, drag }
     }
 
     fn offer(batch: u32) -> Msg {
-        Msg::FilesOffer { batch, root: None, count: 3, total: 6, empty_dirs: vec![], clip: false }
+        Msg::FilesOffer { batch, root: None, count: 3, total: 6, empty_dirs: vec![], clip: false, drag: false }
     }
 
     fn cancelled(batch: u32) -> Msg {
@@ -573,9 +630,18 @@ mod tests {
 
     /// `serve` over pipes, with a `LocalShare` whose folders are temporary ones.
     fn helper(name: &str, r: PipeReader, w: PipeWriter) -> thread::JoinHandle<io::Result<()>> {
+        helper_with(name, r, w, Arc::new(NoUi))
+    }
+
+    fn helper_with(
+        name: &str,
+        r: PipeReader,
+        w: PipeWriter,
+        ui: Arc<dyn DragUi>,
+    ) -> thread::JoinHandle<io::Result<()>> {
         let dir = crate::xfile::test_dir(&format!("{name}-download"));
         let clip_dir = crate::xfile::test_dir(&format!("{name}-clip"));
-        thread::spawn(move || serve(r, w, |out| LocalShare::new_with_dirs(false, out, dir, clip_dir)))
+        thread::spawn(move || serve(r, w, |out| LocalShare::new_with_dirs(false, out, dir, clip_dir, ui)))
     }
 
     #[test]
@@ -589,6 +655,107 @@ mod tests {
         // What is for the other machine comes back with the number of the link.
         s.send(ShareCmd::Peer(Msg::BlobStart { id: 1, kind: BlobKind::ClipboardImage, len: 10 }));
         assert_eq!(next(&rx), ShareOut::ToPeer(5, Msg::BlobCancel { id: 1 }));
+    }
+
+    #[test]
+    fn without_a_helper_a_probe_cannot_tell() {
+        let (s, rx) = remote();
+        s.send(ShareCmd::DragProbe(4));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(4, Found::Unknown)));
+        s.send(ShareCmd::DragShow { items: vec![] });
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Files { ok: false }));
+        s.send(ShareCmd::Link(Some(3)));
+        s.send(ShareCmd::DragSend { paths: vec!["/a".into()], paused: false });
+        assert_eq!(next(&rx), ShareOut::ToPeer(3, Msg::DragCancel));
+    }
+
+    #[test]
+    fn drag_replies_cross_the_helper_pipe() {
+        let dragged = crate::xfile::test_dir("helper-drag-source");
+        let ui = Arc::new(FakeUi { dragged: Some(vec![dragged.clone()]), ..FakeUi::default() });
+        let (s, rx) = remote();
+        let (r, w) = attach(&s);
+        helper_with("helper-drag", r, w, ui);
+        s.send(ShareCmd::DragProbe(7));
+        let items = vec![DragItem { name: dragged.file_name().unwrap().to_str().unwrap().into(), dir: true }];
+        let name = items[0].name.clone();
+        let found = Dragged { paths: vec![dragged.to_str().unwrap().into()], items };
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Dragging(7, name)));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Listed(7)));
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Probed(7, Found::Files(found))));
+        // Nothing to stage.
+        s.send(ShareCmd::DragShow { items: vec![] });
+        assert_eq!(next(&rx), ShareOut::Drag(DragOut::Files { ok: false }));
+    }
+
+    fn drag_send() -> ShareCmd {
+        ShareCmd::DragSend { paths: vec!["/a".into()], paused: false }
+    }
+
+    #[test]
+    fn helper_death_before_the_drag_offer_cancels_the_drag() {
+        let (s, rx) = remote();
+        s.send(ShareCmd::Link(Some(4)));
+        let (r, w) = attach(&s);
+        s.send(drag_send());
+        drop((r, w));
+        assert_eq!(next(&rx), ShareOut::ToPeer(4, Msg::DragCancel));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn a_drag_answered_by_the_helper_is_not_cancelled_again() {
+        let drag_offer =
+            Msg::FilesOffer { batch: 1, root: None, count: 1, total: 1, empty_dirs: vec![], clip: false, drag: true };
+        for answer in [drag_offer, Msg::DragCancel] {
+            let (s, rx) = remote();
+            s.send(ShareCmd::Link(Some(4)));
+            let (r, mut w) = attach(&s);
+            s.send(drag_send());
+            write_frame(&mut w, &WireOut::ToPeer(4, answer.clone())).unwrap();
+            next(&rx);
+            drop((r, w));
+            while let Ok(out) = rx.recv_timeout(Duration::from_millis(300)) {
+                assert_ne!(out, ShareOut::ToPeer(4, Msg::DragCancel), "after {answer:?}");
+            }
+        }
+        // Nor does the next link hear of the drag of the one before.
+        let (s, rx) = remote();
+        s.send(ShareCmd::Link(Some(4)));
+        let (r, w) = attach(&s);
+        s.send(drag_send());
+        s.send(ShareCmd::Link(Some(5)));
+        drop((r, w));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn helper_death_ends_the_drag_it_shows() {
+        let lost = ShareOut::Drag(DragOut::Files { ok: false });
+        let show = || ShareCmd::DragShow { items: vec![] };
+        let (s, rx) = remote();
+        let (r, mut w) = attach(&s);
+        s.send(show());
+        // Also with the files in place: the window is gone.
+        write_frame(&mut w, &WireOut::Drag(DragOut::Files { ok: true })).unwrap();
+        next(&rx);
+        drop((r, w));
+        assert_eq!(next(&rx), lost);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "once");
+
+        // Not for a drag that is over.
+        let (r, w) = attach(&s);
+        s.send(show());
+        s.send(ShareCmd::DragDiscard { reason: "cancelled".into() });
+        drop((r, w));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        let (r, mut w) = attach(&s);
+        s.send(show());
+        let ended = DragOut::Ended { dropped: true };
+        write_frame(&mut w, &WireOut::Drag(ended.clone())).unwrap();
+        assert_eq!(next(&rx), ShareOut::Drag(ended));
+        drop((r, w));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
     }
 
     #[test]

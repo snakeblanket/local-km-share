@@ -9,9 +9,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Longest file name kept (bytes), well under the 255 of common file systems.
-const MAX_NAME: usize = 120;
+pub const MAX_NAME: usize = 120;
 /// Longest extension kept whole when a name is cut short.
-const MAX_EXT: usize = 16;
+pub const MAX_EXT: usize = 16;
 /// Suffix of a file still being received.
 const PART_SUFFIX: &str = ".lkvm-part";
 const PART_PREFIX: &str = ".localkvm-";
@@ -57,7 +57,7 @@ fn is_device(stem: &str) -> bool {
 }
 
 /// `("name", ".ext")`; a leading dot alone does not start an extension.
-fn split_ext(name: &str) -> (&str, &str) {
+pub fn split_ext(name: &str) -> (&str, &str) {
     match name.rfind('.') {
         Some(i) if i > 0 => name.split_at(i),
         _ => (name, ""),
@@ -91,9 +91,15 @@ pub fn claim_final(dir: &Path, name: &str) -> io::Result<PathBuf> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free file name"))
 }
 
+/// `name`, one component of a path from the other machine, made safe with `sanitize_name` (which
+/// also turns colons into underscores). A backslash is turned into one here: it never splits a
+/// name.
+pub fn safe_component(name: &str) -> String {
+    sanitize_name(&name.replace('\\', "_"))
+}
+
 /// The path components of a relative path from the other machine (`/` separated), each
-/// made safe with `sanitize_name` (which also turns colons into underscores; a backslash is
-/// turned into one here, so it never splits a name); `None` if the path is empty, has an
+/// made safe with `safe_component`; `None` if the path is empty, has an
 /// empty, `.` or `..` component, or is deeper than `MAX_PATH_DEPTH`.
 pub fn safe_components(rel: &str) -> Option<Vec<String>> {
     let parts: Vec<&str> = rel.split('/').collect();
@@ -104,7 +110,7 @@ pub fn safe_components(rel: &str) -> Option<Vec<String>> {
     if parts.iter().any(bad) {
         return None;
     }
-    Some(parts.iter().map(|p| sanitize_name(&p.replace('\\', "_"))).collect())
+    Some(parts.iter().map(|p| safe_component(p)).collect())
 }
 
 /// Creates a folder called `name` in `parent`, or `name (1)`, `name (2)`... if that is

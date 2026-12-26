@@ -2,10 +2,13 @@
 //!
 //! The tap and event-creation calls are declared directly against the CoreGraphics C API
 //! (stable ABI); `core-graphics` / `core-foundation` provide the geometry types and run loop.
+//!
+//! The tap has a thread of its own, so nothing the main thread does can hold up input. The main
+//! thread runs the `NSApplication` that the drag window (`dragui::MacUi`) needs.
 
 use crate::input::{Button, HookHandler, RawEvent, Rect};
 use crate::keymap::{caps_is_new_press, mac_to_vk, vk_to_mac};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
@@ -13,10 +16,16 @@ use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
 use core_foundation::string::CFString;
 use core_foundation::string::CFStringRef;
 use core_graphics::geometry::{CGPoint, CGRect};
+use objc2::rc::Retained;
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply};
+use objc2_foundation::{ns_string, NSActivityOptions, NSProcessInfo};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 type CFRef = *mut c_void;
@@ -35,6 +44,13 @@ extern "C" {
     fn CFRunLoopAddSource(rl: *const c_void, source: CFRef, mode: *const c_void);
 }
 
+extern "C" {
+    /// pthread/qos.h
+    fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+}
+
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightListenEventAccess() -> bool;
@@ -45,6 +61,7 @@ extern "C" {
     fn CGWarpMouseCursorPosition(p: CGPoint) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
     fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
+    fn CGSetLocalEventsFilterDuringSuppressionState(filter: u32, state: u32) -> i32;
     fn CGDisplayHideCursor(display: u32) -> i32;
     fn CGDisplayShowCursor(display: u32) -> i32;
     fn _CGSDefaultConnection() -> i32;
@@ -114,6 +131,10 @@ const FLAG_CONTROL: u64 = 0x0004_0000;
 const FLAG_ALT: u64 = 0x0008_0000;
 const FLAG_COMMAND: u64 = 0x0010_0000;
 
+/// Local mouse, local keyboard and system-defined events (CGEventFilterMask).
+const PERMIT_ALL: u32 = 7;
+const REMOTE_MOUSE_DRAG: u32 = 1; // kCGEventSuppressionStateRemoteMouseDrag
+
 const SESSION_TAP: u32 = 1; // kCGSessionEventTap
 const HEAD_INSERT: u32 = 0; // kCGHeadInsertEventTap
 const TAP_DEFAULT: u32 = 0; // active tap: may drop events
@@ -176,10 +197,13 @@ pub fn init() {
         // By default macOS ignores local mouse input for 0.25 s after a cursor warp, which
         // froze the cursor right after control came back to a Mac master.
         CGSetLocalEventsSuppressionInterval(0.0);
+        // Files pulled back here are dragged with an injected press and this machine's own mouse,
+        // which must not be held off while that button is down.
+        CGSetLocalEventsFilterDuringSuppressionState(PERMIT_ALL, REMOTE_MOUSE_DRAG);
     }
 }
 
-/// No-op: the event tap and run loop threads already run at user-interactive QoS.
+/// No-op: the event tap's thread asks for user-interactive QoS itself (`run_hook`).
 pub fn boost_thread_priority() {}
 
 /// All active displays in global coordinates (main display at the origin).
@@ -219,8 +243,16 @@ pub fn set_cursor_pos(x: i32, y: i32) {
     }
 }
 
-/// Where the cursor is pinned while input is forwarded (None = not locked).
-static ANCHOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+struct Anchor {
+    x: f64,
+    y: f64,
+    /// By `lock_cursor`; `freeze_cursor` leaves the cursor visible.
+    hidden: bool,
+}
+
+/// Where the cursor is pinned (None = it is not).
+static ANCHOR: Mutex<Option<Anchor>> = Mutex::new(None);
 
 /// Freezes and hides the cursor while input is forwarded. Detaching the mouse from the
 /// cursor alone is not reliable (macOS re-attaches it at times), so the tap also warps
@@ -228,11 +260,11 @@ static ANCHOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 pub fn lock_cursor() {
     let (x, y) = cursor_pos();
     let mut a = ANCHOR.lock().unwrap();
-    let was_locked = a.is_some();
-    *a = Some((x as f64, y as f64));
+    let was_hidden = a.is_some_and(|a| a.hidden);
+    *a = Some(Anchor { x: x as f64, y: y as f64, hidden: true });
     unsafe {
         CGAssociateMouseAndMouseCursorPosition(0);
-        if !was_locked {
+        if !was_hidden {
             // Hiding the cursor normally only works for the frontmost app; this connection
             // property (used by Synergy/Barrier too) lifts that restriction.
             let conn = _CGSDefaultConnection();
@@ -249,21 +281,46 @@ pub fn lock_cursor() {
 }
 
 pub fn unlock_cursor() {
-    let was_locked = ANCHOR.lock().unwrap().take().is_some();
+    let was_hidden = ANCHOR.lock().unwrap().take().is_some_and(|a| a.hidden);
     unsafe {
         CGAssociateMouseAndMouseCursorPosition(1);
-        if was_locked {
+        if was_hidden {
             CGDisplayShowCursor(0);
         }
     }
 }
 
-/// Called by the tap for local mouse moves: keeps a locked cursor at its anchor.
+/// Pins the cursor at (x, y), still visible, while a drop waits for its files. The caller says
+/// where: a move just injected may not show in `cursor_pos` yet. Does nothing while it is locked.
+pub fn freeze_cursor(x: i32, y: i32) {
+    let mut a = ANCHOR.lock().unwrap();
+    if a.is_none() {
+        *a = Some(Anchor { x: x as f64, y: y as f64, hidden: false });
+        unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
+    }
+}
+
+/// To be called before the frozen cursor is moved to (x, y). It has to be free for that, and how
+/// far the mouse moves does not depend on where it is.
+pub fn refreeze_cursor(_x: i32, _y: i32) {
+    thaw_cursor();
+}
+
+/// Undoes `freeze_cursor`, and only that: a lock that came since stays.
+pub fn thaw_cursor() {
+    let mut a = ANCHOR.lock().unwrap();
+    if a.is_some_and(|a| !a.hidden) {
+        *a = None;
+        unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+    }
+}
+
+/// Called by the tap for local mouse moves: keeps a pinned cursor at its anchor.
 fn repin(p: CGPoint) {
-    if let Some((ax, ay)) = *ANCHOR.lock().unwrap() {
-        if (p.x - ax).abs() >= 0.5 || (p.y - ay).abs() >= 0.5 {
+    if let Some(a) = *ANCHOR.lock().unwrap() {
+        if (p.x - a.x).abs() >= 0.5 || (p.y - a.y).abs() >= 0.5 {
             unsafe {
-                CGWarpMouseCursorPosition(CGPoint::new(ax, ay));
+                CGWarpMouseCursorPosition(CGPoint::new(a.x, a.y));
                 CGAssociateMouseAndMouseCursorPosition(0);
             }
         }
@@ -404,9 +461,31 @@ extern "C" fn tap_callback(_proxy: CFRef, kind: u32, ev: CFRef, _user: *mut c_vo
     }
 }
 
-/// Installs the event tap and runs the current thread's run loop (blocks).
+/// Installs the event tap on its own thread and runs the application on this one, which must be
+/// the main thread (blocks).
 pub fn run_hook(handler: Arc<dyn HookHandler>) -> Result<()> {
+    let Some(mtm) = MainThreadMarker::new() else { bail!("the hook must be started on the main thread") };
     let _ = HANDLER.set(handler);
+    let (tx, installed) = mpsc::channel();
+    thread::Builder::new().name("event-tap".into()).spawn(move || {
+        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+        let result = install_tap();
+        let ok = result.is_ok();
+        let _ = tx.send(result);
+        if ok {
+            CFRunLoop::run_current();
+            // Only when the system took the tap away: there is no input to share without it.
+            log::error!("the event tap is gone");
+            crate::status::shutdown(1);
+        }
+    })?;
+    installed.recv().context("the event tap thread ended")??;
+    run_app(mtm);
+    Ok(())
+}
+
+/// Installs the event tap on the current thread's run loop.
+fn install_tap() -> Result<()> {
     let mask = [
         LEFT_DOWN,
         LEFT_UP,
@@ -441,8 +520,39 @@ pub fn run_hook(handler: Arc<dyn HookHandler>) -> Result<()> {
         CFRunLoopAddSource(rl.as_concrete_TypeRef() as *const c_void, source, kCFRunLoopCommonModes as *const c_void);
         CGEventTapEnable(tap, true);
     }
-    CFRunLoop::run_current();
     Ok(())
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and this type has no `Drop`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct AppDelegate;
+
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        /// Logging out asks an application to quit instead of sending SIGTERM, and AppKit would
+        /// then just exit: keys could stay held on the other machine.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            crate::status::shutdown(0)
+        }
+    }
+);
+
+/// Runs the main thread's event loop as an application without a Dock icon or menu bar.
+fn run_app(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let delegate: Retained<AppDelegate> = unsafe { msg_send![AppDelegate::alloc(mtm), init] };
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    // An application without a visible window is put to App Nap, which would delay input.
+    let _awake = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+        NSActivityOptions::UserInitiatedAllowingIdleSystemSleep | NSActivityOptions::LatencyCritical,
+        ns_string!("sharing the mouse and keyboard"),
+    );
+    app.run();
 }
 
 // ---------------------------------------------------------------- injection
@@ -571,6 +681,12 @@ impl Injector {
                 return;
             }
             post(ev, st.flags);
+        }
+    }
+
+    pub fn keys(&self, keys: &[(u16, bool)]) {
+        for &(vk, down) in keys {
+            self.key(vk, down);
         }
     }
 

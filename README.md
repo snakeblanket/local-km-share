@@ -55,6 +55,20 @@ Open it from the menu bar icon (macOS) or the tray icon (Windows). Closing the w
 - **Quit:** the engine releases any pressed keys and buttons, unlocks the cursor and exits.
 - **Reconnect…:** appears only when the other computer no longer trusts this one, or when a computer with the same name answers with a new device key (for example after a reinstall). It opens the steps to enter a connection code again.
 
+### Drag and drop
+
+Grab files or folders with the left button, take them past the screen edge (or press the switch hotkey) and drop them in any app on the other computer: Finder, Explorer, a messenger window, an upload field in a browser. It works from Mac to Windows and from Windows to Mac, and between two computers of the same OS. While controlling the other computer you can also grab a file there and push back past the edge: the same mouse brings it to your computer.
+
+- It always copies. The originals are only read, never moved or deleted.
+- You may release the button before the files have arrived. The cursor stays where you let go, and the drop happens when the last file is there. You can go back to the computer the files come from meanwhile (push towards the edge as usual, or press the switch hotkey); the drop still completes. A click or Esc cancels it. Files pulled back to your own computer have nowhere to go back to: the cursor stays until they arrive or you cancel.
+- Going back to the source computer *before* releasing cancels the drag. For files pulled back from the controlled computer, only pushing past the edge carries them: the switch hotkey and the emergency escape cancel such a drag, and so does using the controlled computer's own mouse or keyboard.
+- All or nothing: if one file cannot be read or sent, nothing is dropped and a notification says why. A drag with symbolic links or special files anywhere in it is refused (a macOS `.app` bundle, a `node_modules` folder with links); zip it first. `.DS_Store`, `Thumbs.db` and `desktop.ini` inside a folder are left out.
+- The same limits as **Send files…**: 5,000 files and 2 GiB in one go, 256 MiB per file, one batch at a time in each direction. Over a limit, the drag ends where it started, a notification says why, and control still crosses.
+- You cannot drop onto windows run as administrator, User Account Control prompts or the lock screen (Windows).
+- Only files and folders cross: dragged text, images and links from a browser do not. Nothing happens while sharing is paused; **Share clipboard** does not matter.
+- What you drop comes from a temporary folder (`LocalKVM-drag`), not the Downloads folder. Batches older than 7 days are deleted when the app starts.
+- Both computers need a version with drag and drop (protocol v12).
+
 ### Settings
 
 Settings are saved automatically: `config.toml` and the device key `identity.key` in `~/Library/Application Support/local-kvm/` on macOS and `%APPDATA%\local-kvm\` on Windows. See [config.example.toml](config.example.toml) for an example.
@@ -70,6 +84,7 @@ Settings are saved automatically: `config.toml` and the device key `identity.key
 - **Layout sync:** a layout changed while disconnected is sent to the other computer at the next connection. If both sides changed it, the layout of the computer with the smaller device ID wins. Reconnecting aligns both to the layout of the computer that asked to reconnect.
 - **Code guessing protection:** every failed attempt waits one second, and after 10 failed attempts in total while **Connect a new device** is open, the computer stops accepting requests on its own. Only a computer with **Connect a new device** open accepts requests; any other computer silently refuses them.
 - The GUI starts the same executable as its engine process (`local-kvm --supervised --config <path>`). The engine runs only in this form; there is no CLI mode.
+- **v12 does not talk to v11 or older.** Update both computers to the same version. If one side is older, they don't connect and the log says "peer runs an older version".
 - **v11 does not talk to v10 or older.** Update both computers to the same version. If one side is older, they don't connect and the log says "peer runs an older version".
 - **v10 does not talk to v9 or older.** Update both computers to the same version. If one side is older, they don't connect and the log says "peer runs an older version".
 - **v8 does not talk to v7 or older.** Update both computers to the same version. If one side is older, they don't connect and the log says "peer runs an older version".
@@ -117,6 +132,11 @@ src/
   ipc.rs             GUI <-> engine JSON-line events/commands
   peer.rs            symmetric engine: Local/Forwarding/Controlled state machine, input injection, UDP
   protocol.rs        Msg (TCP) / MotionPacket (UDP), postcard serialization
+  dragstate.rs       drag and drop decisions: the steps of a drag, whether a crossing asks what is dragged
+  dragstage.rs       temporary folders that dragged files are received into
+  dragui/            the OS side of a drag: finding what is dragged, starting the drag (Windows, macOS)
+  peer/drag.rs       engine side of the receiving end of a drag
+  peer/source.rs     engine side of the sending end of a drag
   input.rs           Edge, RawEvent, HookHandler, emergency escape shortcut detection
   keymap.rs          Windows VK <-> macOS keycode table, modifier remapping, Korean/English and Hanja keys
   net.rs             encrypted TCP writer (with heartbeats)
@@ -134,7 +154,7 @@ src/
   platform/macos.rs    CGEventTapCreate, CGEventCreate*Event + CGEventPost, Accessibility check
 ```
 
-### Protocol (v11)
+### Protocol (v12)
 
 Both sides listen on TCP and UDP 24800. A connection starts with a plaintext `Hello` exchange; every message after that is encrypted.
 
@@ -148,7 +168,8 @@ Both sides listen on TCP and UDP 24800. A connection starts with a plaintext `He
 | Encrypted TCP | `SetLayout{edge}` | Where the other computer is, from the sender's view. The receiver stores the opposite side |
 | Encrypted TCP | `Unpair` | The sender forgets this device; the receiver forgets the sender too |
 | Encrypted TCP | `BlobStart{id, kind, len}`, `BlobChunk{id, data}`, `BlobAck{id, received}`, `BlobEnd{id}`, `BlobCancel{id}` | A chunked transfer (a clipboard image as PNG). Chunks are 32 KiB and at most 4 are unacknowledged, so keys and heartbeats queued behind them are not held up. One transfer per direction; a receiver refuses it while clipboard sharing is off or paused. `kind = File { batch, path }` is a file of a batch (up to 256 MiB; `path` is relative, `/` separated); its id has the top bit set, which tells it apart from the `Blob*` messages of an image |
-| Encrypted TCP | `FilesOffer{batch, root, count, total, empty_dirs, clip}`, `FilesReply{batch, accept, reason}`, `FilesDone{batch, sent, failed}`, `FilesCancel{batch, reason}` | A batch of files or a folder. The sender offers (at most 5,000 files, 5,000 empty folders, 10,000 folders in all, 2 GiB, 32 levels deep, and the empty-folder paths must fit in 1 MiB); the receiver accepts (making the root folder) or refuses with a reason (`busy`, `too_many`, `too_large`, `invalid`, `paused`, `disk`); the files follow one after another as `Blob*` transfers, and `FilesDone` ends the batch. A file that fails is skipped; `FilesCancel` from either side drops the whole batch (`reason` tells a failure such as `timeout` or `not_connected` from the user's own cancel). The receiver checks every path (no `..`, absolute or drive paths, nothing outside the root) and holds the sender to the offer. With `clip` the batch is a copied file list for the clipboard: `root` is `clip`, at most 100 MiB and 1,000 files, and the receiver keeps it in a temporary folder and puts the top-level items on its clipboard only when every file arrived |
+| Encrypted TCP | `FilesOffer{batch, root, count, total, empty_dirs, clip, drag}`, `FilesReply{batch, accept, reason}`, `FilesDone{batch, sent, failed}`, `FilesCancel{batch, reason}` | A batch of files or a folder. The sender offers (at most 5,000 files, 5,000 empty folders, 10,000 folders in all, 2 GiB, 32 levels deep, and the empty-folder paths must fit in 1 MiB); the receiver accepts (making the root folder) or refuses with a reason (`busy`, `too_many`, `too_large`, `invalid`, `paused`, `disk`); the files follow one after another as `Blob*` transfers, and `FilesDone` ends the batch. A file that fails is skipped; `FilesCancel` from either side drops the whole batch (`reason` tells a failure such as `timeout` or `not_connected` from the user's own cancel). The receiver checks every path (no `..`, absolute or drive paths, nothing outside the root) and holds the sender to the offer. With `clip` the batch is a copied file list for the clipboard: `root` is `clip`, at most 100 MiB and 1,000 files, and the receiver keeps it in a temporary folder and puts the top-level items on its clipboard only when every file arrived. With `drag` (v12) it is the files of the `DragStart` sent before: `root` is `drag`, the batch limits above apply, and the receiver keeps it in a temporary folder and lets the drop happen only when every file arrived |
+| Encrypted TCP | `DragStart{items}`, `DragCancel` | Files are being dragged across (v12). `DragStart` names the top-level items (`name`, `dir`) and follows `EnterScreen`, or `LeaveScreen` when the files are pulled back; the receiver starts a real file drag at the cursor, and the batch follows as `FilesOffer` with `drag`. `DragCancel` says the files will not come |
 | Encrypted TCP | `SecureAttention` | Raise the Ctrl+Alt+Del screen (Windows with the service; ignored while paused) |
 | UDP | `session \| seq \| ChaCha20-Poly1305` | Mouse movement/scroll. Keys derived from the handshake, new keys per session |
 | UDP | Encrypted packet with zero movement | Keepalive every second (keeps firewall state and confirms UDP arrives). Only authenticated packets count as UDP received |

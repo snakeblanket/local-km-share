@@ -55,6 +55,20 @@ macOS는 메뉴 막대, Windows는 트레이의 아이콘으로 열고, 창을 �
 - **종료:** 엔진은 눌린 키/버튼을 해제하고 커서 잠금을 풀고 종료합니다.
 - **다시 연결…:** 상대가 더 이상 이 컴퓨터를 신뢰하지 않거나 같은 이름의 컴퓨터가 새 기기 키로 응답할 때(재설치 등)만 나타납니다. 누르면 연결 코드를 다시 입력하는 안내가 열립니다.
 
+### 끌어다 놓기
+
+파일이나 폴더를 왼쪽 버튼으로 잡은 채 화면 끝을 넘어가서(또는 전환 단축키를 눌러서) 상대 컴퓨터의 아무 앱에나 놓습니다. Finder, 탐색기, 메신저 창, 브라우저의 업로드 칸 모두 됩니다. Mac → Windows, Windows → Mac 양방향이며 같은 OS끼리도 됩니다. 상대를 조작하는 중에 그쪽 파일을 잡고 가장자리를 밀어 돌아오면, 같은 마우스로 내 컴퓨터에 가져옵니다.
+
+- 항상 복사입니다. 원본은 읽기만 하며 옮기거나 지우지 않습니다.
+- 파일이 다 도착하기 전에 버튼을 놓아도 됩니다. 커서가 놓은 자리에 멈춰 있고, 마지막 파일이 도착하면 거기에 놓입니다. 그동안 파일을 보내는 컴퓨터로 돌아가도(평소처럼 가장자리 쪽으로 밀거나 전환 단축키) 놓기는 끝까지 됩니다. 클릭하거나 Esc를 누르면 취소합니다. 내 컴퓨터로 끌어온 파일은 돌아갈 곳이 없으므로, 도착하거나 취소할 때까지 커서가 멈춰 있습니다.
+- 버튼을 놓기 *전에* 보내는 컴퓨터로 되돌아가면 끌기가 취소됩니다. 조종받는 컴퓨터에서 끌어오는 파일은 가장자리를 밀어 돌아올 때만 따라옵니다. 전환 단축키와 긴급 탈출은 이런 끌기를 가져오지 않고 취소하며, 조종받는 컴퓨터의 마우스나 키보드를 직접 써도 취소합니다.
+- 전부 아니면 없음입니다. 파일 하나라도 읽거나 보낼 수 없으면 아무것도 놓지 않고 이유를 알립니다. 심볼릭 링크나 특수 파일이 안에 하나라도 있으면 거절합니다(macOS `.app` 번들, 링크가 있는 `node_modules` 폴더 등). 압축해서 보내세요. 폴더 안의 `.DS_Store`·`Thumbs.db`·`desktop.ini`는 보내지 않습니다.
+- 한도는 **파일 보내기…**와 같습니다. 한 번에 5,000개·2 GiB, 파일당 256 MiB이며, 방향마다 한 묶음씩입니다. 한도를 넘으면 끌기는 출발한 쪽에서 끝나고 이유를 알리며, 제어권은 넘어갑니다.
+- 관리자 권한 창, UAC 창, 잠금 화면에는 놓을 수 없습니다(Windows).
+- 파일과 폴더만 넘어갑니다. 끌고 있는 텍스트, 이미지, 브라우저 링크는 넘어가지 않습니다. 공유를 일시 중지하면 동작하지 않으며, **클립보드 공유** 설정과는 상관없습니다.
+- 놓이는 파일은 다운로드 폴더가 아니라 임시 폴더(`LocalKVM-drag`)에서 옵니다. 7일이 지난 묶음은 앱을 시작할 때 지웁니다.
+- 두 컴퓨터 모두 끌어다 놓기가 있는 버전(프로토콜 v12)이어야 합니다.
+
 ### 설정
 
 설정은 자동 저장됩니다(macOS `~/Library/Application Support/local-kvm/`, Windows `%APPDATA%\local-kvm\`에 `config.toml`과 기기 키 `identity.key`). 예시는 [config.example.toml](config.example.toml)에 있습니다.
@@ -70,6 +84,7 @@ macOS는 메뉴 막대, Windows는 트레이의 아이콘으로 열고, 창을 �
 - **배치 동기화:** 연결이 끊긴 동안 바꾼 배치는 다음에 연결될 때 상대에 전해집니다. 양쪽이 모두 바꿨다면 기기 ID가 작은 쪽의 배치를 따릅니다. 다시 연결하면 요청한 쪽의 배치를 기준으로 맞춥니다.
 - **코드 추측 방지:** 실패한 시도마다 1초씩 기다리고, **새 기기 연결**을 연 동안 실패한 시도가 모두 10번이면 연결 요청 받기를 스스로 닫습니다. 요청은 **새 기기 연결**이 열려 있는 컴퓨터만 받고, 그렇지 않은 컴퓨터는 아무것도 띄우지 않고 거절합니다.
 - GUI는 같은 실행 파일을 엔진 프로세스(`local-kvm --supervised --config <경로>`)로 띄웁니다. 엔진은 이 형태로만 실행되며 CLI 모드는 없습니다.
+- **v12는 v11 이하와 통신하지 않습니다.** 양쪽 모두 같은 버전으로 업데이트하세요. 한쪽이 옛 버전이면 연결되지 않고 로그에 "peer runs an older version"이 남습니다.
 - **v11은 v10 이하와 통신하지 않습니다.** 양쪽 모두 같은 버전으로 업데이트하세요. 한쪽이 옛 버전이면 연결되지 않고 로그에 "peer runs an older version"이 남습니다.
 - **v10은 v9 이하와 통신하지 않습니다.** 양쪽 모두 같은 버전으로 업데이트하세요. 한쪽이 옛 버전이면 연결되지 않고 로그에 "peer runs an older version"이 남습니다.
 - **v8은 v7 이하와 통신하지 않습니다.** 양쪽 모두 같은 버전으로 업데이트하세요. 한쪽이 옛 버전이면 연결되지 않고 로그에 "peer runs an older version"이 남습니다.
@@ -117,6 +132,11 @@ src/
   ipc.rs             GUI <-> 엔진 JSON-line 이벤트/명령
   peer.rs            대칭 엔진: Local/Forwarding/Controlled 상태 머신, 입력 주입, UDP
   protocol.rs        Msg(TCP) / MotionPacket(UDP), postcard 직렬화
+  dragstate.rs       끌어다 놓기의 판단: 끌기 단계, 넘어갈 때 무엇을 끄는지 물을지
+  dragstage.rs       끌어 온 파일을 받는 임시 폴더
+  dragui/            끌기의 OS 쪽: 끄는 파일 알아내기, 끌기 시작(Windows, macOS)
+  peer/drag.rs       끌기를 받는 쪽의 엔진 처리
+  peer/source.rs     끌기를 보내는 쪽의 엔진 처리
   input.rs           Edge, RawEvent, HookHandler, 긴급 탈출 단축키 판정
   keymap.rs          Windows VK <-> macOS keycode 표, 수식키 리맵, 한/영·한자 키
   net.rs             암호화 TCP writer(하트비트 포함)
@@ -134,7 +154,7 @@ src/
   platform/macos.rs    CGEventTapCreate, CGEventCreate*Event + CGEventPost, Accessibility 확인
 ```
 
-### 프로토콜 (v11)
+### 프로토콜 (v12)
 
 양쪽 모두 TCP와 UDP 24800에서 기다립니다. 연결은 평문 `Hello` 교환으로 시작하고, 그 뒤의 모든 메시지는 암호화됩니다.
 
@@ -148,7 +168,8 @@ src/
 | 암호화 TCP | `SetLayout{edge}` | 보낸 쪽 기준 상대 위치. 받는 쪽은 반대쪽을 저장 |
 | 암호화 TCP | `Unpair` | 보낸 쪽이 이 기기를 잊음. 받는 쪽도 잊음 |
 | 암호화 TCP | `BlobStart{id, kind, len}`, `BlobChunk{id, data}`, `BlobAck{id, received}`, `BlobEnd{id}`, `BlobCancel{id}` | 조각 전송(클립보드 이미지를 PNG로). 조각은 32 KiB이고 확인 응답 없는 조각은 최대 4개라서, 뒤에 줄 선 키 입력과 하트비트가 밀리지 않음. 방향당 한 건이며, 이미지는 클립보드 공유가 꺼져 있거나 일시 중지이면, 파일은 일시 중지일 때만 받는 쪽이 거절. `kind = File { batch, path }`는 묶음의 파일(최대 256 MiB, `path`는 `/`로 구분한 상대 경로)이며, 그 id는 최상위 비트가 켜져 있어 이미지의 `Blob*` 메시지와 구분됨 |
-| 암호화 TCP | `FilesOffer{batch, root, count, total, empty_dirs, clip}`, `FilesReply{batch, accept, reason}`, `FilesDone{batch, sent, failed}`, `FilesCancel{batch, reason}` | 파일 묶음 또는 폴더. 보내는 쪽이 제안하고(파일 5,000개, 빈 폴더 5,000개, 폴더 전체 10,000개, 2 GiB, 32단계까지, 빈 폴더 경로는 합쳐서 1 MiB 이내), 받는 쪽이 루트 폴더를 만들며 수락하거나 이유(`busy`, `too_many`, `too_large`, `invalid`, `paused`, `disk`)와 함께 거절하며, 파일은 `Blob*` 전송으로 차례로 오고 `FilesDone`이 묶음을 끝냄. 실패한 파일은 건너뛰고, 어느 쪽의 `FilesCancel`이든 묶음 전체를 버림(`reason`으로 `timeout`·`not_connected` 같은 실패와 사용자의 취소를 구분). 받는 쪽은 모든 경로를 검사하고(`..`, 절대·드라이브 경로, 루트 밖은 불가) 보내는 쪽이 제안한 범위를 지키게 함. `clip`이면 클립보드로 가는 복사한 파일 목록: `root`는 `clip`, 100 MiB·1,000개까지이며, 받는 쪽은 임시 폴더에 두었다가 모든 파일이 도착했을 때만 최상위 항목을 클립보드에 올림 |
+| 암호화 TCP | `FilesOffer{batch, root, count, total, empty_dirs, clip, drag}`, `FilesReply{batch, accept, reason}`, `FilesDone{batch, sent, failed}`, `FilesCancel{batch, reason}` | 파일 묶음 또는 폴더. 보내는 쪽이 제안하고(파일 5,000개, 빈 폴더 5,000개, 폴더 전체 10,000개, 2 GiB, 32단계까지, 빈 폴더 경로는 합쳐서 1 MiB 이내), 받는 쪽이 루트 폴더를 만들며 수락하거나 이유(`busy`, `too_many`, `too_large`, `invalid`, `paused`, `disk`)와 함께 거절하며, 파일은 `Blob*` 전송으로 차례로 오고 `FilesDone`이 묶음을 끝냄. 실패한 파일은 건너뛰고, 어느 쪽의 `FilesCancel`이든 묶음 전체를 버림(`reason`으로 `timeout`·`not_connected` 같은 실패와 사용자의 취소를 구분). 받는 쪽은 모든 경로를 검사하고(`..`, 절대·드라이브 경로, 루트 밖은 불가) 보내는 쪽이 제안한 범위를 지키게 함. `clip`이면 클립보드로 가는 복사한 파일 목록: `root`는 `clip`, 100 MiB·1,000개까지이며, 받는 쪽은 임시 폴더에 두었다가 모든 파일이 도착했을 때만 최상위 항목을 클립보드에 올림. `drag`(v12)이면 앞서 보낸 `DragStart`의 파일: `root`는 `drag`, 위의 묶음 한도를 따르며, 받는 쪽은 임시 폴더에 두었다가 모든 파일이 도착했을 때만 놓게 함 |
+| 암호화 TCP | `DragStart{items}`, `DragCancel` | 파일을 끌고 넘어감(v12). `DragStart`는 최상위 항목(`name`, `dir`)을 알리며 `EnterScreen` 다음에, 끌어오는 경우에는 `LeaveScreen` 다음에 옴. 받는 쪽은 커서 위치에서 진짜 파일 끌기를 시작하고, 묶음은 `drag`가 켜진 `FilesOffer`로 따라옴. `DragCancel`은 파일이 오지 않는다는 뜻 |
 | 암호화 TCP | `SecureAttention` | Ctrl+Alt+Del 화면 띄우기(서비스가 있는 Windows만; 일시 중지 중이면 무시) |
 | UDP | `session | seq | ChaCha20-Poly1305` | 마우스 이동/스크롤. 키는 핸드셰이크에서 유도, 세션마다 새 키 |
 | UDP | 이동량 0인 암호화 패킷 | 1초마다 보내는 keepalive (방화벽 상태 유지와 UDP 수신 확인용). 인증된 패킷만 UDP 수신으로 인정 |
