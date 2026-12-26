@@ -5,7 +5,8 @@
 //! pasteboard is read on a queue of its own, as `probe` must be answered while the main thread
 //! is busy.
 
-use super::{DragUi, UiEvent};
+use super::turns::Turns;
+use super::{DragUi, Reply, UiEvent};
 use crate::platform;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchRetained, DispatchTime, GlobalQueueIdentifier};
 use log::warn;
@@ -21,7 +22,6 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,39 +37,6 @@ const READY_POLL: Duration = Duration::from_millis(10);
 const READY_WAIT: Duration = Duration::from_millis(1500);
 /// How many items get an icon: looking up thousands would delay the drag.
 const ICONS: usize = 8;
-
-type Reply = Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>;
-
-/// Which windows may still do something. They are numbered from 1.
-#[derive(Default)]
-struct Turns {
-    shown: AtomicU64,
-    /// This window and all before it are cancelled.
-    cancelled: AtomicU64,
-}
-
-impl Turns {
-    fn show(&self) -> u64 {
-        self.shown.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
-    /// Returns the window cancelled.
-    fn cancel(&self) -> u64 {
-        let turn = self.shown.load(Ordering::SeqCst);
-        self.cancelled.fetch_max(turn, Ordering::SeqCst);
-        turn
-    }
-
-    /// A drag begun from this window may go on, also when a newer window has replaced it.
-    fn may_drop(&self, turn: u64) -> bool {
-        turn > self.cancelled.load(Ordering::SeqCst)
-    }
-
-    /// This window may be shown and start its drag.
-    fn may_start(&self, turn: u64) -> bool {
-        self.may_drop(turn) && turn == self.shown.load(Ordering::SeqCst)
-    }
-}
 
 /// Needs `platform::run_hook` to run in this process: until then nothing is shown.
 pub struct MacUi {
@@ -396,27 +363,6 @@ fn dragging_item(i: usize, path: &std::path::Path, dir: bool) -> Retained<NSDrag
 mod tests {
     use super::*;
     use std::sync::mpsc;
-
-    #[test]
-    fn a_cancelled_window_does_nothing_more() {
-        let turns = Turns::default();
-        let first = turns.show();
-        assert!(turns.may_start(first) && turns.may_drop(first));
-        assert_eq!(turns.cancel(), first);
-        assert!(!turns.may_start(first) && !turns.may_drop(first));
-        let second = turns.show();
-        assert!(turns.may_start(second) && !turns.may_start(first) && !turns.may_drop(first));
-    }
-
-    #[test]
-    fn a_replaced_window_starts_nothing_but_its_drop_completes() {
-        let turns = Turns::default();
-        let (first, second) = (turns.show(), turns.show());
-        assert!(!turns.may_start(first) && turns.may_drop(first));
-        assert!(turns.may_start(second));
-        turns.cancel();
-        assert!(!turns.may_drop(first) && !turns.may_drop(second));
-    }
 
     #[test]
     fn the_window_is_centred_on_the_cursor() {

@@ -77,8 +77,8 @@ fn main() -> Result<()> {
 fn local_share(clipboard_on: bool, out: Sender<ShareOut>) -> Arc<dyn Share> {
     #[cfg(target_os = "macos")]
     let ui = dragui::MacUi::new();
-    #[cfg(not(target_os = "macos"))]
-    let ui = dragui::NoUi;
+    #[cfg(windows)]
+    let ui = dragui::WinUi::new();
     Arc::new(share::LocalShare::new(clipboard_on, out, Arc::new(ui)))
 }
 
@@ -309,6 +309,7 @@ mod service_mode {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
         let conn = pipe::connect(&helper_pipe(session), HELPER_WAIT).context("connecting to the engine")?;
         // Off until the engine says otherwise, which it does first.
-        run_helper(conn.r, conn.w, false).context("sharing for the engine")
+        let ui = Arc::new(dragui::WinUi::new());
+        run_helper(conn.r, conn.w, false, ui).context("sharing for the engine")
     }
 }

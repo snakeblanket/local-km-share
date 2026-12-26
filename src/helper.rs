@@ -2,7 +2,7 @@
 //! that reaches it through `RemoteShare`. `ShareCmd` goes one way and `WireOut` the other,
 //! each as a `u32` little endian length and then postcard.
 
-use crate::dragui::NoUi;
+use crate::dragui::DragUi;
 use crate::ipc::{BatchResult, Event, FileDir};
 use crate::protocol::{Msg, MAX_FRAME};
 use crate::share::{DragOut, LocalShare, Share, ShareCmd, ShareOut};
@@ -69,8 +69,13 @@ fn write_frames<T: Serialize>(frames: impl IntoIterator<Item = T>, mut w: impl W
 
 /// The helper process: does the sharing for the engine at the other end of `r` and `w`, until
 /// `r` ends.
-pub fn run_helper(r: impl Read + Send + 'static, w: impl Write + Send + 'static, clipboard_on: bool) -> io::Result<()> {
-    serve(r, w, |out| LocalShare::new(clipboard_on, out, Arc::new(NoUi)))
+pub fn run_helper(
+    r: impl Read + Send + 'static,
+    w: impl Write + Send + 'static,
+    clipboard_on: bool,
+    ui: Arc<dyn DragUi>,
+) -> io::Result<()> {
+    serve(r, w, |out| LocalShare::new(clipboard_on, out, ui))
 }
 
 fn serve(
@@ -391,7 +396,7 @@ impl State {
 mod tests {
     use super::*;
     use crate::dragui::fake::FakeUi;
-    use crate::dragui::DragUi;
+    use crate::dragui::NoUi;
     use crate::ipc::FileState;
     use crate::protocol::BlobKind;
     use std::io::PipeReader;

@@ -8,10 +8,19 @@ use std::sync::mpsc::Sender;
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::MacUi;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::WinUi;
+#[cfg(any(windows, test))]
+mod winparts;
+
+mod turns;
+
+type Reply = Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>;
 
 /// What happens to the window of `DragUi::show`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(windows, allow(dead_code))] // made by the platform window, from it on
 pub enum UiEvent {
     /// The window is under the cursor: a button press on it starts the drag.
     Ready,
@@ -35,8 +44,10 @@ pub trait DragUi: Send + Sync {
 }
 
 /// No dragging of files.
+#[cfg(test)]
 pub struct NoUi;
 
+#[cfg(test)]
 impl DragUi for NoUi {
     fn arm(&self) {}
     fn probe(&self, reply: Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>) {
