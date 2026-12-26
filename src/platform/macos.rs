@@ -266,10 +266,9 @@ pub fn unlock_cursor() {
     }
 }
 
-/// Pins the cursor where it is, still visible, while a drop waits for its files. Does nothing
-/// while it is locked.
-pub fn freeze_cursor() {
-    let (x, y) = cursor_pos();
+/// Pins the cursor at (x, y), still visible, while a drop waits for its files. The caller says
+/// where: a move just injected may not show in `cursor_pos` yet. Does nothing while it is locked.
+pub fn freeze_cursor(x: i32, y: i32) {
     let mut a = ANCHOR.lock().unwrap();
     if a.is_none() {
         *a = Some(Anchor { x: x as f64, y: y as f64, hidden: false });

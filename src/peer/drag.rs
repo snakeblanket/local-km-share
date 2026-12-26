@@ -8,7 +8,7 @@
 //! Locks are taken in the order hook, drag, cursor.
 
 use crate::dragstate::{Action, DragState, Input, Phase, Turn};
-use crate::input::{Button, RawEvent};
+use crate::input::{modifier_bit, Button, RawEvent};
 use crate::protocol::DragItem;
 use crate::share::{DragOut, Share, ShareCmd};
 use log::{info, warn};
@@ -47,17 +47,30 @@ pub enum Job {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Injection {
     ReleaseInjected,
-    /// One of `Press`, `Lift`, `Escape`, `Freeze` and `Thaw`.
+    /// `Press`, `Lift`, `Escape` or `Thaw`.
     Drag(Action),
+    /// Moves the cursor there.
+    Place(i32, i32),
+    /// Pins the cursor, which is there.
+    Freeze(i32, i32),
 }
 
 /// The cursor as the other machine moves it.
 #[derive(Default)]
 pub struct Cursor {
     pub at: (i32, i32),
-    /// Where the cursor stays, from the release until the injected button is up. Meanwhile
-    /// `at` moves alone, so that it can still leave the screen.
-    pub hold: Option<(i32, i32)>,
+    /// Set while the cursor stays put: until the OS drag began, as it starts at the cursor, and
+    /// from the release until the injected button is up. Meanwhile `at` moves alone, so that it
+    /// can still leave the screen.
+    pub hold: Option<Hold>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Hold {
+    /// Where the button was released; the drop is made there.
+    pub spot: (i32, i32),
+    /// Where the cursor is.
+    now: (i32, i32),
 }
 
 /// What a drag swallowed the press of: the rest of that press is swallowed too.
@@ -113,6 +126,11 @@ impl Drag {
     fn busy(&self) -> bool {
         self.state.active() || self.lifts > 0
     }
+
+    /// The cursor must not move, whatever is still queued.
+    fn keeps_cursor(&self) -> bool {
+        self.state.active() && self.state.turn().1 != Phase::Dragging
+    }
 }
 
 /// What a drag makes of input on this machine.
@@ -151,9 +169,17 @@ impl DragEngine {
             return;
         }
         let turn = d.state.turn();
-        if matches!(turn.1, Phase::Waiting | Phase::Finishing) {
+        {
             let mut cursor = self.cursor.lock().unwrap();
-            cursor.hold = cursor.hold.or(Some(cursor.at));
+            let at = cursor.at;
+            if d.keeps_cursor() || turn.1 == Phase::Finishing {
+                let hold = cursor.hold.get_or_insert(Hold { spot: at, now: at });
+                if input == Input::Release {
+                    hold.spot = at;
+                }
+            } else if turn.1 == Phase::Dragging {
+                cursor.hold = None;
+            }
         }
         let settled = d.began.map(|t| t + SETTLE);
         for action in actions {
@@ -166,7 +192,7 @@ impl DragEngine {
                     self.job(Job::Drag { action, after: None });
                     self.job(Job::Watch(turn));
                 }
-                Action::Freeze => self.job(Job::Drag { action, after: None }),
+                Action::Place | Action::Freeze => self.job(Job::Drag { action, after: None }),
                 Action::Thaw | Action::Escape => self.job(Job::Drag { action, after: settled }),
                 Action::Lift => {
                     d.lifts += 1;
@@ -177,6 +203,18 @@ impl DragEngine {
                 Action::CancelFiles => {}
                 Action::Discard => self.share.send(ShareCmd::DragDiscard),
             }
+        }
+        self.free_cursor(d);
+    }
+
+    /// Lets the cursor go on from where it is, once nothing needs it to stay.
+    fn free_cursor(&self, d: &Drag) {
+        if d.lifts > 0 || d.keeps_cursor() {
+            return;
+        }
+        let mut cursor = self.cursor.lock().unwrap();
+        if let Some(hold) = cursor.hold.take() {
+            cursor.at = hold.now;
         }
     }
 
@@ -209,6 +247,15 @@ impl DragEngine {
         } else {
             self.step_in(&mut d, Input::Cancel);
         }
+    }
+
+    /// `Msg::EnterScreen`.
+    pub fn entered(&self) {
+        let mut d = self.drag.lock().unwrap();
+        // It let go of its keys when it left; the release did not come here.
+        d.from_peer.escape = false;
+        // A drag still held had left without our hearing of it.
+        self.step_in(&mut d, Input::Leave);
     }
 
     pub fn disconnected(&self) {
@@ -286,7 +333,9 @@ impl DragEngine {
     /// `pressed`: the buttons whose press went through on this machine.
     pub fn local(&self, ev: &RawEvent, pressed: &mut HashSet<Button>) -> Local {
         let mut d = self.drag.lock().unwrap();
-        let holding = self.cursor.lock().unwrap().hold.is_some();
+        let hold = self.cursor.lock().unwrap().hold.is_some();
+        // Not before the release: until then local input takes control back, as without a drag.
+        let holding = d.state.frozen() || (hold && d.lifts > 0);
         match *ev {
             RawEvent::Move { .. } | RawEvent::Scroll { .. } if holding => Local::Swallow,
             // Even before the drag is frozen: this press and its release would end up in it.
@@ -299,10 +348,17 @@ impl DragEngine {
                     Local::TakeBack
                 }
             }
+            // It would drop the files; the drag's own release does for both. Before the press
+            // there may be no such release, and nothing to drop.
+            RawEvent::Button { button: Button::Left, down: false }
+                if d.lifts > 0 || (d.state.active() && d.state.turn().1 != Phase::Preparing) =>
+            {
+                pressed.remove(&Button::Left);
+                Local::Swallow
+            }
             RawEvent::Button { button, down: false } if holding => {
-                // Another button's release must get through or it stays stuck. The left one's
-                // would drop the files; the drag's own release does for both.
-                if pressed.remove(&button) && button != Button::Left {
+                // A release must get through where the press did, or the button stays stuck.
+                if pressed.remove(&button) {
                     Local::Pass
                 } else {
                     Local::Swallow
@@ -312,6 +368,11 @@ impl DragEngine {
                 d.local.mute(ev);
                 self.step_in(&mut d, Input::Cancel);
                 Local::Swallow
+            }
+            // With Ctrl or Alt down Windows takes the Esc still to be injected for a shortcut.
+            // `HookState::mods` has the key, so the hotkey works; the system sees its auto-repeat.
+            RawEvent::Key { vk, down: true } if modifier_bit(vk) != 0 && d.busy() && !d.state.frozen() => {
+                Local::TakeBack
             }
             _ => Local::Pass,
         }
@@ -341,7 +402,16 @@ impl DragEngine {
                     if let Some(after) = after {
                         thread::sleep(after.saturating_duration_since(Instant::now()));
                     }
-                    inject(Injection::Drag(action));
+                    match action {
+                        Action::Place => self.place(&inject),
+                        Action::Freeze => {
+                            let hold = self.cursor.lock().unwrap().hold;
+                            if let Some(Hold { now: (x, y), .. }) = hold {
+                                inject(Injection::Freeze(x, y));
+                            }
+                        }
+                        _ => inject(Injection::Drag(action)),
+                    }
                     if action == Action::Lift {
                         self.lifted();
                     }
@@ -361,14 +431,32 @@ impl DragEngine {
         }
     }
 
-    /// The button is up: the cursor goes on from where it was held.
+    fn place(&self, inject: &impl Fn(Injection)) {
+        let target = || {
+            let mut cursor = self.cursor.lock().unwrap();
+            let at = cursor.at;
+            cursor.hold.as_mut().map_or(at, |hold| {
+                hold.now = hold.spot;
+                hold.spot
+            })
+        };
+        // Not injected under the lock, which the hook takes. So a motion may come in between,
+        // and this would undo it: then again.
+        let mut to = target();
+        loop {
+            inject(Injection::Place(to.0, to.1));
+            match target() {
+                now if now == to => return,
+                now => to = now,
+            }
+        }
+    }
+
+    /// The button is up.
     fn lifted(&self) {
         let mut d = self.drag.lock().unwrap();
         d.lifts = d.lifts.saturating_sub(1);
-        let mut cursor = self.cursor.lock().unwrap();
-        if let Some(at) = cursor.hold.take() {
-            cursor.at = at;
-        }
+        self.free_cursor(&d);
     }
 
     fn hide(&self, drag: u64) {
@@ -471,6 +559,8 @@ mod tests {
                     let name = match i {
                         Injection::ReleaseInjected => "release".into(),
                         Injection::Drag(a) => format!("{a:?}"),
+                        Injection::Place(x, y) => format!("Place {x},{y}"),
+                        Injection::Freeze(x, y) => format!("Freeze {x},{y}"),
                     };
                     log.lock().unwrap().push(name);
                 })
@@ -516,7 +606,7 @@ mod tests {
         let mut r = Rig::new();
         r.drag(FROZEN);
         r.engine.step(FilesReady);
-        assert_eq!(r.log(), ["show 1", "Press", "Freeze", "Thaw", "Lift"]);
+        assert_eq!(r.log(), ["show 1", "Press", "Place 5,5", "Freeze 5,5", "Thaw", "Lift"]);
         assert!(!r.engine.busy());
     }
 
@@ -564,7 +654,7 @@ mod tests {
         // One that got on in time is left alone.
         r.drag(&[SourceReady, Began]);
         thread::sleep(Duration::from_millis(300));
-        assert_eq!(r.log(), ["show 1", "Press"]);
+        assert_eq!(r.log(), ["show 1", "Press", "Place 5,5"]);
         assert!(r.engine.busy());
     }
 
@@ -658,7 +748,7 @@ mod tests {
         assert_eq!(r.engine.local(&button(LEFT, true), &mut pressed), Local::Swallow);
         assert!(!r.frozen());
         assert!(r.engine.local_muted(&button(LEFT, false)), "it could overtake the Esc");
-        assert_eq!(r.log(), ["show 1", "discard", "Press", "Freeze", "Thaw", "Escape", "Lift"]);
+        assert_eq!(r.log(), ["show 1", "discard", "Press", "Place 5,5", "Freeze 5,5", "Thaw", "Escape", "Lift"]);
         assert_eq!(r.engine.local(&moved, &mut pressed), Local::Pass);
 
         r.drag(FROZEN);
@@ -681,13 +771,101 @@ mod tests {
     fn the_cursor_stays_until_the_button_is_up() {
         let mut r = Rig::new();
         r.drag(FROZEN);
-        assert_eq!(r.cursor.lock().unwrap().hold, Some((5, 5)));
         r.cursor.lock().unwrap().at = (90, 90);
         r.engine.step(FilesReady);
-        assert_eq!(r.cursor.lock().unwrap().hold, Some((5, 5)));
+        assert!(r.cursor.lock().unwrap().hold.is_some());
         r.log();
         let c = r.cursor.lock().unwrap();
-        assert_eq!((c.at, c.hold), ((5, 5), None));
+        assert_eq!(c.at, (5, 5));
+        assert!(c.hold.is_none());
+    }
+
+    #[test]
+    fn the_cursor_waits_at_the_window_until_the_drag_began() {
+        let mut r = Rig::new();
+        r.drag(&[SourceReady]);
+        assert!(r.cursor.lock().unwrap().hold.is_some());
+        r.cursor.lock().unwrap().at = (40, 40);
+        r.engine.step(Began);
+        assert!(r.cursor.lock().unwrap().hold.is_none());
+        assert_eq!(r.log(), ["show 1", "Press", "Place 40,40"]);
+        assert_eq!(r.cursor.lock().unwrap().at, (40, 40));
+    }
+
+    #[test]
+    fn an_early_release_drops_where_it_was_made() {
+        let mut r = Rig::new();
+        r.drag(&[SourceReady]);
+        r.cursor.lock().unwrap().at = (40, 40);
+        assert!(r.engine.peer_button(LEFT, false));
+        r.cursor.lock().unwrap().at = (90, 90);
+        r.engine.step(Leave);
+        assert!(r.frozen());
+        r.engine.step(Began);
+        r.engine.step(FilesReady);
+        assert_eq!(r.log(), ["show 1", "Press", "Freeze 5,5", "Place 40,40", "Freeze 40,40", "Thaw", "Lift"]);
+        assert_eq!(r.cursor.lock().unwrap().at, (40, 40));
+    }
+
+    #[test]
+    fn a_click_after_an_early_release_cancels() {
+        for inputs in [&[][..], &[SourceReady]] {
+            let mut r = Rig::new();
+            r.drag(inputs);
+            r.cursor.lock().unwrap().at = (40, 40);
+            r.engine.step(Release);
+            assert!(r.engine.peer_button(LEFT, true));
+            assert!(r.log().contains(&"Thaw".to_string()));
+            assert!(!r.engine.busy());
+            // The cursor never left the window.
+            let c = r.cursor.lock().unwrap();
+            assert_eq!(c.at, (5, 5));
+            assert!(c.hold.is_none());
+        }
+    }
+
+    #[test]
+    fn local_input_before_the_drag_began() {
+        let moved = RawEvent::Move { x: 1, y: 1, dx: 9, dy: 9 };
+        let r = Rig::new();
+        r.drag(&[]);
+        let mut pressed = HashSet::new();
+        assert_eq!(r.engine.local(&moved, &mut pressed), Local::Pass, "takes control back");
+        assert_eq!(r.engine.local(&button(LEFT, false), &mut pressed), Local::Pass, "nothing pressed over it yet");
+        r.engine.step(Release);
+        assert_eq!(r.engine.local(&moved, &mut pressed), Local::Swallow);
+    }
+
+    #[test]
+    fn a_local_left_release_does_not_end_the_drag() {
+        let r = Rig::new();
+        r.drag(&[SourceReady, Began]);
+        let mut pressed = HashSet::from([LEFT]);
+        assert_eq!(r.engine.local(&button(LEFT, false), &mut pressed), Local::Swallow);
+        assert!(pressed.is_empty());
+        assert_eq!(r.engine.local(&button(Button::Right, false), &mut pressed), Local::Pass);
+    }
+
+    #[test]
+    fn a_modifier_pressed_here_does_not_reach_the_system_before_the_escape() {
+        let ctrl = RawEvent::Key { vk: 0xA2, down: true };
+        let mut r = Rig::new();
+        let mut pressed = HashSet::new();
+        r.drag(&[SourceReady, Began]);
+        assert_eq!(r.engine.local(&ctrl, &mut pressed), Local::TakeBack);
+        r.engine.step(Leave);
+        assert_eq!(r.engine.local(&ctrl, &mut pressed), Local::TakeBack, "the Esc is still queued");
+        r.log();
+        assert_eq!(r.engine.local(&ctrl, &mut pressed), Local::Pass);
+    }
+
+    #[test]
+    fn a_new_crossing_forgets_the_swallowed_escape() {
+        let r = Rig::new();
+        r.drag(FROZEN);
+        assert!(r.engine.peer_key(VK_ESCAPE, true));
+        r.engine.entered();
+        assert!(!r.engine.peer_key(VK_ESCAPE, true));
     }
 
     #[test]
@@ -695,7 +873,7 @@ mod tests {
         let mut r = Rig::new();
         r.drag(&[SourceReady, Began]);
         r.engine.desktop_changed();
-        assert_eq!(r.log(), ["show 1", "discard", "Press", "Escape", "Lift"]);
+        assert_eq!(r.log(), ["show 1", "discard", "Press", "Place 5,5", "Escape", "Lift"]);
         r.engine.desktop_changed();
         assert_eq!(r.log(), ["Escape", "Lift"]);
         r.engine.desktop_changed();

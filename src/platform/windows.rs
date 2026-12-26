@@ -161,7 +161,7 @@ pub fn unlock_cursor() {
 }
 
 /// Nothing to do: moves the hook swallows do not move the cursor.
-pub fn freeze_cursor() {}
+pub fn freeze_cursor(_x: i32, _y: i32) {}
 
 pub fn thaw_cursor() {}
 

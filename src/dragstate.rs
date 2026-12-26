@@ -21,6 +21,8 @@ pub enum Input {
 pub enum Action {
     ShowSource,
     Press,
+    /// The cursor goes where the other machine has moved it since `ShowSource`.
+    Place,
     Lift,
     Escape,
     Freeze,
@@ -69,15 +71,22 @@ impl DragState {
             }
             (Pressed, Input::Began) => {
                 if self.released {
-                    self.drop_or_wait()
+                    // To where the button was released, and held there.
+                    self.phase = Waiting;
+                    let mut actions = vec![Place, Freeze];
+                    if self.files {
+                        self.phase = Finishing;
+                        actions.extend([Thaw, Lift]);
+                    }
+                    actions
                 } else {
                     self.phase = Dragging;
-                    Vec::new()
+                    vec![Place]
                 }
             }
-            (Preparing | Pressed, Input::Release) => {
+            (Preparing | Pressed, Input::Release) if !self.released => {
                 self.released = true;
-                Vec::new()
+                vec![Freeze]
             }
             (Preparing | Pressed | Dragging, Input::FilesReady) => {
                 self.files = true;
@@ -126,13 +135,16 @@ impl DragState {
     /// Gives the drag up, undoing what its phase has done.
     fn cancel(&mut self) -> Vec<Action> {
         use Action::*;
-        let actions = match self.phase {
+        let mut actions = match self.phase {
             Phase::Preparing => vec![CancelSource, CancelFiles, Discard],
             Phase::Pressed => vec![Escape, Lift, CancelSource, CancelFiles, Discard],
             Phase::Dragging => vec![Escape, Lift, CancelFiles, Discard],
-            Phase::Waiting => vec![Thaw, Escape, Lift, CancelFiles, Discard],
+            Phase::Waiting => vec![Escape, Lift, CancelFiles, Discard],
             Phase::Idle | Phase::Finishing => return Vec::new(),
         };
+        if self.frozen() {
+            actions.insert(0, Thaw);
+        }
         self.phase = Phase::Idle;
         actions
     }
@@ -147,9 +159,12 @@ impl DragState {
         (self.number, self.phase)
     }
 
-    /// Released, waiting for the files.
+    /// Released, waiting for the drag to begin or for the files.
     pub fn frozen(&self) -> bool {
-        self.phase == Phase::Waiting
+        match self.phase {
+            Phase::Preparing | Phase::Pressed => self.released,
+            phase => phase == Phase::Waiting,
+        }
     }
 }
 
@@ -225,7 +240,7 @@ mod tests {
     #[test]
     fn began_with_the_button_held_is_dragging() {
         let mut s = after(PRESSED);
-        assert_eq!(s.step(Began), []);
+        assert_eq!(s.step(Began), [Place]);
         assert!(s.active() && !s.frozen());
         assert_eq!(s.step(Release), [Freeze]);
     }
@@ -234,8 +249,9 @@ mod tests {
     fn began_after_release_and_files_drops_at_once() {
         for early in [[Release, FilesReady], [FilesReady, Release]] {
             let mut s = after(PRESSED);
-            assert_eq!(run(&mut s, &early), []);
-            assert_eq!(s.step(Began), [Lift]);
+            assert_eq!(run(&mut s, &early), [Freeze]);
+            assert!(s.active() && s.frozen());
+            assert_eq!(s.step(Began), [Place, Freeze, Thaw, Lift]);
             assert!(!s.active() && !s.frozen());
         }
     }
@@ -243,16 +259,16 @@ mod tests {
     #[test]
     fn began_after_release_alone_freezes() {
         let mut s = after(PRESSED);
-        assert_eq!(run(&mut s, &[Release, Began]), [Freeze]);
+        assert_eq!(run(&mut s, &[Release, Began]), [Freeze, Place, Freeze]);
         assert!(s.active() && s.frozen());
     }
 
     #[test]
     fn what_comes_before_the_drag_is_remembered() {
         let mut s = after(PREPARING);
-        assert_eq!(run(&mut s, &[FilesReady, Release]), []);
-        assert!(s.active() && !s.frozen());
-        assert_eq!(run(&mut s, &[SourceReady, Began]), [Press, Lift]);
+        assert_eq!(run(&mut s, &[FilesReady, Release]), [Freeze]);
+        assert!(s.active() && s.frozen());
+        assert_eq!(run(&mut s, &[SourceReady, Began]), [Press, Place, Freeze, Thaw, Lift]);
     }
 
     #[test]
@@ -290,8 +306,8 @@ mod tests {
     fn leaving_before_the_drag_after_release_keeps_it() {
         for phase in [PREPARING, PRESSED] {
             let mut s = after(phase);
-            assert_eq!(run(&mut s, &[Release, Leave]), []);
-            assert!(s.active());
+            assert_eq!(run(&mut s, &[Release, Leave]), [Freeze]);
+            assert!(s.active() && s.frozen());
         }
     }
 
@@ -314,6 +330,17 @@ mod tests {
     fn cancel_while_preparing() {
         let mut s = after(PREPARING);
         assert_eq!(s.step(Cancel), [CancelSource, CancelFiles, Discard]);
+        assert_idle(&mut s);
+    }
+
+    #[test]
+    fn cancel_after_an_early_release_frees_the_cursor() {
+        let mut s = after(PREPARING);
+        assert_eq!(run(&mut s, &[Release, Release, Cancel]), [Freeze, Thaw, CancelSource, CancelFiles, Discard]);
+        assert_idle(&mut s);
+        let mut s = after(PRESSED);
+        let actions = run(&mut s, &[Release, Cancel]);
+        assert_eq!(actions, [Freeze, Thaw, Escape, Lift, CancelSource, CancelFiles, Discard]);
         assert_idle(&mut s);
     }
 
@@ -394,7 +421,8 @@ mod tests {
     #[test]
     fn release_before_anything_is_ready_still_drops_after_the_files() {
         let mut s = DragState::default();
-        assert_eq!(run(&mut s, &[Start, Release, SourceReady, Began]), [ShowSource, Press, Freeze]);
+        let actions = run(&mut s, &[Start, Release, SourceReady, Began]);
+        assert_eq!(actions, [ShowSource, Freeze, Press, Place, Freeze]);
         assert!(s.active() && s.frozen());
         assert_eq!(run(&mut s, &[FilesReady]), [Thaw, Lift]);
     }
@@ -417,14 +445,14 @@ mod tests {
         assert_eq!(s.step(Start), [ShowSource]);
         assert!(s.active() && !s.frozen());
         // Neither the release nor the files of the last drag count for this one.
-        assert_eq!(run(&mut s, &[SourceReady, Began]), [Press]);
+        assert_eq!(run(&mut s, &[SourceReady, Began]), [Press, Place]);
         assert_eq!(s.step(Release), [Freeze]);
     }
 
     #[test]
     fn a_cancelled_drag_leaves_nothing_for_the_next() {
         let mut s = after(&[Start, Release, FilesReady, Cancel]);
-        assert_eq!(run(&mut s, &[Start, SourceReady, Began]), [ShowSource, Press]);
+        assert_eq!(run(&mut s, &[Start, SourceReady, Began]), [ShowSource, Press, Place]);
         assert_eq!(s.step(Release), [Freeze]);
     }
 

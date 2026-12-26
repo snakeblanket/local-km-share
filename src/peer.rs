@@ -40,7 +40,9 @@ use self::drag::{Cursor, DragEngine, Injection, Job, Local, VK_ESCAPE};
 use crate::config::Settings;
 use crate::conn::{Closer, EngineLink, SessionInfo};
 use crate::dragstate::{Action, Input};
-use crate::input::{is_failsafe, update_mods, Button, Desktop, Edge, HookHandler, RawEvent, Rect};
+use crate::input::{
+    is_failsafe, update_mods, Button, Desktop, Edge, HookHandler, RawEvent, Rect, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+};
 use crate::ipc::{Event, State};
 use crate::keymap::{remap_mac_to_win, remap_win_to_mac, win_ime_key_to_mac};
 use crate::platform::{self, Injector};
@@ -154,6 +156,12 @@ fn is_secure_attention(held: &HashSet<u16>, vk: u16, down: bool) -> bool {
     const DELETE: u16 = 0x2E;
     let any = |keys: [u16; 3]| keys.iter().any(|k| held.contains(k));
     down && vk == DELETE && !held.contains(&DELETE) && any([0x11, 0xA2, 0xA3]) && any([0x12, 0xA4, 0xA5])
+}
+
+/// The keys to let go of for `mods` (`HookState::mods`), which does not tell left from right.
+fn modifier_keys(mods: u8) -> Vec<u16> {
+    let keys = [(MOD_CTRL, [0xA2, 0xA3]), (MOD_ALT, [0xA4, 0xA5]), (MOD_SHIFT, [0xA0, 0xA1])];
+    keys.into_iter().filter(|(bit, _)| mods & bit != 0).flat_map(|(_, keys)| keys).collect()
 }
 
 /// The messages that release everything in `sent`, which is left empty.
@@ -314,6 +322,11 @@ impl Peer {
             p.drag.work(job_rx, |injection| match injection {
                 Injection::ReleaseInjected => p.release_injected(),
                 Injection::Drag(action) => p.inject_drag(action),
+                Injection::Place(x, y) => {
+                    platform::thaw_cursor();
+                    p.inj.move_to(x, y, 0, 0);
+                }
+                Injection::Freeze(x, y) => platform::freeze_cursor(x, y),
             });
         })?;
         Ok(peer)
@@ -877,7 +890,7 @@ impl Peer {
             info!("both cursors crossed at the same moment: this side keeps control");
             return;
         }
-        self.drag.step(Input::Leave); // it had left without our hearing of it
+        self.drag.entered();
         self.release_injected();
         let (x, y) = self.desk.lock().unwrap().place(self.edge(), ratio, self.inset());
         {
@@ -887,8 +900,8 @@ impl Peer {
                 platform::unlock_cursor();
             }
             let mut cursor = self.cursor.lock().unwrap();
-            if let Some(held) = cursor.hold {
-                cursor.at = held; // a drop waits there for its files
+            if let Some(hold) = cursor.hold {
+                cursor.at = hold.spot; // a drop waits there for its files
             } else {
                 cursor.at = (x, y);
                 // Injected (and marked), so our own hook does not mistake it for local input.
@@ -978,10 +991,17 @@ impl Peer {
             Action::Escape => {
                 // With Ctrl or Alt held Windows takes Esc for itself, and the drag would go on.
                 self.release_keys(&mut self.held.lock().unwrap());
+                if cfg!(windows) {
+                    // Also those held on this machine's keyboard (macOS goes by the event's flags).
+                    // `HookState::mods` keeps them: the hook does not see what is injected.
+                    let mods = self.hook.lock().unwrap().mods;
+                    for vk in modifier_keys(mods) {
+                        self.inj.key(vk, false);
+                    }
+                }
                 self.inj.key(VK_ESCAPE, true);
                 self.inj.key(VK_ESCAPE, false);
             }
-            Action::Freeze => platform::freeze_cursor(),
             Action::Thaw => platform::thaw_cursor(),
             _ => {}
         }
@@ -1282,6 +1302,13 @@ mod tests {
         assert!(!is_secure_attention(&both, 0x2E, false), "release");
         assert!(!is_secure_attention(&both, 0x08, true), "Backspace");
         assert!(!is_secure_attention(&HashSet::from([0xA2, 0xA4, 0x2E]), 0x2E, true), "auto-repeat");
+    }
+
+    #[test]
+    fn both_sides_of_a_held_modifier_are_let_go() {
+        assert!(modifier_keys(0).is_empty());
+        assert_eq!(modifier_keys(MOD_CTRL), [0xA2, 0xA3]);
+        assert_eq!(modifier_keys(MOD_ALT | MOD_SHIFT), [0xA4, 0xA5, 0xA0, 0xA1]);
     }
 
     #[test]
