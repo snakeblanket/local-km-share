@@ -1,11 +1,13 @@
 //! What a mouse position seen by the Windows hook means, kept apart from Windows so that it is
 //! tested anywhere.
 
-/// While locked the cursor is parked at `anchor` and moves are measured from there.
+/// While locked or frozen the cursor is parked at `anchor` and moves are measured from there.
 pub struct Track {
     anchor: Option<(i32, i32)>,
     /// Locked, and no move has shown yet that the cursor got to `anchor`.
     fresh: bool,
+    /// By `freeze`, not `lock`.
+    frozen: bool,
     last: Option<(i32, i32)>,
 }
 
@@ -18,15 +20,31 @@ pub enum Moved {
 
 impl Track {
     pub const fn new() -> Track {
-        Track { anchor: None, fresh: false, last: None }
+        Track { anchor: None, fresh: false, frozen: false, last: None }
     }
 
     pub fn lock(&mut self, anchor: (i32, i32)) {
-        *self = Track { anchor: Some(anchor), fresh: true, last: Some(anchor) };
+        *self = Track { anchor: Some(anchor), fresh: true, frozen: false, last: Some(anchor) };
     }
 
     pub fn unlock(&mut self) {
         self.anchor = None;
+        self.frozen = false;
+    }
+
+    /// The cursor is at `at`, and the hook swallows its moves. Does nothing while it is locked.
+    pub fn freeze(&mut self, at: (i32, i32)) {
+        if self.anchor.is_none() {
+            self.lock(at);
+            self.frozen = true;
+        }
+    }
+
+    /// Undoes `freeze`, and only that.
+    pub fn thaw(&mut self) {
+        if self.frozen {
+            self.unlock();
+        }
     }
 
     /// The cursor was put at `at`.
@@ -88,6 +106,32 @@ mod tests {
         t.unlock();
         assert_eq!(t.moved(961, 540), Moved::By(1, 0));
         t.lock((960, 540));
+        assert_eq!(t.moved(0, 0), Moved::Park(960, 540));
+    }
+
+    #[test]
+    fn frozen_moves_are_measured_from_where_the_cursor_is_held() {
+        let mut t = Track::new();
+        t.moved(500, 500);
+        t.freeze((500, 500));
+        assert_eq!(t.moved(503, 500), Moved::Park(500, 500));
+        assert_eq!(t.moved(503, 500), Moved::By(3, 0));
+        assert_eq!(t.moved(502, 501), Moved::By(2, 1), "the cursor did not move");
+        t.thaw();
+        assert_eq!(t.moved(501, 500), Moved::By(1, 0));
+    }
+
+    #[test]
+    fn freezing_and_thawing_leave_a_lock_alone() {
+        let mut t = Track::new();
+        t.lock((960, 540));
+        t.freeze((1, 1));
+        t.thaw();
+        assert_eq!(t.moved(0, 0), Moved::Park(960, 540));
+        t.unlock();
+        t.freeze((10, 10));
+        t.lock((960, 540));
+        t.thaw();
         assert_eq!(t.moved(0, 0), Moved::Park(960, 540));
     }
 }

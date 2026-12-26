@@ -61,6 +61,7 @@ extern "C" {
     fn CGWarpMouseCursorPosition(p: CGPoint) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
     fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
+    fn CGSetLocalEventsFilterDuringSuppressionState(filter: u32, state: u32) -> i32;
     fn CGDisplayHideCursor(display: u32) -> i32;
     fn CGDisplayShowCursor(display: u32) -> i32;
     fn _CGSDefaultConnection() -> i32;
@@ -130,6 +131,10 @@ const FLAG_CONTROL: u64 = 0x0004_0000;
 const FLAG_ALT: u64 = 0x0008_0000;
 const FLAG_COMMAND: u64 = 0x0010_0000;
 
+/// Local mouse, local keyboard and system-defined events (CGEventFilterMask).
+const PERMIT_ALL: u32 = 7;
+const REMOTE_MOUSE_DRAG: u32 = 1; // kCGEventSuppressionStateRemoteMouseDrag
+
 const SESSION_TAP: u32 = 1; // kCGSessionEventTap
 const HEAD_INSERT: u32 = 0; // kCGHeadInsertEventTap
 const TAP_DEFAULT: u32 = 0; // active tap: may drop events
@@ -192,6 +197,9 @@ pub fn init() {
         // By default macOS ignores local mouse input for 0.25 s after a cursor warp, which
         // froze the cursor right after control came back to a Mac master.
         CGSetLocalEventsSuppressionInterval(0.0);
+        // Files pulled back here are dragged with an injected press and this machine's own mouse,
+        // which must not be held off while that button is down.
+        CGSetLocalEventsFilterDuringSuppressionState(PERMIT_ALL, REMOTE_MOUSE_DRAG);
     }
 }
 

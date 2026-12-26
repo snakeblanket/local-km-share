@@ -159,10 +159,14 @@ pub fn unlock_cursor() {
     TRACK.lock().unwrap().unlock();
 }
 
-/// Nothing to do: moves the hook swallows do not move the cursor.
-pub fn freeze_cursor(_x: i32, _y: i32) {}
+/// The cursor stays by itself, as the hook swallows the moves; they are measured from here.
+pub fn freeze_cursor(x: i32, y: i32) {
+    TRACK.lock().unwrap().freeze((x, y));
+}
 
-pub fn thaw_cursor() {}
+pub fn thaw_cursor() {
+    TRACK.lock().unwrap().thaw();
+}
 
 // ---------------------------------------------------------------- hooks
 

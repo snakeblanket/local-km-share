@@ -5,6 +5,11 @@
 //! What goes to the sharing is sent within the step, except that the drag window is cancelled
 //! by the job thread, after the Esc and before the button goes up.
 //!
+//! The files may also be pulled back here by this machine's own mouse, whose button is still
+//! held: its press was swallowed while the other machine was controlled, so the system knows of
+//! none, and the drag gets an injected one as always. Its release is swallowed too (`let_go`).
+//! The system moves the cursor then, except while it is held (`own_input`).
+//!
 //! Locks are taken in the order hook, drag, cursor.
 
 use crate::dragstate::{Action, DragState, Input, Phase, Turn};
@@ -124,6 +129,10 @@ struct Drag {
     failure: Option<&'static str>,
     from_peer: Muted,
     local: Muted,
+    /// Pulled back here: this machine's own mouse drags.
+    own: bool,
+    /// `own`: a `Place` is queued. Until it is done the system must not move the cursor.
+    placing: bool,
 }
 
 impl Drag {
@@ -169,11 +178,15 @@ impl DragEngine {
         if input == Input::Began && d.state.turn().1 == Phase::Pressed {
             d.began = Some(Instant::now());
         }
-        let actions = d.state.step(input);
+        let before = d.state.turn().1;
+        let mut actions = d.state.step(input);
         if actions.is_empty() {
             return;
         }
         let turn = d.state.turn();
+        if d.own {
+            own_actions(&mut actions, before, d.state.active());
+        }
         {
             let mut cursor = self.cursor.lock().unwrap();
             let at = cursor.at;
@@ -197,7 +210,10 @@ impl DragEngine {
                     self.job(Job::Drag { action, after: None });
                     self.job(Job::Watch(turn));
                 }
-                Action::Place | Action::Freeze => self.job(Job::Drag { action, after: None }),
+                Action::Place | Action::Freeze => {
+                    d.placing |= d.own && action == Action::Place;
+                    self.job(Job::Drag { action, after: None });
+                }
                 Action::Thaw | Action::Escape => self.job(Job::Drag { action, after: settled }),
                 Action::Lift => {
                     d.lifts += 1;
@@ -233,6 +249,16 @@ impl DragEngine {
     /// `Msg::DragStart`. `allowed` is asked under the lock: whoever makes it false and then
     /// steps finds the drag either not started or there to end.
     pub fn start(&self, items: Vec<DragItem>, allowed: impl FnOnce() -> bool) {
+        self.begin(items, None, allowed);
+    }
+
+    /// `Msg::DragStart` with control back here: this machine's mouse, at `at`, drags on, or drops
+    /// there if it was `released` meanwhile. `allowed` as for `start`.
+    pub fn pull(&self, items: Vec<DragItem>, at: (i32, i32), released: bool, allowed: impl FnOnce() -> bool) {
+        self.begin(items, Some((at, released)), allowed);
+    }
+
+    fn begin(&self, items: Vec<DragItem>, own: Option<((i32, i32), bool)>, allowed: impl FnOnce() -> bool) {
         let mut d = self.drag.lock().unwrap();
         if !allowed() || d.state.active() {
             info!("dragged files ignored: no control here, or another drag is not over");
@@ -242,9 +268,61 @@ impl DragEngine {
         d.ignored = 0;
         d.began = None;
         d.items = items;
-        // The other machine holds the button, and we never pressed it for it.
-        d.from_peer.mute(&RawEvent::Button { button: Button::Left, down: true });
+        d.own = own.is_some();
+        if let Some((at, _)) = own {
+            *self.cursor.lock().unwrap() = Cursor { at, hold: None };
+        } else {
+            // The other machine holds the button, and we never pressed it for it.
+            d.from_peer.mute(&RawEvent::Button { button: Button::Left, down: true });
+        }
         self.step_in(&mut d, Input::Start);
+        if own.is_some_and(|(_, released)| released) {
+            self.step_in(&mut d, Input::Release);
+        }
+    }
+
+    /// This machine's left button is up, and the system is not told: files it drags are dropped.
+    pub fn let_go(&self) {
+        let mut d = self.drag.lock().unwrap();
+        if d.own {
+            self.step_in(&mut d, Input::Release);
+        }
+    }
+
+    /// Input here while this machine's mouse drags files pulled back: whether to swallow it.
+    /// `None` without such a drag. `step` moves a point within the displays.
+    pub fn own_input(&self, ev: &RawEvent, step: impl FnOnce((i32, i32), i32, i32) -> (i32, i32)) -> Option<bool> {
+        let mut d = self.drag.lock().unwrap();
+        if !d.own || !d.busy() {
+            return None;
+        }
+        let holding = d.keeps_cursor() || d.placing || d.lifts > 0;
+        let (active, frozen) = (d.state.active(), d.state.frozen());
+        Some(match *ev {
+            RawEvent::Move { x, y, dx, dy } => {
+                let mut cursor = self.cursor.lock().unwrap();
+                if !holding {
+                    cursor.at = step((x, y), 0, 0);
+                } else if active && !frozen {
+                    cursor.at = step(cursor.at, dx, dy);
+                }
+                holding
+            }
+            RawEvent::Scroll { .. } => holding,
+            // The left button is down already, unless it was let go: a click gives up the wait.
+            RawEvent::Button { button, down: true } if holding || button == Button::Left => {
+                d.local.mute(ev);
+                self.step_in(&mut d, Input::Cancel);
+                true
+            }
+            // The Esc that ends the drag is injected, so that it comes before the release.
+            RawEvent::Key { vk: VK_ESCAPE, down: true } if active => {
+                d.local.mute(ev);
+                self.step_in(&mut d, Input::Cancel);
+                true
+            }
+            _ => false,
+        })
     }
 
     /// `Msg::DragCancel`. It does not say which drag it is for.
@@ -454,8 +532,13 @@ impl DragEngine {
         let mut to = target();
         loop {
             inject(Injection::Place(to.0, to.1));
+            // Held over both, so that no move is left out between them.
+            let mut d = self.drag.lock().unwrap();
             match target() {
-                now if now == to => return,
+                now if now == to => {
+                    d.placing = false;
+                    return;
+                }
                 now => to = now,
             }
         }
@@ -483,6 +566,20 @@ impl DragEngine {
             d.failure = Some("timeout");
             self.step_in(&mut d, Input::Cancel);
         }
+    }
+}
+
+/// What a drag by this machine's own mouse needs beside the `actions` of any drag. `before`: the
+/// phase it was in; `active`: it goes on.
+fn own_actions(actions: &mut Vec<Action>, before: Phase, active: bool) {
+    if actions[0] == Action::ShowSource {
+        // Pinned under the window. Placed first: a press goes where the last injected move went.
+        actions.splice(0..0, [Action::Place, Action::Freeze]);
+    } else if before == Phase::Dragging {
+        // The system has moved the cursor since, and the release must be where it is now.
+        actions.insert(0, Action::Place);
+    } else if !active && !actions.contains(&Action::Thaw) {
+        actions.insert(0, Action::Thaw);
     }
 }
 
@@ -914,5 +1011,142 @@ mod tests {
             log.retain(|l| ["Press", "Escape", "Lift"].contains(&l.as_str()));
             assert!(log.is_empty() || log == ["Press", "Escape", "Lift"], "{log:?}");
         }
+    }
+
+    fn step(from: (i32, i32), dx: i32, dy: i32) -> (i32, i32) {
+        (from.0 + dx, from.1 + dy)
+    }
+
+    impl Rig {
+        /// Files pulled back here, by the mouse of this machine, taken through `inputs`.
+        fn pull(&self, released: bool, inputs: &[Input]) {
+            self.engine.pull(vec![DragItem { name: "a".into(), dir: false }], (7, 7), released, || true);
+            inputs.iter().for_each(|&i| self.engine.step(i));
+        }
+
+        fn mouse(&self, ev: RawEvent) -> Option<bool> {
+            self.engine.own_input(&ev, step)
+        }
+
+        fn at(&self) -> (i32, i32) {
+            self.cursor.lock().unwrap().at
+        }
+    }
+
+    fn moved(x: i32, y: i32, dx: i32, dy: i32) -> RawEvent {
+        RawEvent::Move { x, y, dx, dy }
+    }
+
+    const ESC: RawEvent = RawEvent::Key { vk: VK_ESCAPE, down: true };
+
+    #[test]
+    fn files_pulled_back_are_dropped_where_this_machines_mouse_lets_go() {
+        let mut r = Rig::new();
+        r.pull(false, &[SourceReady]);
+        assert_eq!(r.log(), ["show 1", "Place 7,7", "Freeze 7,7", "Press"]);
+        assert_eq!(r.mouse(moved(9, 9, 2, 2)), Some(true), "the window needs the cursor");
+        assert_eq!(r.at(), (9, 9));
+        r.engine.step(Began);
+        assert_eq!(r.mouse(moved(8, 7, 1, 0)), Some(true), "not where the drag is yet");
+        assert_eq!(r.log(), ["Place 10,9"]);
+        assert_eq!(r.mouse(moved(60, 61, 1, 1)), Some(false), "the system moves the drag");
+        assert_eq!(r.at(), (60, 61));
+        r.engine.step(FilesReady);
+        r.engine.let_go();
+        assert_eq!(r.log(), ["Place 60,61", "Lift"]);
+        assert_eq!(r.mouse(moved(61, 61, 1, 0)), None, "over");
+    }
+
+    #[test]
+    fn let_go_before_the_files_came_the_cursor_waits_there() {
+        let mut r = Rig::new();
+        r.pull(false, &[SourceReady, Began]);
+        r.log();
+        r.mouse(moved(60, 61, 1, 1));
+        r.engine.let_go();
+        assert_eq!(r.mouse(moved(70, 70, 10, 9)), Some(true));
+        assert_eq!(r.mouse(RawEvent::Scroll { sx: 0, sy: 1 }), Some(true));
+        r.engine.step(FilesReady);
+        assert_eq!(r.log(), ["Place 60,61", "Freeze 60,61", "Thaw", "Lift"]);
+        assert_eq!(r.at(), (60, 61));
+    }
+
+    #[test]
+    fn let_go_before_the_pulled_drag_began_it_still_drops_after_the_files() {
+        for early in [true, false] {
+            let mut r = Rig::new();
+            r.pull(early, &[]);
+            if !early {
+                r.mouse(moved(0, 0, 3, 0));
+                r.engine.let_go();
+            }
+            r.mouse(moved(0, 0, 50, 0));
+            [SourceReady, Began, FilesReady].iter().for_each(|&i| r.engine.step(i));
+            let spot = if early { "7,7" } else { "10,7" };
+            let log = r.log();
+            assert_eq!(log[log.len() - 4..], [&format!("Place {spot}"), &format!("Freeze {spot}"), "Thaw", "Lift"]);
+        }
+    }
+
+    #[test]
+    fn escape_here_cancels_pulled_files_at_any_time_before_any_release() {
+        for inputs in [&[][..], &[SourceReady], &[SourceReady, Began], &[SourceReady, Began, Release]] {
+            let mut r = Rig::new();
+            r.pull(false, inputs);
+            assert_eq!(r.mouse(ESC), Some(true), "{inputs:?}");
+            assert!(r.engine.local_muted(&RawEvent::Key { vk: VK_ESCAPE, down: false }));
+            r.engine.let_go();
+            let log = r.log();
+            assert!(log.contains(&"discard".into()), "{log:?}");
+            // Whatever pinned the cursor is undone after it.
+            let last = |what: &str| log.iter().rposition(|l| l.starts_with(what));
+            assert!(last("Thaw").max(last("Place")) > last("Freeze"), "{log:?}");
+            assert_eq!(last("Lift").is_some(), !inputs.is_empty(), "{log:?}");
+            assert!(last("Lift") >= last("Escape") && last("Escape").is_some() == last("Lift").is_some(), "{log:?}");
+            assert!(!r.engine.busy() && r.cursor.lock().unwrap().hold.is_none());
+        }
+    }
+
+    #[test]
+    fn a_lost_link_cancels_pulled_files_where_the_cursor_is() {
+        let mut r = Rig::new();
+        r.pull(false, &[SourceReady, Began]);
+        r.log();
+        r.mouse(moved(60, 61, 1, 1));
+        r.engine.disconnected();
+        assert_eq!(r.log(), ["discard", "Place 60,61", "Escape", "hide", "Lift"]);
+    }
+
+    #[test]
+    fn other_input_here_goes_on_beside_a_pulled_drag() {
+        let mut r = Rig::new();
+        r.pull(false, &[SourceReady, Began]);
+        r.log();
+        assert_eq!(r.mouse(button(Button::Right, true)), Some(false));
+        assert_eq!(r.mouse(RawEvent::Key { vk: 0xA2, down: true }), Some(false));
+        assert!(r.engine.busy());
+        r.engine.let_go();
+        assert_eq!(r.mouse(button(LEFT, true)), Some(true), "a click gives up the wait");
+        assert!(!r.frozen());
+        assert!(r.engine.local_muted(&button(LEFT, false)));
+    }
+
+    #[test]
+    fn a_drag_of_the_other_machine_is_not_this_mouses() {
+        let r = Rig::new();
+        r.pull(false, &[Cancel]);
+        r.drag(&[SourceReady, Began]);
+        assert_eq!(r.mouse(moved(1, 1, 1, 1)), None);
+        r.engine.let_go();
+        assert!(!r.frozen());
+        assert!(r.engine.peer_button(LEFT, false));
+    }
+
+    #[test]
+    fn pulled_files_do_not_take_the_other_machines_next_release() {
+        let mut r = Rig::new();
+        r.pull(false, &[Cancel]);
+        r.log();
+        assert!(!r.engine.peer_button(LEFT, false));
     }
 }

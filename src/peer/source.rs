@@ -1,5 +1,6 @@
 //! The sending side of drag-and-drop: whether a crossing waits for word of what is dragged
-//! here, and which answer it goes by.
+//! here, and which answer it goes by. The button is this machine's own, or, while it is
+//! controlled, the one injected for the other machine; the crossing then hands control back.
 
 use crate::dragstate::{crossing, Crossing, FILES_WAIT, PROBE_WAIT};
 use crate::share::{Dragged, Found, Refused};
@@ -56,7 +57,7 @@ fn too_slow(name: String) -> Refused {
     Refused { name, reason: "timeout".into() }
 }
 
-/// One press of this machine's left button, from the `ShareCmd::DragArm` it was told with.
+/// One press of the left button on this machine, from the `ShareCmd::DragArm` it was told with.
 #[derive(Default)]
 pub struct Source {
     /// The button is down, and control has not gone over since.
@@ -191,6 +192,11 @@ impl Source {
             _ => None,
         };
         Over { ratio, files: None, refused }
+    }
+
+    /// There was a probe, and no word at all of what is dragged.
+    pub fn unsure(&self) -> bool {
+        self.probe.as_ref().is_some_and(|p| p.drag == Drag::Unknown)
     }
 
     /// Control went over, with files or without. A second crossing of the same press takes none:
@@ -470,5 +476,20 @@ mod tests {
             s.end();
             assert!(!s.carrying());
         }
+    }
+
+    #[test]
+    fn a_probe_without_any_word_leaves_it_open_what_is_dragged() {
+        assert!(!Source::default().unsure());
+        let (mut s, now) = pressed();
+        assert!(!s.unsure(), "nothing asked");
+        s.cross(0.5, false, now);
+        assert!(s.unsure());
+        s.dragging(1, "a".into(), now);
+        assert!(!s.unsure());
+        let (mut s, now) = pressed();
+        s.cross(0.5, false, now);
+        s.escape(now);
+        assert!(!s.unsure(), "cancelled");
     }
 }
