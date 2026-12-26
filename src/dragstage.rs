@@ -36,6 +36,9 @@ impl Stage {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no items, or two with the same name"));
         }
         fs::create_dir_all(base)?;
+        if !is_real_dir(base) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the stage base is not a folder"));
+        }
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let stage = Stage { dir: xfile::claim_dir(base, &format!("{}-{nanos}", std::process::id()))?, items };
         match stage.make_placeholders() {
@@ -72,7 +75,8 @@ impl Stage {
     }
 
     /// Moves what was received into the placeholders. The OS drag holds the placeholders
-    /// themselves, so files are written into and never replaced.
+    /// themselves, so files are written into and never replaced. On error some placeholders may
+    /// already be filled, so the caller must `discard` the batch.
     pub fn fill(&self) -> io::Result<()> {
         for ((name, _), (to, dir)) in self.items.iter().zip(self.items()) {
             let from = self.incoming().join(name);
@@ -95,8 +99,17 @@ impl Stage {
     }
 }
 
-/// Removes the batch folders below `base` that are older than `keep` at `now`.
+/// Whether `path` is a folder itself, not a symbolic link or junction to one.
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// Removes the batch folders below `base` that are older than `keep` at `now`. Does nothing
+/// if `base` is a link, which would let whoever made it choose what is removed.
 pub fn clean_old(base: &Path, now: SystemTime, keep: Duration) {
+    if !is_real_dir(base) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(base) else { return };
     for entry in entries.flatten() {
         let old = entry
@@ -174,5 +187,26 @@ mod tests {
         assert_eq!(std::fs::read_dir(&base).unwrap().count(), 1);
         clean_old(&base, now + KEEP + Duration::from_secs(1), KEEP);
         assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_base_is_not_cleaned() {
+        let target = test_dir("stage-link-clean");
+        Stage::create(&target, &[item("a", false)]).unwrap();
+        let link = test_dir("stage-link-clean-at").join("base");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        clean_old(&link, SystemTime::now() + KEEP + Duration::from_secs(1), KEEP);
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_base_is_refused() {
+        let target = test_dir("stage-link-create");
+        let link = test_dir("stage-link-create-at").join("base");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(Stage::create(&link, &[item("a", false)]).is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
     }
 }

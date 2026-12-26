@@ -106,7 +106,6 @@ fn run_engine(
         anyhow::bail!("required OS permission is missing (see message above)");
     }
     platform::init();
-    dragstage::clean_old(&dragstage::base_dir(), std::time::SystemTime::now(), dragstage::KEEP);
 
     let (events, event_rx) = mpsc::channel::<ipc::Event>();
     std::thread::Builder::new().name("ipc-events".into()).spawn(move || {

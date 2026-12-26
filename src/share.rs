@@ -4,6 +4,7 @@
 
 use crate::clipboard::ClipSync;
 use crate::clipbundle::Bundle;
+use crate::dragstage;
 use crate::filexfer::{ClipHooks, FileSync};
 use crate::ipc::Event;
 use crate::protocol::{is_file_id, BlobKind, Msg};
@@ -14,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::SystemTime;
 
 /// Engine -> sharing.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -67,6 +69,14 @@ pub struct LocalShare {
 
 impl LocalShare {
     pub fn new(clipboard_on: bool, out: Sender<ShareOut>) -> LocalShare {
+        // Here and not where the engine starts: this is always the user's own process, never
+        // the SYSTEM engine of the Windows service. In the background, as it may take a while.
+        let cleaned = thread::Builder::new().name("drag-clean".into()).spawn(|| {
+            dragstage::clean_old(&dragstage::base_dir(), SystemTime::now(), dragstage::KEEP);
+        });
+        if let Err(e) = cleaned {
+            warn!("old dragged files are kept: {e}");
+        }
         LocalShare::build(clipboard_on, out, FileSync::new)
     }
 
