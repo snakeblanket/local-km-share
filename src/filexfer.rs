@@ -6,8 +6,11 @@
 //! direction. File transfers are told from clipboard images by the top bit of their id
 //! (`protocol::FILE_ID_BIT`). Progress and the outcome reach the GUI as `Event::File` and
 //! `Event::Batch`.
+//!
+//! A drag's batch is received into the `Stage` given by `expect_drag`, not the download folder.
 
 use crate::blob::{spawn_send_file, BlobReceiver, RecvOutcome, SendEvent, SendHandle};
+use crate::dragstage::Stage;
 use crate::ipc::{BatchResult, Event, FileDir, FileState};
 use crate::protocol::{
     clip_within_limits, is_file_id, BlobKind, Msg, BATCH_IDLE, BLOB_ACK_TIMEOUT, FILE_ID_BIT, MAX_BATCH_BYTES,
@@ -43,10 +46,19 @@ enum Cmd {
     },
     /// Where the clipboard worker wants to hear about clipboard file lists.
     Hooks(ClipHooks),
+    /// The next drag offer goes into this stage.
+    ExpectDrag(Stage),
+    /// Cancel the drag being received and remove its stage.
+    DropDrag,
+    DragHook(DragHook),
     /// A `Blob*` or `Files*` message from the peer, and the link to answer on.
     Blob(Msg, Sender<Msg>),
     /// A folder scan finished (on its own thread, so a slow disk does not stall the worker).
-    Scanned { gen: u32, result: Result<xscan::Scan, ScanError>, link: Sender<Msg> },
+    Scanned {
+        gen: u32,
+        result: Result<xscan::Scan, ScanError>,
+        link: Sender<Msg>,
+    },
     /// Which side of the session this machine is (`SessionInfo::wins_ties`).
     Side(bool),
     /// Drop everything in progress, for this reason (see `BatchResult`); "cancelled" is the
@@ -63,6 +75,9 @@ pub struct ClipHooks {
     /// handover (the other side was busy, paused or away).
     pub send_failed: Arc<dyn Fn() + Send + Sync>,
 }
+
+/// Told how the drag being received ended: `true` once its files are in the stage.
+pub type DragHook = Arc<dyn Fn(bool) + Send + Sync>;
 
 /// Failures of a clipboard send that the next handover should try again.
 fn worth_retrying(reason: &str) -> bool {
@@ -150,6 +165,25 @@ impl FileSync {
         let _ = self.tx.send(Cmd::Hooks(hooks));
     }
 
+    /// The next drag offer is received into `stage`, which replaces one still waiting for it.
+    #[allow(dead_code)] // used by sharing, from the drag commands on
+    pub fn expect_drag(&self, stage: Stage) {
+        let _ = self.tx.send(Cmd::ExpectDrag(stage));
+    }
+
+    /// Cancels the drag being received and removes its stage, also one already filled (the
+    /// drop was not taken). The drag hook is not called.
+    #[allow(dead_code)] // used by sharing, from the drag commands on
+    pub fn drop_drag(&self) {
+        let _ = self.tx.send(Cmd::DropDrag);
+    }
+
+    /// `done` is called once for each expected stage that reaches an end by itself.
+    #[allow(dead_code)] // used by sharing, from the drag commands on
+    pub fn set_drag_hook(&self, done: DragHook) {
+        let _ = self.tx.send(Cmd::DragHook(done));
+    }
+
     /// A `Blob*` or `Files*` message of a file transfer; `reply` is the link to the peer.
     pub fn blob_msg(&self, m: Msg, reply: Sender<Msg>) {
         let _ = self.tx.send(Cmd::Blob(m, reply));
@@ -226,12 +260,19 @@ struct Offer {
     total: u64,
     empty_dirs: Vec<String>,
     clip: bool,
+    drag: bool,
 }
 
 /// The batch being received.
 struct RecvBatch {
     id: u32,
     clip: bool,
+    /// The stage of a drag's batch.
+    drag: Option<Stage>,
+    /// The first dragged item is a folder.
+    folder_drag: bool,
+    /// The drag hook is not told how this one ends: the caller dropped it.
+    quiet: bool,
     /// The root folder made for it, if it has one.
     root: Option<PathBuf>,
     /// The root folder's name as offered (sanitized), or the first file's.
@@ -276,6 +317,11 @@ struct Worker {
     /// The scan in progress.
     scanning: Option<Scanning>,
     scan_gen: u32,
+    /// The stage waiting for its drag offer.
+    expected: Option<Stage>,
+    /// The last filled stage: the drop may still be reading it, so only `drop_drag` removes it.
+    filled: Option<Stage>,
+    drag_hook: Option<DragHook>,
 }
 
 fn file_event(dir: FileDir, name: &str, state: FileState, index: u32, count: u32) -> Event {
@@ -329,6 +375,9 @@ impl Worker {
             clip_dir,
             scanning: None,
             scan_gen: 0,
+            expected: None,
+            filled: None,
+            drag_hook: None,
         }
     }
 
@@ -351,14 +400,25 @@ impl Worker {
         }
     }
 
-    fn batch_event(&self, dir: FileDir, name: &str, folder: bool, c: [u32; 3], result: BatchResult, clip: bool) {
+    fn batch_event(&self, dir: FileDir, name: &str, folder: bool, c: [u32; 3], result: BatchResult, kind: [bool; 2]) {
         let [count, ok, failed] = c;
+        let [clip, drag] = kind;
         if let (true, FileDir::Send, BatchResult::Failed { reason }, Some(h)) = (clip, dir, &result, &self.hooks) {
             if worth_retrying(reason) {
                 (h.send_failed)();
             }
         }
-        let _ = self.events.send(Event::Batch { dir, name: name.to_string(), folder, count, ok, failed, result, clip });
+        let _ = self.events.send(Event::Batch {
+            dir,
+            name: name.to_string(),
+            folder,
+            count,
+            ok,
+            failed,
+            result,
+            clip,
+            drag,
+        });
     }
 
     fn handle(&mut self, cmd: Cmd) {
@@ -367,6 +427,14 @@ impl Worker {
                 self.start_send(paths, folder, link, paused, clip, drag)
             }
             Cmd::Hooks(h) => self.hooks = Some(h),
+            Cmd::ExpectDrag(stage) => {
+                self.filled = None; // the drop it was for is over: left to the cleanup by age
+                if let Some(old) = self.expected.replace(stage) {
+                    old.discard();
+                }
+            }
+            Cmd::DropDrag => self.drop_drag(),
+            Cmd::DragHook(hook) => self.drag_hook = Some(hook),
             Cmd::Blob(msg, reply) => {
                 self.reply = Some(reply.clone());
                 if let Some(b) = self.recv.as_mut() {
@@ -397,7 +465,7 @@ impl Worker {
         let fail = |w: &Worker, reason: &str| {
             dragged.iter().for_each(cancel_drag);
             let result = BatchResult::Failed { reason: reason.into() };
-            w.batch_event(FileDir::Send, &name, folder, [0, 0, 0], result, clip)
+            w.batch_event(FileDir::Send, &name, folder, [0, 0, 0], result, [clip, drag])
         };
         let Some(link) = link else { return fail(self, "not_connected") };
         if paused {
@@ -434,7 +502,8 @@ impl Worker {
             if drag {
                 cancel_drag(&link);
             }
-            w.batch_event(FileDir::Send, &name, folder, [0, 0, 0], BatchResult::Failed { reason: reason.into() }, clip)
+            let result = BatchResult::Failed { reason: reason.into() };
+            w.batch_event(FileDir::Send, &name, folder, [0, 0, 0], result, [clip, drag])
         };
         let scan = match result {
             Ok(s) => s,
@@ -587,7 +656,7 @@ impl Worker {
         if b.drag && !(matches!(result, BatchResult::Done { .. }) && counts[2] == 0) {
             cancel_drag(&b.link);
         }
-        self.batch_event(FileDir::Send, &b.name, b.folder, counts, result, b.clip);
+        self.batch_event(FileDir::Send, &b.name, b.folder, counts, result, [b.clip, b.drag]);
     }
 
     // ---- messages ----
@@ -622,8 +691,8 @@ impl Worker {
                 let outcome = self.receiver.on_end(id);
                 self.answer(id, outcome, reply);
             }
-            Msg::FilesOffer { batch, root, count, total, empty_dirs, clip, drag: _ } => {
-                self.on_offer(Offer { batch, root, count, total, empty_dirs, clip }, reply)
+            Msg::FilesOffer { batch, root, count, total, empty_dirs, clip, drag } => {
+                self.on_offer(Offer { batch, root, count, total, empty_dirs, clip, drag }, reply)
             }
             Msg::FilesReply { batch, accept, reason } => {
                 let waiting = self.send.as_ref().is_some_and(|b| b.id == batch && b.offered_at.is_some());
@@ -660,34 +729,62 @@ impl Worker {
 
     // ---- receiving ----
 
-    /// A batch is offered: refuses it (with the reason) or makes its root folder and accepts.
+    /// A batch is offered: opens it and accepts, or refuses it with the reason.
     fn on_offer(&mut self, offer: Offer, reply: &Sender<Msg>) {
-        let Offer { batch, root, count, total, empty_dirs, clip } = offer;
-        let answer = |accept: bool, reason: Option<&str>| {
-            let _ = reply.send(Msg::FilesReply { batch, accept, reason: reason.map(String::from) });
-        };
+        let (batch, drag) = (offer.batch, offer.drag);
+        let reason = self.open_recv(offer).err();
+        let accept = reason.is_none();
+        let _ = reply.send(Msg::FilesReply { batch, accept, reason: reason.map(String::from) });
+        if drag && !accept {
+            self.fail_expected();
+        }
+    }
+
+    /// The expected stage gets no batch: removes it and says so.
+    fn fail_expected(&mut self) {
+        if let Some(stage) = self.expected.take() {
+            stage.discard();
+            self.drag_done(false);
+        }
+    }
+
+    fn drag_done(&self, ok: bool) {
+        if let Some(hook) = &self.drag_hook {
+            hook(ok);
+        }
+    }
+
+    /// Makes what the offered batch is received into.
+    fn open_recv(&mut self, offer: Offer) -> Result<(), &'static str> {
+        let Offer { batch, root, count, total, empty_dirs, clip, drag } = offer;
         if self.recv.is_some() || self.receiver.active_id().is_some() {
-            return answer(false, Some("busy"));
+            return Err("busy");
         }
-        if clip && root.is_none() {
-            return answer(false, Some("invalid")); // a copied list always comes in its folder
+        if clip && (root.is_none() || drag) {
+            return Err("invalid"); // a copied list always comes in its folder, and is no drag
         }
+        // A drag's batch goes into the stage made for it, with no folder of its own.
+        let staged = self.expected.as_ref().filter(|_| drag).map(Stage::incoming);
+        if drag && staged.is_none() {
+            return Err("invalid");
+        }
+        let root = root.filter(|_| !drag);
         if clip && !clip_within_limits(count as usize, total) {
-            return answer(false, Some("too_many"));
+            return Err("too_many");
         }
         let dir_bytes: usize = empty_dirs.iter().map(|d| d.len() + 8).sum();
         if count as usize > MAX_BATCH_FILES || empty_dirs.len() > MAX_BATCH_DIRS || dir_bytes > MAX_OFFER_DIR_BYTES {
-            return answer(false, Some("too_many"));
+            return Err("too_many");
         }
         if total > MAX_BATCH_BYTES {
-            return answer(false, Some("too_many")); // "too many files or too big"
+            return Err("too_many"); // "too many files or too big"
         }
         let dirs: Option<Vec<Vec<String>>> = empty_dirs.iter().map(|d| xfile::safe_components(d)).collect();
-        let Some(dirs) = dirs else { return answer(false, Some("invalid")) };
-        if root.is_none() && (count == 0 || !dirs.is_empty()) {
-            return answer(false, Some("invalid"));
+        let Some(dirs) = dirs else { return Err("invalid") };
+        if !drag && root.is_none() && (count == 0 || !dirs.is_empty()) {
+            return Err("invalid");
         }
-        if !clip && !self.cleaned {
+        if !clip && !drag && !self.cleaned {
             self.cleaned = true;
             xfile::clean_stale(&self.dir);
         }
@@ -695,7 +792,7 @@ impl Worker {
             // The copy that is here stays (the clipboard may point at it) until this one is whole.
             if let Err(e) = std::fs::create_dir_all(&self.clip_dir) {
                 warn!("file transfer: cannot make the clipboard folder: {e}");
-                return answer(false, Some("disk"));
+                return Err("disk");
             }
         }
         let parent = if clip { self.clip_dir.clone() } else { self.dir.clone() };
@@ -706,30 +803,43 @@ impl Worker {
                     Ok(p) => (Some(p), name),
                     Err(e) => {
                         warn!("file transfer: cannot create the folder for {name}: {e}");
-                        return answer(false, Some("disk"));
+                        return Err("disk");
                     }
                 }
             }
             None => (None, String::new()),
         };
         let mut made = 0;
-        if let Some(rp) = &root_path {
+        if let Some(rp) = staged.as_ref().or(root_path.as_ref()) {
             for d in &dirs {
                 let n = xfile::ensure_subdir_n(rp, d).map(|(_, n)| n);
                 made += n.as_ref().copied().unwrap_or(0);
                 if n.is_err() || made > MAX_BATCH_DIRS_TOTAL {
-                    let _ = std::fs::remove_dir_all(rp); // made by us a moment ago: only our folders in it
-                    return answer(false, Some(if n.is_err() { "disk" } else { "too_many" }));
+                    if let Some(made_here) = &root_path {
+                        let _ = std::fs::remove_dir_all(made_here); // made a moment ago: only our folders in it
+                    }
+                    return Err(if n.is_err() { "disk" } else { "too_many" });
                 }
             }
         }
         info!("file transfer: receiving {count} file(s), {total} bytes");
-        if clip {
-            self.receiver.set_part_dir(self.clip_dir.clone()); // (end_recv puts it back)
+        // (end_recv puts it back.) Beside the target, so that the finished file can be renamed.
+        if let Some(incoming) = staged {
+            self.receiver.set_part_dir(incoming);
+        } else if clip {
+            self.receiver.set_part_dir(self.clip_dir.clone());
         }
+        let drag = self.expected.take_if(|_| drag);
+        // Named after what was dragged, as on the sending side.
+        let first = drag.as_ref().and_then(|s| s.items().into_iter().next());
+        let folder_drag = first.as_ref().is_some_and(|(_, dir)| *dir);
+        let name = first.and_then(|(p, _)| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or(name);
         self.recv = Some(RecvBatch {
             id: batch,
             clip,
+            drag,
+            folder_drag,
+            quiet: false,
             root: root_path,
             name,
             count,
@@ -742,7 +852,7 @@ impl Worker {
             saved: None,
             last_msg: Instant::now(),
         });
-        answer(true, None);
+        Ok(())
     }
 
     /// A file of the open batch starts coming in: refuses it (that file only) or starts
@@ -774,8 +884,8 @@ impl Worker {
             return cancel();
         };
         let name = comps.pop().expect("a safe path has a component");
-        let base = match (&b.root, comps.is_empty()) {
-            (Some(root), _) => root.clone(),
+        let base = match (b.drag.as_ref().map(Stage::incoming).or_else(|| b.root.clone()), comps.is_empty()) {
+            (Some(root), _) => root,
             (None, true) => self.dir.clone(),
             (None, false) => {
                 b.failed += 1;
@@ -842,10 +952,13 @@ impl Worker {
     /// Ends the received batch. `peer_failed` is the number of failures the sender counted
     /// (it counts ours too, so the larger of the two is the truth).
     fn end_recv(&mut self, result: BatchResult, peer_failed: u32) {
-        let Some(b) = self.recv.take() else { return };
+        let Some(mut b) = self.recv.take() else { return };
         self.receiver.reset();
         self.receiver.set_part_dir(self.dir.clone());
-        let result = match result {
+        let stage = b.drag.take();
+        let drag = stage.is_some();
+        let mut result = match result {
+            BatchResult::Done { .. } if drag => BatchResult::Done { path: None },
             BatchResult::Done { .. } => {
                 let path = match (&b.root, b.ok) {
                     (Some(root), _) => root.clone(),
@@ -856,7 +969,28 @@ impl Worker {
             }
             other => other,
         };
-        let failed = b.failed.max(peer_failed);
+        let mut failed = b.failed.max(peer_failed);
+        if drag && matches!(result, BatchResult::Done { .. }) {
+            failed = failed.max(b.count.saturating_sub(b.ok)); // all or nothing: none may be missing
+        }
+        let mut filled = false;
+        if let Some(stage) = stage {
+            if matches!(result, BatchResult::Done { .. }) && failed == 0 && b.ok == b.count {
+                match stage.fill() {
+                    Ok(()) => {
+                        filled = true;
+                        self.filled = Some(stage);
+                    }
+                    Err(e) => {
+                        warn!("file transfer: cannot fill the dragged files: {e}");
+                        stage.discard();
+                        result = BatchResult::Failed { reason: "disk".into() };
+                    }
+                }
+            } else {
+                stage.discard();
+            }
+        }
         let whole = b.clip && matches!(result, BatchResult::Done { .. }) && failed == 0 && b.ok == b.count;
         // Nothing arrived (its folder is empty or holds only empty folders of ours), or a copied
         // list that is not whole: not left behind.
@@ -864,7 +998,11 @@ impl Worker {
         if let (true, Some(root)) = (drop_root, &b.root) {
             let _ = std::fs::remove_dir_all(root);
         }
-        self.batch_event(FileDir::Recv, &b.name, b.root.is_some(), [b.count, b.ok, failed], result, b.clip);
+        let folder = b.root.is_some() || b.folder_drag;
+        self.batch_event(FileDir::Recv, &b.name, folder, [b.count, b.ok, failed], result, [b.clip, drag]);
+        if drag && !b.quiet {
+            self.drag_done(filled);
+        }
         if let (true, Some(root), Some(h)) = (whole, &b.root, &self.hooks) {
             // Only a whole copy is put on the clipboard; half of one would paste as if it were all.
             let mut paths: Vec<PathBuf> =
@@ -920,7 +1058,7 @@ impl Worker {
         };
         if let Some(Scanning { name, folder, clip, drag, .. }) = self.scanning.take() {
             drag.iter().for_each(cancel_drag);
-            self.batch_event(FileDir::Send, &name, folder, [0, 0, 0], result(), clip);
+            self.batch_event(FileDir::Send, &name, folder, [0, 0, 0], result(), [clip, drag.is_some()]);
         }
         if let Some(b) = self.send.as_mut() {
             if let Some(o) = b.cur.take() {
@@ -931,15 +1069,30 @@ impl Worker {
             let _ = b.link.send(Msg::FilesCancel { batch: b.id, reason: Some(reason.to_string()) });
             self.end_send(result());
         }
-        if let Some(b) = &self.recv {
-            if let (Some(reply), id) = (&self.reply, self.receiver.active_id()) {
-                // The batch first: told of the file alone, the sender would carry on without it.
-                let _ = reply.send(Msg::FilesCancel { batch: b.id, reason: Some(reason.to_string()) });
-                if let Some(id) = id {
-                    let _ = reply.send(Msg::BlobCancel { id });
-                }
+        self.cancel_recv(reason, result());
+        self.fail_expected();
+    }
+
+    /// Ends the received batch from this side and tells the sender.
+    fn cancel_recv(&mut self, reason: &str, result: BatchResult) {
+        let Some(b) = &self.recv else { return };
+        if let Some(reply) = &self.reply {
+            // The batch first: told of the file alone, the sender would carry on without it.
+            let _ = reply.send(Msg::FilesCancel { batch: b.id, reason: Some(reason.to_string()) });
+            if let Some(id) = self.receiver.active_id() {
+                let _ = reply.send(Msg::BlobCancel { id });
             }
-            self.end_recv(result(), 0);
+        }
+        self.end_recv(result, 0);
+    }
+
+    fn drop_drag(&mut self) {
+        for stage in [self.expected.take(), self.filled.take()].into_iter().flatten() {
+            stage.discard();
+        }
+        if let Some(b) = self.recv.as_mut().filter(|b| b.drag.is_some()) {
+            b.quiet = true;
+            self.cancel_recv("cancelled", BatchResult::Cancelled);
         }
     }
 }
@@ -947,7 +1100,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{BLOB_CHUNK, MAX_CLIP_FILES_BYTES, MAX_CLIP_FILES_COUNT};
+    use crate::protocol::{DragItem, BLOB_CHUNK, MAX_CLIP_FILES_BYTES, MAX_CLIP_FILES_COUNT};
     use std::path::Path;
 
     type Batch = (FileDir, String, bool, u32, u32, u32, BatchResult);
@@ -1593,7 +1746,7 @@ mod tests {
     fn clip_batch(rx: &Receiver<Event>, secs: u64) -> (Batch, bool) {
         let end = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < end {
-            if let Ok(Event::Batch { dir, name, folder, count, ok, failed, result, clip }) =
+            if let Ok(Event::Batch { dir, name, folder, count, ok, failed, result, clip, .. }) =
                 rx.recv_timeout(Duration::from_millis(50))
             {
                 return ((dir, name, folder, count, ok, failed, result), clip);
@@ -2554,12 +2707,14 @@ mod tests {
                 let _ = to_b.send(m);
             }
         });
+        let (s, _, base) = stage("fx-drag-arrive-stage", &[drag_item("a.txt", false)]);
+        p.b.expect_drag(s);
         p.a.send_drag(vec![write_file(&da, "a.txt", 3)], link);
         let sent = final_batch(&p.ra, 10);
         assert!(matches!(sent.6, BatchResult::Done { .. }));
         assert_eq!((sent.1.as_str(), sent.4, sent.5), ("a.txt", 1, 0), "named after what was dragged");
         assert_eq!(drag_cancels(&tap), 0);
-        rm(&[&da, &db]);
+        rm(&[&da, &db, &base]);
     }
 
     #[test]
@@ -2664,5 +2819,261 @@ mod tests {
         d.answer(true); // the first send goes on
         assert!(matches!(msg(&d.link), Msg::BlobStart { .. }));
         rm(&[&d.dir]);
+    }
+
+    // ---- receiving a drag ----
+
+    fn drag_item(name: &str, dir: bool) -> DragItem {
+        DragItem { name: name.into(), dir }
+    }
+
+    /// A stage below a fresh folder `name`, its placeholders, and that folder.
+    fn stage(name: &str, items: &[DragItem]) -> (Stage, Vec<PathBuf>, PathBuf) {
+        let base = xfile::test_dir(name);
+        let stage = Stage::create(&base, items).unwrap();
+        let paths = stage.items().into_iter().map(|(p, _)| p).collect();
+        (stage, paths, base)
+    }
+
+    fn drag_hook(fs: &FileSync) -> Receiver<bool> {
+        let (tx, rx) = mpsc::channel();
+        fs.set_drag_hook(Arc::new(move |ok| {
+            let _ = tx.send(ok);
+        }));
+        rx
+    }
+
+    fn reported(done: &Receiver<bool>) -> bool {
+        done.recv_timeout(Duration::from_secs(10)).expect("the drag hook was not called")
+    }
+
+    fn not_reported(done: &Receiver<bool>) -> bool {
+        done.recv_timeout(Duration::from_millis(300)).is_err()
+    }
+
+    fn empty(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().next().is_none()
+    }
+
+    /// The next batch's result and whether it says it was a drag.
+    fn drag_batch(rx: &Receiver<Event>) -> (BatchResult, bool, u32, u32) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            if let Ok(Event::Batch { result, drag, ok, failed, .. }) = rx.recv_timeout(Duration::from_millis(50)) {
+                return (result, drag, ok, failed);
+            }
+        }
+        panic!("no batch event");
+    }
+
+    impl Recv {
+        fn offer_drag(&self, batch: u32, count: u32, total: u64, empty: &[&str]) -> (bool, Option<String>) {
+            self.fs.blob_msg(
+                Msg::FilesOffer {
+                    batch,
+                    root: Some("drag".into()),
+                    count,
+                    total,
+                    empty_dirs: empty.iter().map(|s| s.to_string()).collect(),
+                    clip: false,
+                    drag: true,
+                },
+                self.reply.clone(),
+            );
+            let Msg::FilesReply { accept, reason, .. } = msg(&self.replies) else { panic!("no reply") };
+            (accept, reason)
+        }
+    }
+
+    #[test]
+    fn a_drag_batch_fills_the_stage_then_reports() {
+        let (da, db) = (xfile::test_dir("fx-dr-pair-a"), xfile::test_dir("fx-dr-pair-b"));
+        let p = connected(&da, &db);
+        let (s, paths, base) = stage("fx-dr-pair-stage", &[drag_item("a.txt", false)]);
+        let done = drag_hook(&p.b);
+        p.b.expect_drag(s);
+        p.a.send_drag(vec![write_file(&da, "a.txt", 3)], p.a_to_b.clone());
+        assert!(reported(&done));
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), [0, 1, 2]);
+        assert!(empty(&db), "nothing goes to the download folder");
+        assert_eq!(drag_batch(&p.rb), (BatchResult::Done { path: None }, true, 1, 0));
+        assert_eq!(drag_batch(&p.ra), (BatchResult::Done { path: None }, true, 1, 0), "the sender's says so too");
+        assert!(not_reported(&done), "once");
+        rm(&[&da, &db, &base]);
+    }
+
+    #[test]
+    fn an_empty_file_and_folder_report_only_when_the_batch_is_done() {
+        let r = receiver("fx-dr-empty");
+        let (s, paths, base) = stage("fx-dr-empty-stage", &[drag_item("e", false), drag_item("d", true)]);
+        let done = drag_hook(&r.fs);
+        r.fs.expect_drag(s);
+        assert_eq!(r.offer_drag(1, 1, 0, &["d/sub"]), (true, None));
+        r.file(1, 1, "e", b"");
+        assert!(not_reported(&done), "not before FilesDone");
+        r.done(1, 1, 0);
+        assert!(reported(&done));
+        assert!(paths[0].is_file() && paths[1].join("sub").is_dir());
+        assert!(empty(&r.dir));
+        rm(&[&r.dir, &base]);
+    }
+
+    #[test]
+    fn a_lost_file_reports_failure() {
+        for (sent, failed) in [(0, 1), (0, 0)] {
+            let r = receiver("fx-dr-lost");
+            let (s, _, base) = stage("fx-dr-lost-stage", &[drag_item("a", false)]);
+            let done = drag_hook(&r.fs);
+            r.fs.expect_drag(s);
+            assert!(r.offer_drag(1, 1, 3, &[]).0);
+            r.done(1, sent, failed);
+            assert!(!reported(&done));
+            let (_, drag, ok, failed) = drag_batch(&r.rx);
+            assert_eq!((drag, ok, failed), (true, 0, 1), "one that never came is lost too");
+            assert!(empty(&base) && empty(&r.dir));
+            assert!(not_reported(&done));
+            rm(&[&r.dir, &base]);
+        }
+    }
+
+    #[test]
+    fn a_drag_that_does_not_fill_the_stage_is_a_failure() {
+        let r = receiver("fx-dr-nofill");
+        let (s, _, base) = stage("fx-dr-nofill-stage", &[drag_item("a", false)]);
+        let done = drag_hook(&r.fs);
+        r.fs.expect_drag(s);
+        assert!(r.offer_drag(1, 1, 1, &[]).0);
+        r.file(1, 1, "other", b"x");
+        r.done(1, 1, 0);
+        assert!(!reported(&done));
+        assert_eq!(drag_batch(&r.rx).0, BatchResult::Failed { reason: "disk".into() });
+        assert!(empty(&base));
+        rm(&[&r.dir, &base]);
+    }
+
+    #[test]
+    fn a_drag_offer_without_a_stage_is_refused() {
+        let r = receiver("fx-dr-nostage");
+        let done = drag_hook(&r.fs);
+        assert_eq!(r.offer_drag(1, 1, 3, &[]), (false, Some("invalid".into())));
+        assert!(empty(&r.dir));
+        assert!(not_reported(&done), "no stage came to an end");
+        rm(&[&r.dir]);
+    }
+
+    #[test]
+    fn a_refused_drag_offer_discards_the_stage_and_reports() {
+        for (count, dirs, reason) in [(MAX_BATCH_FILES as u32 + 1, "a", "too_many"), (1, "../a", "invalid")] {
+            let r = receiver("fx-dr-refused");
+            let (s, _, base) = stage("fx-dr-refused-stage", &[drag_item("a", false)]);
+            let done = drag_hook(&r.fs);
+            r.fs.expect_drag(s);
+            assert_eq!(r.offer_drag(1, count, 1, &[dirs]), (false, Some(reason.into())));
+            assert!(!reported(&done));
+            assert!(empty(&base));
+            assert!(not_reported(&done));
+            rm(&[&r.dir, &base]);
+        }
+    }
+
+    #[test]
+    fn a_stage_waits_through_other_batches_and_a_newer_one_replaces_it() {
+        let r = receiver("fx-dr-newer");
+        let (old, _, old_base) = stage("fx-dr-newer-old", &[drag_item("a", false)]);
+        let (new, paths, new_base) = stage("fx-dr-newer-new", &[drag_item("b", false)]);
+        let done = drag_hook(&r.fs);
+        r.fs.expect_drag(old);
+        r.fs.expect_drag(new);
+        assert!(r.offer(1, Some("f"), 0, 0, &[]).0, "an ordinary batch does not use the stage");
+        r.done(1, 0, 0);
+        assert!(empty(&old_base));
+        assert!(r.offer_drag(2, 1, 1, &[]).0);
+        r.file(1, 2, "b", b"x");
+        r.done(2, 1, 0);
+        assert!(reported(&done));
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"x");
+        assert!(not_reported(&done), "the replaced stage does not report");
+        rm(&[&r.dir, &old_base, &new_base]);
+    }
+
+    #[test]
+    fn drop_drag_cancels_the_batch_and_discards_the_stage() {
+        let r = receiver("fx-dr-drop");
+        let (s, _, base) = stage("fx-dr-drop-stage", &[drag_item("a", false)]);
+        let done = drag_hook(&r.fs);
+        r.fs.expect_drag(s);
+        assert!(r.offer_drag(1, 1, 50, &[]).0);
+        r.start(1, 1, "a", 50);
+        r.fs.blob_msg(Msg::BlobChunk { id: FILE_ID_BIT | 1, data: vec![1; 10] }, r.reply.clone());
+        r.fs.drop_drag();
+        loop {
+            match msg(&r.replies) {
+                Msg::FilesCancel { batch: 1, reason } => {
+                    assert_eq!(reason.as_deref(), Some("cancelled"));
+                    break;
+                }
+                Msg::BlobAck { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(msg(&r.replies), Msg::BlobCancel { id: FILE_ID_BIT | 1 });
+        assert_eq!(drag_batch(&r.rx).0, BatchResult::Cancelled);
+        assert!(empty(&base) && empty(&r.dir));
+        assert!(not_reported(&done), "the caller knows");
+
+        // A stage no offer has come for yet.
+        let (s, _, waiting) = stage("fx-dr-drop-waiting", &[drag_item("a", false)]);
+        r.fs.expect_drag(s);
+        r.fs.drop_drag();
+        assert_eq!(r.offer_drag(2, 1, 1, &[]), (false, Some("invalid".into())));
+        assert!(empty(&waiting));
+        assert!(not_reported(&done));
+        rm(&[&r.dir, &base, &waiting]);
+    }
+
+    #[test]
+    fn a_filled_stage_stays_until_it_is_dropped() {
+        for end in ["abort", "next", "drop"] {
+            let r = receiver("fx-dr-filled");
+            let (s, paths, base) = stage("fx-dr-filled-stage", &[drag_item("a", false)]);
+            let done = drag_hook(&r.fs);
+            r.fs.expect_drag(s);
+            assert!(r.offer_drag(1, 1, 1, &[]).0);
+            r.file(1, 1, "a", b"x");
+            r.done(1, 1, 0);
+            assert!(reported(&done));
+            let (next, _, next_base) = stage("fx-dr-filled-next", &[drag_item("b", false)]);
+            match end {
+                "abort" => r.fs.abort("paused"),
+                "next" => {
+                    r.fs.expect_drag(next);
+                    r.fs.drop_drag();
+                }
+                _ => r.fs.drop_drag(),
+            }
+            r.offer_drag(2, 1, 1, &[]); // the worker has taken what came before it
+            assert_eq!(paths[0].exists(), end != "drop", "{end}");
+            assert!(not_reported(&done));
+            rm(&[&r.dir, &base, &next_base]);
+        }
+    }
+
+    #[test]
+    fn an_abort_discards_waiting_and_unfinished_stages() {
+        for (reason, offered) in [("paused", false), ("paused", true), ("not_connected", true)] {
+            let r = receiver("fx-dr-abort");
+            let (s, _, base) = stage("fx-dr-abort-stage", &[drag_item("a", false)]);
+            let done = drag_hook(&r.fs);
+            r.fs.expect_drag(s);
+            if offered {
+                assert!(r.offer_drag(1, 1, 50, &[]).0);
+                r.start(1, 1, "a", 50);
+            }
+            r.fs.abort(reason);
+            assert!(!reported(&done));
+            assert!(empty(&base) && empty(&r.dir));
+            assert!(not_reported(&done));
+            rm(&[&r.dir, &base]);
+        }
     }
 }

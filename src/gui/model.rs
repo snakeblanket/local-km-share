@@ -511,20 +511,21 @@ impl Model {
                     self.notices.push(Notice::ClipFailed { dir, reason });
                 }
             }
-            Event::Batch { dir, name, folder, count, ok, failed, result, .. } => {
+            Event::Batch { dir, name, folder, count, ok, failed, result, drag, .. } => {
                 let batch = Batch { name: name.clone(), folder, count, ok, failed };
                 let verb = if dir == FileDir::Send { "sent" } else { "received" };
                 let state = match result {
                     // Not a single file got through: that is a failure, not a success.
                     BatchResult::Done { .. } if ok == 0 && failed > 0 => FileState::Failed { reason: "failed".into() },
                     BatchResult::Done { path } => {
-                        if dir == FileDir::Recv {
+                        // A drag's files are not in the download folder, and the drop is the news.
+                        if dir == FileDir::Recv && !drag {
                             if let Some(p) = &path {
                                 self.last_received = Some(PathBuf::from(p));
                             }
                         }
                         self.push_log(format!("{verb} {name}: {ok} of {count} files, {failed} failed"));
-                        if dir == FileDir::Recv && (ok > 0 || count == 0) {
+                        if dir == FileDir::Recv && (ok > 0 || count == 0) && !(drag && failed == 0) {
                             // Some files short of the whole is not good news.
                             self.notices.push(if failed > 0 {
                                 Notice::Failed { dir, batch: batch.clone(), reason: "partial".into() }
@@ -1484,7 +1485,7 @@ mod tests {
     }
 
     fn batch_ev(dir: FileDir, name: &str, folder: bool, c: (u32, u32, u32), result: BatchResult) -> E {
-        E::Batch { dir, name: name.into(), folder, count: c.0, ok: c.1, failed: c.2, result, clip: false }
+        E::Batch { dir, name: name.into(), folder, count: c.0, ok: c.1, failed: c.2, result, clip: false, drag: false }
     }
 
     fn done_at(path: &str) -> BatchResult {
@@ -1680,8 +1681,60 @@ mod tests {
         assert_eq!(m.file_lines(Ko, t0), ["받았어요: 사진 (11/12개, 1개 실패)"], "the tray still shows what arrived");
     }
 
+    fn drag_ev(dir: FileDir, c: (u32, u32, u32), result: BatchResult) -> E {
+        let (count, ok, failed) = c;
+        E::Batch { dir, name: "a.txt".into(), folder: false, count, ok, failed, result, clip: false, drag: true }
+    }
+
+    #[test]
+    fn a_drag_batch_is_quiet_when_it_works() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        m.apply(drag_ev(FileDir::Recv, (1, 1, 0), BatchResult::Done { path: None }), t0);
+        m.apply(drag_ev(FileDir::Recv, (1, 1, 0), done_at("/tmp/stage")), t0);
+        assert!(m.take_notices().is_empty(), "the drop is the news");
+        assert_eq!(m.last_received, None);
+    }
+
+    #[test]
+    fn a_sent_drag_batch_is_quiet_when_it_works() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        m.apply(drag_ev(FileDir::Send, (1, 1, 0), BatchResult::Done { path: None }), t0);
+        assert!(m.take_notices().is_empty());
+        assert_eq!(m.last_received, None);
+    }
+
+    #[test]
+    fn a_failed_drag_batch_notifies() {
+        let t0 = Instant::now();
+        let mut m = running(Some(peer(A, "회사 PC")), t0);
+        m.apply(drag_ev(FileDir::Recv, (1, 0, 1), BatchResult::Done { path: None }), t0);
+        m.apply(drag_ev(FileDir::Recv, (2, 1, 1), BatchResult::Done { path: None }), t0);
+        m.apply(drag_ev(FileDir::Send, (1, 0, 0), failed("timeout")), t0);
+        let reasons: Vec<String> = m
+            .take_notices()
+            .into_iter()
+            .map(|n| match n {
+                Notice::Failed { reason, .. } => reason,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(reasons, ["failed", "partial", "timeout"]);
+    }
+
     fn clip_ev(dir: FileDir, c: (u32, u32, u32), result: BatchResult) -> E {
-        E::Batch { dir, name: "clip".into(), folder: true, count: c.0, ok: c.1, failed: c.2, result, clip: true }
+        E::Batch {
+            dir,
+            name: "clip".into(),
+            folder: true,
+            count: c.0,
+            ok: c.1,
+            failed: c.2,
+            result,
+            clip: true,
+            drag: false,
+        }
     }
 
     #[test]

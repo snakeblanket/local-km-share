@@ -29,6 +29,7 @@ pub struct Stage {
 
 impl Stage {
     /// Makes a new batch folder below `base` with an empty placeholder per item.
+    #[allow(dead_code)] // used by sharing, from the drag commands on
     pub fn create(base: &Path, items: &[DragItem]) -> io::Result<Stage> {
         let items: Vec<(String, bool)> = items.iter().map(|i| (xfile::sanitize_name(&i.name), i.dir)).collect();
         let mut seen = HashSet::new();

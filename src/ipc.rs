@@ -146,6 +146,9 @@ pub enum Event {
         /// notice; the paste is the news).
         #[serde(default)]
         clip: bool,
+        /// The files of a drag, on either side (no notice when it works; the drop is the news).
+        #[serde(default)]
+        drag: bool,
     },
 }
 
@@ -458,6 +461,7 @@ mod tests {
                     failed: 1,
                     result: result.clone(),
                     clip: false,
+                    drag: true,
                 };
                 let s = serde_json::to_string(&ev).unwrap();
                 assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), ev);

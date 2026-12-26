@@ -236,7 +236,7 @@ impl State {
     fn not_connected(&self, dir: FileDir, open: Open) {
         let Open { name, folder, count } = open;
         let result = BatchResult::Failed { reason: "not_connected".into() };
-        let event = Event::Batch { dir, name, folder, count, ok: 0, failed: 0, result, clip: false };
+        let event = Event::Batch { dir, name, folder, count, ok: 0, failed: 0, result, clip: false, drag: false };
         let _ = self.out.send(ShareOut::Event(event));
     }
 
@@ -381,7 +381,8 @@ mod tests {
 
     fn batch(dir: FileDir, name: &str, count: u32, reason: &str) -> Event {
         let result = BatchResult::Failed { reason: reason.into() };
-        Event::Batch { dir, name: name.into(), folder: false, count, ok: 0, failed: 0, result, clip: false }
+        let drag = false;
+        Event::Batch { dir, name: name.into(), folder: false, count, ok: 0, failed: 0, result, clip: false, drag }
     }
 
     fn offer(batch: u32) -> Msg {

@@ -8,7 +8,6 @@ mod cliprtf;
 mod config;
 mod conn;
 mod discovery;
-#[allow(dead_code)]
 mod dragstage;
 mod filexfer;
 mod gui;
