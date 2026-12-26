@@ -8,6 +8,8 @@ mod cliprtf;
 mod config;
 mod conn;
 mod discovery;
+#[allow(dead_code)]
+mod dragstage;
 mod filexfer;
 mod gui;
 #[cfg_attr(not(windows), allow(dead_code))] // only the Windows service mode uses it
@@ -104,6 +106,7 @@ fn run_engine(
         anyhow::bail!("required OS permission is missing (see message above)");
     }
     platform::init();
+    dragstage::clean_old(&dragstage::base_dir(), std::time::SystemTime::now(), dragstage::KEEP);
 
     let (events, event_rx) = mpsc::channel::<ipc::Event>();
     std::thread::Builder::new().name("ipc-events".into()).spawn(move || {
