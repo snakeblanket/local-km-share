@@ -110,7 +110,7 @@ jobs:
         run: gh release upload "$TAG" dist/LocalKVM-*.dmg --clobber
       - name: Attest where the DMG was built
         if: env.TAG != ''
-        uses: actions/attest-build-provenance@v3
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/LocalKVM-*.dmg
       - name: Keep the DMG for the signing job
@@ -165,7 +165,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Attest where the files were built
         if: env.TAG != ''
-        uses: actions/attest-build-provenance@v3
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/LocalKVM-*-windows-x64*.exe
       - name: Keep the installer for the signing job
